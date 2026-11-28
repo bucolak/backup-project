@@ -1,0 +1,27 @@
+<service>
+  <!-- Windows'un servisi tanıdığı kısa ad -->
+  <id>notification-worker</id>
+
+  <!-- Hizmetler (services.msc) listesinde görünen ad ve açıklama -->
+  <name>Notification Worker</name>
+  <description>Bildirim sistemi: kuyruktaki mesajları gönderen işçi</description>
+
+  <!-- İşçi: kuyruktaki mesajları 5 saniyede bir gönderir, sonucu callback ile bildirir -->
+  <!-- venv'deki Python; -u: yazdıkları beklemeden log dosyasına geçsin -->
+  <executable>C:\Users\W10\Desktop\backup-project\venv\Scripts\python.exe</executable>
+  <arguments>-u worker.py</arguments>
+  <workingdirectory>C:\Users\W10\Desktop\backup-project\notification</workingdirectory>
+
+  <!-- Bilgisayar açılınca kendiliğinden başla -->
+  <startmode>Automatic</startmode>
+
+  <!-- Çökerse 10 saniye sonra yeniden başlat -->
+  <onfailure action="restart" delay="10 sec"/>
+
+  <!-- Ekrana yazdıkları bu klasördeki log dosyalarına; 10 MB'ta yeni dosyaya geçilir, son 5 dosya saklanır -->
+  <logpath>%BASE%\logs</logpath>
+  <log mode="roll-by-size">
+    <sizeThreshold>10240</sizeThreshold>
+    <keepFiles>5</keepFiles>
+  </log>
+</service>

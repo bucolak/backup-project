@@ -1,3 +1,11 @@
 settings.json
 queue.json
 channels.json
+
+
+# Servis olarak çalışırken (WinSW): exe dosyaları her kurulumda indirilir, loglar makineye özel
+*.exe
+logs/
+
+# Dosya kilitleri (çalışırken geçici olarak oluşur)
+*.lock

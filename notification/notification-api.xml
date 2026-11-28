@@ -1,0 +1,27 @@
+<service>
+  <!-- Windows'un servisi tanıdığı kısa ad -->
+  <id>notification-api</id>
+
+  <!-- Hizmetler (services.msc) listesinde görünen ad ve açıklama -->
+  <name>Notification API</name>
+  <description>Bildirim sistemi: kanallar ve mesajlar (http://127.0.0.1:8002)</description>
+
+  <!-- Bildirim API'si: notify_api.py kendi içinde uvicorn'u başlatır (127.0.0.1:8002) -->
+  <!-- venv'deki Python; -u: yazdıkları beklemeden log dosyasına geçsin -->
+  <executable>C:\Users\W10\Desktop\backup-project\venv\Scripts\python.exe</executable>
+  <arguments>-u notify_api.py</arguments>
+  <workingdirectory>C:\Users\W10\Desktop\backup-project\notification</workingdirectory>
+
+  <!-- Bilgisayar açılınca kendiliğinden başla -->
+  <startmode>Automatic</startmode>
+
+  <!-- Çökerse 10 saniye sonra yeniden başlat -->
+  <onfailure action="restart" delay="10 sec"/>
+
+  <!-- Ekrana yazdıkları bu klasördeki log dosyalarına; 10 MB'ta yeni dosyaya geçilir, son 5 dosya saklanır -->
+  <logpath>%BASE%\logs</logpath>
+  <log mode="roll-by-size">
+    <sizeThreshold>10240</sizeThreshold>
+    <keepFiles>5</keepFiles>
+  </log>
+</service>
