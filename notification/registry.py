@@ -1,6 +1,6 @@
 """Registry: bildirim türlerinin nesnelerini hazırlar ve tutar.
 
-settings.json'daki açık (enabled: true) her tür için providers/<tür>.py dosyasını yükler,
+settings.json'un "providers" bölümündeki açık (enabled: true) her tür için providers/<tür>.py dosyasını yükler,
 dosyadaki PROVIDER değişkeninden class'ı bulur ve türün ayarlarıyla bir nesne oluşturur.
 Sonuç bir sözlüktür: {"email": Email nesnesi, ...}. İşçi ve API türü buradan bulur; türü bilmezler.
 
@@ -23,6 +23,17 @@ SETTINGS_PATH = os.path.join(BASE_DIR, "settings.json")
 CHECK_SECONDS = 30   # settings.json kaç saniyede bir kontrol edilir
 
 log = logging.getLogger("notification")
+
+
+def security_settings():
+    """settings.json'un "security" bölümü: api_key (bildirim API'sinin anahtarı) ve
+    callback_secret (callback imzasının anahtarı), callback_ca_file (callback adresinin sertifikasını
+    imzalayan CA dosyası; boşsa sistemin tanıdıkları). Okunamazsa boş sözlük."""
+    try:
+        with open(SETTINGS_PATH, encoding="utf-8") as f:
+            return json.load(f).get("security", {})
+    except (OSError, ValueError):
+        return {}
 
 
 class Registry:
@@ -54,7 +65,8 @@ class Registry:
             return
         self.mtime = mtime
 
-        enabled = {name: value for name, value in settings.items() if value.get("enabled")}
+        providers = settings.get("providers", {})
+        enabled = {name: value for name, value in providers.items() if value.get("enabled")}
         providers = dict(self.providers)
         old = []   # yeni sözlük yerine konduktan sonra kapatılacak eski nesneler
         for name in list(providers):

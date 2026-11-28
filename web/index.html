@@ -163,6 +163,12 @@
     </fieldset>
 
     <p class="hint" id="schedule-hint"></p>
+
+    <fieldset class="field">
+      <legend data-t="form.channels"></legend>
+      <div class="days" id="job-channels"></div>
+      <p class="hint" id="job-channels-hint"></p>
+    </fieldset>
     <p class="error" id="form-error" role="alert" hidden></p>
 
     <div class="actions">
@@ -179,17 +185,6 @@
   </section>
   <div class="box list" id="list"></div>
 
-  <div class="box">
-    <div class="code-head">
-      <span class="mono">config.json</span>
-      <div style="display:flex;align-items:center;gap:10px">
-        <span class="copied" id="copied" hidden data-t="jobs.copied"></span>
-        <button class="btn" type="button" id="copy-btn" data-t="jobs.copy"></button>
-      </div>
-    </div>
-    <pre id="config"></pre>
-  </div>
-  <p class="hint" data-t="jobs.preview_hint"></p>
   </div>
 
   <div id="logs-view" hidden style="display:flex;flex-direction:column;gap:16px">
@@ -250,17 +245,11 @@
   </div>
 
   <div id="settings-view" hidden style="display:flex;flex-direction:column;gap:16px">
-    <form class="box pair-form" id="email-form" novalidate>
-      <h2 style="font-size:15px;font-weight:600" data-t="settings.email_title"></h2>
-      <div class="field">
-        <label for="email" data-t="settings.email"></label>
-        <input type="email" id="email" data-t-placeholder="settings.email_placeholder" autocomplete="email" spellcheck="false">
-      </div>
-      <p class="hint" data-t="settings.email_hint"></p>
-      <p class="error" id="email-error" role="alert" hidden></p>
-      <p class="ok-msg" id="email-ok" role="status" hidden></p>
-      <div class="actions"><button class="btn primary" type="submit" data-t="common.save"></button></div>
-    </form>
+    <div class="box pair-form" id="channels-box">
+      <h2 style="font-size:15px;font-weight:600" data-t="settings.channels_title"></h2>
+      <p class="hint" data-t="settings.channels_hint"></p>
+      <div class="actions"><button class="btn" type="button" id="channels-open" data-t="settings.channels_open"></button></div>
+    </div>
 
     <form class="box pair-form" id="password-form" novalidate>
       <h2 style="font-size:15px;font-weight:600" data-t="settings.pw_title"></h2>
@@ -280,6 +269,36 @@
       <p class="error" id="pw-error" role="alert" hidden></p>
       <p class="ok-msg" id="pw-ok" role="status" hidden></p>
       <div class="actions"><button class="btn primary" type="submit" data-t="settings.pw_submit"></button></div>
+    </form>
+  </div>
+
+  <div id="channels-view" hidden style="display:flex;flex-direction:column;gap:16px">
+    <div><button class="btn" type="button" id="channels-back" data-t="channels.back"></button></div>
+    <p class="error" id="channel-error" role="alert" hidden></p>
+    <div class="box list" id="channel-list"></div>
+    <form class="box pair-form" id="channel-form" novalidate>
+      <h2 style="font-size:15px;font-weight:600" id="channel-form-title"></h2>
+      <div class="filters">
+        <div class="field">
+          <label for="channel-name" data-t="channels.name"></label>
+          <input type="text" id="channel-name" autocomplete="off" data-t-placeholder="channels.name_placeholder">
+        </div>
+        <div class="field">
+          <label for="channel-type" data-t="channels.type"></label>
+          <select id="channel-type"></select>
+        </div>
+        <div class="field">
+          <label for="channel-address" data-t="channels.address"></label>
+          <input type="text" id="channel-address" autocomplete="off" spellcheck="false">
+        </div>
+      </div>
+      <p class="hint" data-t="channels.hint"></p>
+      <p class="error" id="channel-form-error" role="alert" hidden></p>
+      <p class="ok-msg" id="channel-ok" role="status" hidden></p>
+      <div class="actions">
+        <button class="btn" type="button" id="channel-cancel" data-t="form.cancel" hidden></button>
+        <button class="btn primary" type="submit" id="channel-submit"></button>
+      </div>
     </form>
   </div>
   </main>

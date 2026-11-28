@@ -1034,6 +1034,7 @@ def build_status():
             key = (job["source"], job["target"])
             last_run = last_runs.get(key)
             entry = {
+                "id": job.get("id"),   # işin API'deki kalıcı numarası: API durumu işle bu numarayla eşleştirir
                 "source": job["source"],
                 "target": job["target"],
                 "schedule": job["schedule"],

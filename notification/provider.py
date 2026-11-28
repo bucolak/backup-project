@@ -12,6 +12,9 @@ bildirim sistemini kullanan tarafın kendi dil dosyasındadır.
 
 Parametreler: bütün türlerin kullandıkları zorunlu (address, title, text);
 sadece bazı türlerin kullandıkları isteğe bağlı (html). Kullanmayan tür onu yok sayar.
+
+text "ters piramit" yazılır: en önemli bilgi başta, satır satır. Mesaj uzunluğu sınırlı olan türler
+(örn. Pushover) sığmayan satırları sondan atar; böylece bildirimin neden gittiği her zaman kalır.
 """
 from abc import ABC, abstractmethod
 from dataclasses import dataclass

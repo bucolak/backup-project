@@ -173,6 +173,7 @@ fieldset { border: 0; padding: 0; margin: 0; display: flex; flex-direction: colu
 .mrow { display: flex; align-items: center; gap: 12px; padding: 13px 18px; }
 .mrow + .mrow { border-top: 1px solid var(--line); }
 .mrow .name { flex: 1; min-width: 0; overflow-wrap: anywhere; font-weight: 600; }
+.mrow .name .sub { display: block; margin-top: 2px; font-weight: 400; font-size: 12.5px; color: var(--muted); }
 .trash { border: 0; background: none; color: var(--muted); padding: 6px; border-radius: 7px; display: inline-flex; }
 .trash:hover { color: var(--fg); background: var(--err-soft); }
 .pair-form { display: flex; flex-direction: column; gap: 12px; padding: 20px; }
@@ -218,8 +219,6 @@ fieldset { border: 0; padding: 0; margin: 0; display: flex; flex-direction: colu
 
 /* config.json önizleme */
 pre { margin: 0; padding: 14px 18px; overflow-x: auto; font-family: var(--font-mono); font-size: 12.5px; line-height: 1.55; background: var(--surface-2); border-radius: 0 0 10px 10px; }
-.code-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 18px; border-bottom: 1px solid var(--line); }
-.copied { font-size: 13px; color: var(--accent); }
 
 @media (max-width: 760px) {
   .band-in, .content { padding-left: 16px; padding-right: 16px; }

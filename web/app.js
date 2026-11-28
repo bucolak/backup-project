@@ -58,6 +58,11 @@ let machines = {};      // makine id'si -> makine adı (API'ye kayıtlı makinel
 let statuses = {};      // makine id'si -> makinenin API'ye son gönderdiği durum
 let targetTypes = {};   // hedef türleri (API'deki targets.json): tür -> ad, alan yazısı, örnek yol
 let editIndex = null;   // düzenlenen işin sırası; yeni iş eklenirken null
+let channels = [];      // hesabın bildirim kanalları (bildirim sisteminden, API üzerinden): {id, type, address}
+let channelsLoaded = false;   // kanallar alınamadıysa formdaki seçim kaydedilmez, işin eski kanalları korunur
+let channelsError = "";
+let channelTypes = [];  // bildirim sisteminde açık kanal türleri
+let editChannel = null; // düzenlenen kanalın id'si; yeni kanal eklenirken null
 
 // İşleri API'den al
 function load() {
@@ -96,21 +101,20 @@ function machineName(id) {
   return machines[id] || id;
 }
 
-// İşlerin son halini API'ye gönder
-function save() {
-  fetch(API_URL + "/jobs", {
-    method: "PUT",
+// İşi API'ye gönder: yeni iş POST /jobs, düzenlenen iş PUT /jobs/{id}, silinen iş DELETE /jobs/{id}.
+// Her istek sadece kendi işine dokunur; sonra liste API'deki gerçek hâliyle yenilenir.
+function saveJob(method, url, job) {
+  fetch(API_URL + url, {
+    method,
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(jobs)
+    body: job === undefined ? undefined : JSON.stringify(job)
   })
     .then((response) => {
       if (!response.ok) throw new Error(t("error.http", { status: response.status }));
       $("api-error").hidden = true;
     })
-    .catch((error) => {
-      showApiError(t("jobs.save_failed", { error: error.message }));
-      load();   // ekranda kaydedilmemiş bir iş kalmasın: listeyi API'deki gerçek haliyle yenile
-    });
+    .catch((error) => showApiError(t("jobs.save_failed", { error: error.message })))
+    .finally(load);
 }
 
 // Makinelerin durumunu API'den al (birkaç saniyede bir)
@@ -157,7 +161,7 @@ function timeText(iso) {
 // Bir işin durumunu (son sonuç, ilerleme) gösteren HTML
 function statusHtml(j) {
   const row = statuses[j.machine_id];
-  const s = row && row.status.jobs.find((x) => x.source === j.source && x.target === j.target);
+  const s = row && row.status.jobs.find((x) => x.id === j.id);   // servis durumu işin numarasıyla bildirir
   if (!s) return `<div class="job-status">${esc(t("status.none"))}</div>`;
 
   const problem = s.state === "waiting_access" || s.state === "waiting_retry";
@@ -232,6 +236,7 @@ function showTab(name) {
     $(tab + "-view").hidden = tab !== name;
     $("tab-" + tab).setAttribute("aria-selected", String(tab === name));
   });
+  $("channels-view").hidden = true;   // Bildirim kanalları sayfası Ayarlar'ın içinde: sekme değişince kapanır
   // Üst banttaki sayfa başlığı ve açıklaması, sekmeye göre
   $("page-title").textContent = t("page." + name + ".title");
   $("page-desc").textContent = t("page." + name + ".desc");
@@ -241,7 +246,6 @@ function showTab(name) {
   if (name === "logs") { updateLogClients(); loadLogs(); }
   if (name === "restore") updateRestoreClients();
   if (name === "machines") loadMachines();
-  if (name === "settings") loadAccount();
 }
 
 $("tab-overview").addEventListener("click", () => showTab("overview"));
@@ -281,33 +285,157 @@ $("password-form").addEventListener("submit", (e) => {
   }));
 });
 
-function loadAccount() {
-  $("email-error").hidden = true;
-  $("email-ok").hidden = true;
-  apiJson("/account")
-    .then((account) => { $("email").value = account.email; })
-    .catch((error) => { $("email-error").textContent = t("settings.load_failed", { error: error.message }); $("email-error").hidden = false; });
+// ---- Bildirim kanalları ----
+// Kanallar Ayarlar > Bildirim kanalları sayfasında eklenir, düzenlenir, silinir; iş formunda sadece seçilir.
+// İstekler API'ye gider, API bildirim sistemine iletir (hesap bilgisini API ekler).
+function channelTypeLabel(type) {
+  const key = "channel_type." + type + ".label";
+  return key in TEXTS ? t(key) : type;
+}
+// Kanalın görünen adı: verilmişse adı, yoksa "tür: adres"
+function channelLabel(c) {
+  return c.name || channelTypeLabel(c.type) + ": " + c.address;
+}
+// API'nin ya da bildirim sisteminin hata kodu -> yazı (notification.error.<kod>); bilinmiyorsa HTTP kodu
+function channelErrorText(status, detail) {
+  const key = "notification.error." + detail;
+  return typeof detail === "string" && key in TEXTS ? capitalize(t(key)) : t("channels.failed", { status });
+}
+function channelRequest(method, url, body) {
+  return fetch(API_URL + url, {
+    method,
+    headers: { "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body)
+  }).then((response) => response.json().catch(() => ({})).then((data) => {
+    if (!response.ok) throw new Error(channelErrorText(response.status, data.detail));
+    return data;
+  }));
 }
 
-$("email-form").addEventListener("submit", (e) => {
+function loadChannels() {
+  return channelRequest("GET", "/notification/channels")
+    .then((data) => { channels = data; channelsLoaded = true; channelsError = ""; })
+    .catch((error) => { channelsLoaded = false; channelsError = t("channels.load_failed", { error: error.message }); })
+    .finally(() => {
+      renderChannels();
+      // Form açıksa kutular yenilenir, formdaki seçim korunur (kutular yoksa düzenlenen işin kanalları)
+      const checked = [...$("job-channels").querySelectorAll("input:checked")].map((input) => input.value);
+      const selected = $("job-channels").children.length ? checked : (editIndex !== null ? jobs[editIndex].channel_ids || [] : []);
+      renderJobChannels(selected);
+    });
+}
+
+// İş formundaki kanal kutuları (haftanın günleri gibi); selected: işaretli gelecek kanalların id'leri
+function renderJobChannels(selected = []) {
+  $("job-channels").innerHTML = channels.map((c) =>
+    `<label><input type="checkbox" id="job-channel-${esc(c.id)}" value="${esc(c.id)}"><span>${esc(channelLabel(c))}</span></label>`
+  ).join("");
+  channels.forEach((c) => { $("job-channel-" + c.id).checked = selected.includes(c.id); });
+  $("job-channels").hidden = !channelsLoaded || !channels.length;
+  $("job-channels-hint").textContent = !channelsLoaded ? channelsError
+    : channels.length ? t("form.channels_hint") : t("form.channels_empty");
+}
+
+function renderChannels() {
+  $("channel-error").textContent = channelsError;
+  $("channel-error").hidden = !channelsError;
+  $("channel-list").hidden = !channelsLoaded;
+  $("channel-list").innerHTML = channels.length
+    ? channels.map((c) => `
+      <div class="mrow">
+        <span class="name">${esc(c.name || c.address)}<span class="sub">${esc(c.name
+          ? channelTypeLabel(c.type) + " · " + c.address : channelTypeLabel(c.type))}</span></span>
+        <button class="edit" type="button" data-id="${esc(c.id)}">${esc(t("channels.edit"))}</button>
+        <button class="trash" type="button" data-id="${esc(c.id)}" aria-label="${esc(t("channels.remove"))}" title="${esc(t("channels.remove"))}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6"/></svg></button>
+      </div>`).join("")
+    : `<div class="mrow muted">${esc(t("channels.empty"))}</div>`;
+}
+
+// Kanal formu: yeni kanal ya da düzenlenen kanal (channel: {id, name, type, address})
+function fillChannelForm(channel) {
+  editChannel = channel ? channel.id : null;
+  const types = channelTypes.slice();
+  if (channel && !types.includes(channel.type)) types.push(channel.type);   // türü kapatılmışsa da görünsün
+  $("channel-type").innerHTML = types.map((k) => `<option value="${esc(k)}">${esc(channelTypeLabel(k))}</option>`).join("");
+  if (channel) $("channel-type").value = channel.type;
+  $("channel-name").value = channel ? channel.name || "" : "";
+  $("channel-address").value = channel ? channel.address : "";
+  updateChannelPlaceholder();
+  $("channel-form-title").textContent = channel ? t("channels.edit_title") : t("channels.add_title");
+  $("channel-submit").textContent = channel ? t("common.save") : t("form.add");
+  $("channel-cancel").hidden = !channel;
+  $("channel-form-error").hidden = true;
+}
+function updateChannelPlaceholder() {
+  const key = "channel_type." + $("channel-type").value + ".placeholder";
+  $("channel-address").placeholder = key in TEXTS ? t(key) : "";
+}
+
+function showChannels(open) {
+  $("settings-view").hidden = open;
+  $("channels-view").hidden = !open;
+  if (!open) return;
+  $("channel-ok").hidden = true;
+  fillChannelForm(null);
+  channelRequest("GET", "/notification/types")
+    .then((data) => { channelTypes = data; if (editChannel === null) fillChannelForm(null); })
+    .catch((error) => { $("channel-form-error").textContent = error.message; $("channel-form-error").hidden = false; });
+  loadChannels();
+}
+
+$("channels-open").addEventListener("click", () => showChannels(true));
+$("channels-back").addEventListener("click", () => showChannels(false));
+$("channel-type").addEventListener("change", updateChannelPlaceholder);
+$("channel-cancel").addEventListener("click", () => fillChannelForm(null));
+
+$("channel-form").addEventListener("submit", (e) => {
   e.preventDefault();
-  $("email-error").hidden = true;
-  $("email-ok").hidden = true;
-  const email = $("email").value.trim();
-  if (email && !email.includes("@")) {
-    $("email-error").textContent = t("settings.email_invalid");
-    $("email-error").hidden = false;
+  $("channel-form-error").hidden = true;
+  $("channel-ok").hidden = true;
+  const name = $("channel-name").value.trim();
+  const type = $("channel-type").value;
+  const address = $("channel-address").value.trim();
+  if (!type || !address) {
+    $("channel-form-error").textContent = t("channels.required");
+    $("channel-form-error").hidden = false;
     return;
   }
-  machineRequest("PUT", "/account/email", { email }).then((status) => {
-    if (status === 200) {
-      $("email-ok").textContent = email ? t("settings.email_saved", { email }) : t("settings.email_cleared");
-      $("email-ok").hidden = false;
-    } else {
-      $("email-error").textContent = t("settings.email_failed", { status });
-      $("email-error").hidden = false;
-    }
-  });
+  const request = editChannel === null
+    ? channelRequest("POST", "/notification/channels", { name, type, address })
+    : channelRequest("PUT", "/notification/channels/" + encodeURIComponent(editChannel), { name, type, address });
+  const label = name || address;
+  const okText = editChannel === null ? t("channels.added", { address: label }) : t("channels.saved", { address: label });
+  request
+    .then(() => {
+      fillChannelForm(null);
+      $("channel-ok").textContent = okText;
+      $("channel-ok").hidden = false;
+      loadChannels();
+    })
+    .catch((error) => { $("channel-form-error").textContent = error.message; $("channel-form-error").hidden = false; });
+});
+
+$("channel-list").addEventListener("click", (e) => {
+  const editBtn = e.target.closest(".edit");
+  const trashBtn = e.target.closest(".trash");
+  if (!editBtn && !trashBtn) return;
+  const channel = channels.find((c) => c.id === (editBtn || trashBtn).dataset.id);
+  if (!channel) return;
+  $("channel-error").hidden = true;
+  $("channel-ok").hidden = true;
+  if (editBtn) {
+    fillChannelForm(channel);
+    $("channel-name").focus();
+    return;
+  }
+  // Kanal işlerde kullanılıyorsa onay penceresinde kaç işte olduğu da yazar; silinince o işlerden de çıkar
+  const used = jobs.filter((j) => (j.channel_ids || []).includes(channel.id)).length;
+  const question = used ? t("channels.remove_confirm_used", { address: channel.name || channel.address, n: used })
+    : t("channels.remove_confirm", { address: channel.name || channel.address });
+  if (!confirm(question)) return;
+  channelRequest("DELETE", "/notification/channels/" + encodeURIComponent(channel.id))
+    .then(() => { if (editChannel === channel.id) fillChannelForm(null); loadChannels(); load(); })
+    .catch((error) => { $("channel-error").textContent = error.message; $("channel-error").hidden = false; });
 });
 
 // ---- Makineler ----
@@ -460,7 +588,7 @@ function loadRestore() {
 
   restoreJobs.forEach((j, n) => {
     const box = $("rjob-" + n);
-    postJson("/restore/list", { machine_id: j.machine_id, source: j.source, target: j.target })
+    postJson("/restore/list", { job_id: j.id })
       .then((r) => waitRequest(r.id, run))
       .then((r) => {
         if (r.status === "error") throw new Error(errorText(r.error));
@@ -502,7 +630,7 @@ function downloadOne(box, run) {
   const state = box.closest(".rfile").querySelector(".rstate");
   state.classList.remove("err");
   state.textContent = t("restore.preparing");
-  postJson("/restore/file", { machine_id: job.machine_id, source: job.source, target: job.target, path: box.dataset.path })
+  postJson("/restore/file", { job_id: job.id, path: box.dataset.path })
     .then((r) => waitRequest(r.id, run))
     .then((r) => {
       if (r.status === "error") throw new Error(errorText(r.error));
@@ -635,7 +763,11 @@ function readForm() {
     schedule,
     mode: getSeg("mode"),
     compression: getSeg("compression"),
-    backup_type: getSeg("backup-type")
+    backup_type: getSeg("backup-type"),
+    // Kanallar alınamadıysa seçim yapılamadı: düzenlenen işin kanalları olduğu gibi kalır
+    channel_ids: channelsLoaded
+      ? channels.filter((c) => $("job-channel-" + c.id).checked).map((c) => c.id)
+      : (editIndex !== null ? jobs[editIndex].channel_ids || [] : [])
   };
 }
 
@@ -652,7 +784,6 @@ function render() {
         ${statusHtml(j)}
       </div>`).join("")
     : `<div class="empty"><b>${esc(t("jobs.empty_title"))}</b><br>${esc(t("jobs.empty_hint"))}</div>`;
-  $("config").textContent = JSON.stringify({ jobs }, null, 4);
 }
 
 // Formu bir işin değerleriyle doldur (düzenleme için)
@@ -669,6 +800,7 @@ function fillForm(job) {
   if (job.schedule.time) $("time").value = job.schedule.time;
   if (job.schedule.minutes) $("minutes").value = job.schedule.minutes;
   DAYS.forEach((d) => { $("day-" + d).checked = (job.schedule.days || []).includes(d); });
+  channels.forEach((c) => { $("job-channel-" + c.id).checked = (job.channel_ids || []).includes(c.id); });
   updateScheduleFields();
 }
 
@@ -676,6 +808,7 @@ function openForm(open, index = null) {
   editIndex = open ? index : null;
   form.reset();
   if (open) loadMachines();   // form açılırken yeni kaydolan makineler de listede olsun
+  renderJobChannels();
   updateScheduleFields();
   fillTargetTypes();
   updateTargetField();
@@ -705,12 +838,10 @@ form.addEventListener("submit", (e) => {
     return;
   }
   if (editIndex !== null) {
-    jobs[editIndex] = job;   // düzenlenen işin yerine yeni halini koy
+    saveJob("PUT", "/jobs/" + jobs[editIndex].id, job);   // numarası aynı kalır
   } else {
-    jobs.push(job);
+    saveJob("POST", "/jobs", job);
   }
-  save();
-  render();
   openForm(false);
 });
 
@@ -722,29 +853,9 @@ $("list").addEventListener("click", (e) => {
   }
   const btn = e.target.closest(".del");
   if (!btn) return;
-  jobs.splice(Number(btn.dataset.i), 1);
-  if (editIndex !== null) openForm(false);   // silme sonrası sıralar kayar, açık düzenlemeyi kapat
-  save();
-  render();
+  saveJob("DELETE", "/jobs/" + jobs[Number(btn.dataset.i)].id);
+  if (editIndex !== null) openForm(false);   // liste yenilenince sıralar kayar, açık düzenlemeyi kapat
 });
-
-$("copy-btn").addEventListener("click", () => {
-  const text = $("config").textContent;
-  const done = () => { $("copied").hidden = false; setTimeout(() => { $("copied").hidden = true; }, 1600); };
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(text).then(done, selectConfig);
-  } else {
-    selectConfig();
-  }
-});
-
-function selectConfig() {
-  const range = document.createRange();
-  range.selectNodeContents($("config"));
-  const sel = window.getSelection();
-  sel.removeAllRanges();
-  sel.addRange(range);
-}
 
 // ---- Giriş ----
 let loggedIn = false;
@@ -770,6 +881,7 @@ function showApp() {
   apiJson("/account").then((account) => { $("user-name").textContent = account.username; }).catch(() => {});
   loadMachines();
   loadTargets();
+  loadChannels();
   load();
   loadStatus();
   showTab("overview");
@@ -929,11 +1041,11 @@ function machineState(id) {
 function renderOverview() {
   if (!overview) return;
   const ids = Object.keys(machines).sort((a, b) => machines[a].localeCompare(machines[b]));
-  const problemJobs = new Set(overview.problems.filter((p) => p.job).map((p) => p.machine_id + "|" + p.job));
+  const problemJobs = new Set(overview.problems.filter((p) => p.job_id).map((p) => p.job_id));
 
   // Özet cümle (üst bantta)
   const online = ids.filter((id) => machineState(id).online).length;
-  const okJobs = jobs.filter((j) => !problemJobs.has(j.machine_id + "|" + jobKey(j)) && machineState(j.machine_id).online).length;
+  const okJobs = jobs.filter((j) => !problemJobs.has(j.id) && machineState(j.machine_id).online).length;
   const today = dayKey(apiNow());
   const todayRuns = overview.runs.filter((r) => r.finished.slice(0, 10) === today);
   const runningCount = ids.reduce((n, id) => n + (machineState(id).online && statuses[id]
@@ -1003,8 +1115,8 @@ function renderRuns(ids, today) {
     const days = [...Array(14)].map((_, i) => { const x = new Date(apiNow()); x.setDate(x.getDate() - 13 + i); return dayKey(x); });
     const header = `<div class="lane hours"><span></span><div class="cells">${days.map((k) => `<span>${Number(k.slice(8))}</span>`).join("")}</div></div>`;
     $("ov-runs").innerHTML = header + groups.map((id) => head(id) + jobs.filter((j) => j.machine_id === id).map((j) => {
-      const runs = overview.runs.filter((r) => r.machine_id === id && r.job === jobKey(j));
-      const st = statuses[id] && statuses[id].status.jobs.find((x) => x.source === j.source && x.target === j.target);
+      const runs = overview.runs.filter((r) => r.job_id === j.id);
+      const st = statuses[id] && statuses[id].status.jobs.find((x) => x.id === j.id);
       const cells = days.map((k) => {
         const dayRuns = runs.filter((r) => r.finished.slice(0, 10) === k);
         let cls = "none";
@@ -1027,14 +1139,14 @@ function renderRuns(ids, today) {
   let html = `<div class="lane hours"><span></span><div class="ticks">${hours}</div></div>`;
   html += groups.map((id) => head(id) + jobs.filter((j) => j.machine_id === id).map((j) => {
     let blocks = overview.runs
-      .filter((r) => r.machine_id === id && r.job === jobKey(j))
+      .filter((r) => r.job_id === j.id)
       .map((r) => ({ a: new Date(r.started).getTime(), b: new Date(r.finished).getTime(), r }))
       .filter((x) => x.b >= start && x.a < start + span)
       .map((x) => `<i class="run ${x.r.failed ? "bad" : "ok"}" style="left:${pct(x.a)}%;width:${Math.max(0.4, pct(x.b) - pct(x.a))}%"
         title="${esc(t(x.r.failed ? "overview.run_title_failed" : "overview.run_title",
           { start: timeText(x.r.started).slice(11, 16), end: timeText(x.r.finished).slice(11, 16), files: x.r.files, failed: x.r.failed }))}"></i>`)
       .join("");
-    const st = statuses[id] && statuses[id].status.jobs.find((x) => x.source === j.source && x.target === j.target);
+    const st = statuses[id] && statuses[id].status.jobs.find((x) => x.id === j.id);
     if (day === today && st && st.state === "running" && st.last_run && machineState(id).online) {
       const a = new Date(st.last_run).getTime();
       blocks += `<i class="run live" style="left:${pct(a)}%;width:${Math.max(0.6, pct(now) - pct(a))}%" title="${esc(t("overview.running_title"))}"></i>`;

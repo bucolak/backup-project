@@ -14,3 +14,6 @@ cert/
 
 # Bildirim maillerinin gönderim bilgileri (SMTP şifresi): asla Git'e girmesin
 smtp.json
+
+# Bildirim sistemine bağlantı bilgileri (API anahtarı, callback anahtarı): asla Git'e girmesin
+notification.json

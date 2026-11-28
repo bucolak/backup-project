@@ -6,17 +6,15 @@ import logging
 import os
 import re
 import secrets
-import smtplib
 import sqlite3
-import ssl
 import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
-from email.message import EmailMessage
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
+import requests
 from fastapi import Body, Cookie, Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -198,6 +196,7 @@ JOB_COLUMNS = {
 
 def connect():
     connection = sqlite3.connect(DB_PATH)
+    connection.execute("PRAGMA foreign_keys = ON")   # SQLite'ta yabancı anahtar kuralları (ON DELETE CASCADE) varsayılan olarak kapalı
     connection.execute("""
         CREATE TABLE IF NOT EXISTS jobs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -209,6 +208,16 @@ def connect():
             mode TEXT DEFAULT 'copy',
             compression TEXT DEFAULT 'none',
             backup_type TEXT DEFAULT 'full'
+        )
+    """)
+
+    # İşlerin bildirim kanalları (bir işin birden çok kanalı, bir kanalın birden çok işi olabilir).
+    # channel_id: bildirim sistemindeki kanalın kimliği. İş silinince kanal bağları da silinir (CASCADE).
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS job_channels (
+            job_id INTEGER REFERENCES jobs(id) ON DELETE CASCADE,
+            channel_id TEXT,
+            PRIMARY KEY (job_id, channel_id)
         )
     """)
 
@@ -245,41 +254,51 @@ def connect():
             salt TEXT NOT NULL,
             iterations INTEGER NOT NULL,
             hash TEXT NOT NULL,
-            created_at TEXT,
-            email TEXT
+            created_at TEXT
         )
     """)
 
+    # İşi yollarıyla ("kaynak -> hedef") tutan eski tablolar: iş düzenlenince kayıtları kayboluyordu.
+    # Artık iş numarasıyla (job_id) tutuluyor; eski tablolar silinip yeniden oluşturulur (kayıtları silinir).
+    for table in ("problems", "runs", "job_health"):
+        if "job" in [row[1] for row in connection.execute("PRAGMA table_info(%s)" % table)]:
+            connection.execute("DROP TABLE %s" % table)
+
     # Açık sorunlar: her sorun bir kere açılır (bir mail), düzelince silinir (bir mail).
-    # job: "kaynak -> hedef" (makinenin kendisiyle ilgili sorunda boş)
+    # job_id: sorunun ait olduğu iş (makinenin kendisiyle ilgili sorunda 0)
+    # service_time: sorunun açıldığı an, servisin saatiyle (servisin durumdaki "updated" zamanı).
+    # "Başlayamadı" sorunu, iş bu andan sonra gerçekten başlayınca kapanır (başlama zamanı da servisin saatiyle).
     connection.execute("""
         CREATE TABLE IF NOT EXISTS problems (
             machine_id TEXT,
             kind TEXT,
-            job TEXT,
+            job_id INTEGER,
             opened_at TEXT,
             params TEXT,
-            PRIMARY KEY (machine_id, kind, job)
+            service_time TEXT,
+            PRIMARY KEY (machine_id, kind, job_id)
         )
     """)
 
     # Biten her çalışma (Genel bakış: zaman çizelgesi ve son 14 gün). 30 günden eskiler silinir.
+    # İş silinince çalışmaları da silinir (CASCADE).
     connection.execute("""
         CREATE TABLE IF NOT EXISTS runs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             machine_id TEXT,
-            job TEXT,
+            job_id INTEGER REFERENCES jobs(id) ON DELETE CASCADE,
             started TEXT,
             finished TEXT,
             files INTEGER,
             failed INTEGER,
-            UNIQUE (machine_id, job, finished)
+            UNIQUE (job_id, finished)
         )
     """)
 
     # Genel bakıştaki olay akışı: yedekleme başladı/bitti, sorun açıldı/düzeldi, makine eklendi/çıkarıldı,
     # geri yükleme indirildi. 30 günden eskiler silinir.
     # Cümle saklanmaz: olayın türü (kind), işi (job) ve değerleri (params); panel cümleyi dil dosyasından kurar.
+    # job: o anki "kaynak -> hedef" yazısı (iş sonradan değişse de olay o anki hâlini gösterir)
     # Eski biçimdeki (cümleli) tablo silinip yeniden oluşturulur: eski olaylar silinir.
     if "text" in [row[1] for row in connection.execute("PRAGMA table_info(events)")]:
         connection.execute("DROP TABLE events")
@@ -295,16 +314,16 @@ def connect():
         )
     """)
 
-    # İşlerin en son ne zaman başarılı olduğu ("uzun süredir başarılı olmadı" bildirimi için)
+    # İşlerin en son ne zaman başarılı olduğu ("uzun süredir başarılı olmadı" bildirimi için).
+    # İş silinince kaydı da silinir (CASCADE).
     connection.execute("""
         CREATE TABLE IF NOT EXISTS job_health (
+            job_id INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
             machine_id TEXT,
-            job TEXT,
             first_seen TEXT,
             last_success TEXT,
             last_finished TEXT,
-            last_started TEXT,
-            PRIMARY KEY (machine_id, job)
+            last_started TEXT
         )
     """)
 
@@ -348,17 +367,20 @@ def connect():
     for name, column_type in JOB_COLUMNS.items():
         if name not in existing:
             connection.execute("ALTER TABLE jobs ADD COLUMN %s %s" % (name, column_type))
-    if "email" not in [row[1] for row in connection.execute("PRAGMA table_info(accounts)")]:
-        connection.execute("ALTER TABLE accounts ADD COLUMN email TEXT")
-    if "params" not in [row[1] for row in connection.execute("PRAGMA table_info(problems)")]:
-        connection.execute("ALTER TABLE problems ADD COLUMN params TEXT")
+    if "email" in [row[1] for row in connection.execute("PRAGMA table_info(accounts)")]:
+        # Bildirim e-postası kalktı (bildirimler artık işlerin kanallarına gidiyor): sütun silinir
+        connection.execute("ALTER TABLE accounts DROP COLUMN email")
+    problem_columns = [row[1] for row in connection.execute("PRAGMA table_info(problems)")]
+    if "last_run" in problem_columns:
+        # Önceki deneme (işin son başlama zamanı): düzenlenen işin yeni yolu daha önce çalıştıysa yanlış kapanıyordu
+        connection.execute("ALTER TABLE problems DROP COLUMN last_run")
+    if "service_time" not in problem_columns:
+        connection.execute("ALTER TABLE problems ADD COLUMN service_time TEXT")
     if "code" not in [row[1] for row in connection.execute("PRAGMA table_info(logs)")]:
         # Loglar kod + değer biçimine geçti: eski (cümleli) loglar silinir
         connection.execute("ALTER TABLE logs ADD COLUMN code TEXT")
         connection.execute("ALTER TABLE logs ADD COLUMN params TEXT")
         connection.execute("DELETE FROM logs")
-    if "last_started" not in [row[1] for row in connection.execute("PRAGMA table_info(job_health)")]:
-        connection.execute("ALTER TABLE job_health ADD COLUMN last_started TEXT")
     connection.commit()
 
     return connection
@@ -496,7 +518,6 @@ def pair_machine(body: dict = Body(), account_id: int = Depends(require_login)):
             connection.execute("UPDATE logs SET account_id = ? WHERE machine_id = ? AND account_id IS NULL",
                                (account_id, machine_id))
             add_event_log(connection, machine_id, account_id, "log.machine_added", {"name": name})
-            notify(connection, account_id, machine_id, name, "added")
             add_event(connection, account_id, machine_id, "machine_added")
     except sqlite3.IntegrityError:
         raise HTTPException(409, "duplicate_machine_name")
@@ -538,13 +559,14 @@ def remove_machine(machine_id: str, account_id: int = Depends(require_login)):
     connection = connect()
     name = own_machine(connection, machine_id, account_id)
     with connection:
+        # Bildirim, makinenin işlerinin kanallarına gider: işler silinmeden önce
+        notify(connection, account_id, machine_id, name, "removed")
         connection.execute("DELETE FROM jobs WHERE machine_id = ?", (machine_id,))
         connection.execute(
             "UPDATE machines SET account_id = NULL, pair_code = NULL, pair_expires = NULL WHERE id = ?",
             (machine_id,)
         )
         add_event_log(connection, machine_id, account_id, "log.machine_removed", {"name": name})
-        notify(connection, account_id, machine_id, name, "removed")
         add_event(connection, account_id, machine_id, "machine_removed")
         # Makinenin açık sorunları ve iş kayıtları sessizce silinir (hesapta değil artık)
         connection.execute("DELETE FROM problems WHERE machine_id = ?", (machine_id,))
@@ -563,6 +585,7 @@ def get_targets(account_id: int = Depends(require_login)):
 def get_jobs(session: Optional[str] = Cookie(None), x_machine_id: Optional[str] = Header(None),
              x_machine_secret: Optional[str] = Header(None)):
     # Kimlik başlıklarıyla gelen servis: sadece kendi işleri. Başlıksız gelen panel: giriş gerekli, hesabın makinelerinin işleri.
+    # id: işin kalıcı numarası (iş düzenlense de değişmez); servis durumu bu numarayla bildirir.
     if x_machine_id is not None:
         machine_id = require_machine(x_machine_id, x_machine_secret)
     else:
@@ -571,45 +594,117 @@ def get_jobs(session: Optional[str] = Cookie(None), x_machine_id: Optional[str] 
     connection = connect()
     if machine_id is None:
         rows = connection.execute(
-            "SELECT machine_id, source, target_type, target, schedule, mode, compression, backup_type FROM jobs"
+            "SELECT id, machine_id, source, target_type, target, schedule, mode, compression, backup_type FROM jobs"
             " WHERE machine_id IN (SELECT id FROM machines WHERE account_id = ?) ORDER BY id",
             (account_id,)
         ).fetchall()
-    else:
-        rows = connection.execute(
-            "SELECT machine_id, source, target_type, target, schedule, mode, compression, backup_type FROM jobs WHERE machine_id = ? ORDER BY id",
-            (machine_id,)
-        ).fetchall()
+        # Panel: her işin bildirim kanalları da gider (servislere gitmez, onlar bildirimle ilgilenmez)
+        channels = {}
+        for job_id, channel_id in connection.execute(
+                "SELECT job_id, channel_id FROM job_channels WHERE job_id IN"
+                " (SELECT id FROM jobs WHERE machine_id IN (SELECT id FROM machines WHERE account_id = ?))",
+                (account_id,)):
+            channels.setdefault(job_id, []).append(channel_id)
+        connection.close()
+        return [{"id": job_id, "machine_id": machine_id, "source": source, "target_type": target_type,
+                 "target": target, "schedule": json.loads(schedule), "mode": mode, "compression": compression,
+                 "backup_type": backup_type, "channel_ids": channels.get(job_id, [])}
+                for job_id, machine_id, source, target_type, target, schedule, mode, compression, backup_type in rows]
+    rows = connection.execute(
+        "SELECT id, machine_id, source, target_type, target, schedule, mode, compression, backup_type FROM jobs WHERE machine_id = ? ORDER BY id",
+        (machine_id,)
+    ).fetchall()
     connection.close()
-    return [{"machine_id": machine_id, "source": source, "target_type": target_type,
+    return [{"id": job_id, "machine_id": machine_id, "source": source, "target_type": target_type,
              "target": target, "schedule": json.loads(schedule), "mode": mode, "compression": compression,
              "backup_type": backup_type}
-            for machine_id, source, target_type, target, schedule, mode, compression, backup_type in rows]
+            for job_id, machine_id, source, target_type, target, schedule, mode, compression, backup_type in rows]
 
 
-@app.put("/jobs")
-def save_jobs(jobs: list = Body(), account_id: int = Depends(require_login)):
-    # Panel: bu hesabın bütün işleri gönderilir; sadece bu hesabın makinelerinin işleri değişir
-    connection = connect()
-    own = {row[0] for row in connection.execute("SELECT id FROM machines WHERE account_id = ?", (account_id,))}
-    if any(job.get("machine_id") not in own for job in jobs):
-        connection.close()
+def check_job_body(connection, job, account_id):
+    # Panelden gelen iş: makinesi bu hesabın olmalı, hedef türü yazılmış olmalı
+    if connection.execute("SELECT 1 FROM machines WHERE id = ? AND account_id = ?",
+                          (job.get("machine_id"), account_id)).fetchone() is None:
         raise HTTPException(400, "job_machine_not_in_account")
-    if any(not job.get("target_type") for job in jobs):
-        connection.close()
+    if not job.get("target_type"):
         raise HTTPException(400, "job_target_type_missing")
-    with connection:   # hepsi birlikte kaydedilir ya da hiçbiri
-        connection.execute("DELETE FROM jobs WHERE machine_id IN (SELECT id FROM machines WHERE account_id = ?)",
-                           (account_id,))
-        for job in jobs:
-            connection.execute(
+
+
+def own_job(connection, job_id, account_id):
+    # İş bu hesabın bir makinesine ait olmalı; işin makinesini döndürür
+    row = connection.execute(
+        "SELECT machine_id FROM jobs WHERE id = ? AND machine_id IN (SELECT id FROM machines WHERE account_id = ?)",
+        (job_id, account_id)
+    ).fetchone()
+    if row is None:
+        raise HTTPException(404, "job_not_found")
+    return row[0]
+
+
+def write_job_channels(connection, job_id, job):
+    # İşin kanalları: eskiler silinir, gönderilenler yazılır
+    connection.execute("DELETE FROM job_channels WHERE job_id = ?", (job_id,))
+    for channel_id in set(job.get("channel_ids") or []):
+        connection.execute("INSERT INTO job_channels (job_id, channel_id) VALUES (?, ?)", (job_id, channel_id))
+
+
+@app.post("/jobs", status_code=201)
+def add_job(job: dict = Body(), account_id: int = Depends(require_login)):
+    # Panel: yeni iş -> {"id"}
+    connection = connect()
+    try:
+        check_job_body(connection, job, account_id)
+        with connection:
+            cursor = connection.execute(
                 "INSERT INTO jobs (machine_id, source, target_type, target, schedule, mode, compression, backup_type) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (job["machine_id"], job["source"], job["target_type"], job["target"],
                  json.dumps(job["schedule"]), job.get("mode", "copy"), job.get("compression", "none"),
                  job.get("backup_type", "full"))
             )
-    connection.close()
-    return {"saved": len(jobs)}
+            write_job_channels(connection, cursor.lastrowid, job)
+    finally:
+        connection.close()
+    return {"id": cursor.lastrowid}
+
+
+@app.put("/jobs/{job_id}")
+def update_job(job_id: int, job: dict = Body(), account_id: int = Depends(require_login)):
+    # Panel: işi düzenle. Numarası değişmez: açık sorunları, geçmişi ve kanalları işle birlikte kalır.
+    connection = connect()
+    try:
+        old_machine = own_job(connection, job_id, account_id)
+        check_job_body(connection, job, account_id)
+        with connection:
+            connection.execute(
+                "UPDATE jobs SET machine_id = ?, source = ?, target_type = ?, target = ?, schedule = ?, mode = ?,"
+                " compression = ?, backup_type = ? WHERE id = ?",
+                (job["machine_id"], job["source"], job["target_type"], job["target"],
+                 json.dumps(job["schedule"]), job.get("mode", "copy"), job.get("compression", "none"),
+                 job.get("backup_type", "full"), job_id)
+            )
+            if job["machine_id"] != old_machine:
+                # İş başka makineye taşındı: eski makinedeki sorunları, sağlık kaydı ve geçmişi silinir
+                connection.execute("DELETE FROM problems WHERE job_id = ?", (job_id,))
+                connection.execute("DELETE FROM job_health WHERE job_id = ?", (job_id,))
+                connection.execute("DELETE FROM runs WHERE job_id = ?", (job_id,))
+            write_job_channels(connection, job_id, job)
+    finally:
+        connection.close()
+    return {"saved": True}
+
+
+@app.delete("/jobs/{job_id}")
+def delete_job(job_id: int, account_id: int = Depends(require_login)):
+    # Panel: işi sil. Kanal bağları, sağlık kaydı ve geçmişi CASCADE ile silinir; açık sorunları burada.
+    connection = connect()
+    try:
+        own_job(connection, job_id, account_id)
+        with connection:
+            connection.execute("DELETE FROM problems WHERE job_id = ?", (job_id,))
+            connection.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
+    finally:
+        connection.close()
+    return {"deleted": True}
 
 
 @app.post("/status")
@@ -691,32 +786,23 @@ def get_logs(machine_id: Optional[str] = None, level: Optional[str] = None, limi
 # Hedef türü ne olursa olsun aynı akış: istek tabloya yazılır, servis 5 saniyede bir sorar,
 # listeyi/dosyayı hedeften alıp API'ye gönderir. API hedef türlerini bilmez, bulut token'ı tutmaz.
 
-def find_job(machine_id, source, target, account_id):
-    # İş bu hesabın bir makinesine ait olmalı
+def create_restore(job_id, kind, account_id, path=None):
+    # İsteği kaydeder; servis alıp yerine getirene kadar "pending" kalır.
+    # İş bu hesabın bir makinesine ait olmalı; isteğe işin o anki makinesi, yolları ve hedef türü yazılır.
     connection = connect()
     row = connection.execute(
-        "SELECT target_type FROM jobs WHERE machine_id = ? AND source = ? AND target = ?"
-        " AND machine_id IN (SELECT id FROM machines WHERE account_id = ?)",
-        (machine_id, source, target, account_id)
+        "SELECT machine_id, source, target, target_type FROM jobs"
+        " WHERE id = ? AND machine_id IN (SELECT id FROM machines WHERE account_id = ?)",
+        (job_id, account_id)
     ).fetchone()
-    connection.close()
     if row is None:
+        connection.close()
         raise HTTPException(404, "job_not_found")
-    return row[0]
-
-
-def create_restore(job, kind, account_id, path=None):
-    # İsteği kaydeder; servis alıp yerine getirene kadar "pending" kalır
-    target_type = find_job(job["machine_id"], job["source"], job["target"], account_id)
-    status, files, error = "pending", None, None
-
-    connection = connect()
     with connection:
         cursor = connection.execute(
             "INSERT INTO restore_requests (machine_id, source, target, target_type, kind, path, status, files, error, created_at)"
             " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (job["machine_id"], job["source"], job["target"], target_type, kind, path, status, files, error,
-             datetime.now().isoformat(timespec="seconds"))
+            row + (kind, path, "pending", None, None, datetime.now().isoformat(timespec="seconds"))
         )
     connection.close()
     return {"id": cursor.lastrowid}
@@ -766,14 +852,14 @@ def account_restore(request_id, account_id):
 
 @app.post("/restore/list")
 def restore_list(job: dict = Body(), account_id: int = Depends(require_login)):
-    # Body: {"machine_id", "source", "target"} -> işin hedefindeki dosyaları listeleme isteği
-    return create_restore(job, "list", account_id)
+    # Body: {"job_id"} -> işin hedefindeki dosyaları listeleme isteği
+    return create_restore(job.get("job_id"), "list", account_id)
 
 
 @app.post("/restore/file")
 def restore_file(job: dict = Body(), account_id: int = Depends(require_login)):
-    # Body: {"machine_id", "source", "target", "path"} -> tek bir dosyayı getirme isteği
-    return create_restore(job, "file", account_id, job["path"])
+    # Body: {"job_id", "path"} -> tek bir dosyayı getirme isteği
+    return create_restore(job.get("job_id"), "file", account_id, job.get("path"))
 
 
 @app.get("/restore/requests/{request_id}")
@@ -847,73 +933,38 @@ def restore_error(request_id: int, body: dict = Body(), machine_id: str = Depend
     return {"saved": True}
 
 
-# ---------------- Bildirimler (e-posta) ----------------
-# Mailler hesabın Ayarlar'da girdiği adrese gider; adres boşsa mail gönderilmez.
-# Gönderim bilgileri (SMTP) api klasöründeki smtp.json'dadır; dosya yoksa mail gönderilmez.
-# Her sorun bir kere açılır (problems tablosu): açılınca bir mail, düzelince bir mail.
-SMTP_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "smtp.json")
+# ---------------- Bildirimler ----------------
+# Bildirimleri ayrı bildirim sistemi (notification/) gönderir: API ona mesajı ve hangi kanallara gideceğini söyler,
+# sonucu bildirim sistemi callback ile geri bildirir. Bağlantı bilgileri api klasöründeki notification.json'da
+# (url, api_key, callback_secret, callback_url, panel_url); dosya yoksa bildirim gönderilmez.
+# Her sorun bir kere açılır (problems tablosu): açılınca bir bildirim, düzelince bir bildirim.
+# Mesajın yazıları dil dosyasından: mail.* (başlıklar: problem.<tür>.title / .resolved, event.machine_removed)
+NOTIFICATION_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "notification.json")
+NOTIFICATION_TIMEOUT = 10                # bildirim API'sinin cevabı en fazla kaç saniye beklenir
 OFFLINE_AFTER = timedelta(minutes=10)    # işin zamanından bu kadar sonra hâlâ haber yoksa "ulaşılamıyor"
 OFFLINE_CHECK_SECONDS = 60               # zamanı geçen işler kaç saniyede bir kontrol edilir
 DAYS = ["pzt", "sal", "car", "per", "cum", "cmt", "paz"]   # servisteki gün adlarıyla aynı
 NO_SUCCESS_DAYS = 3                      # bir iş bu kadar gündür hiç başarılı olmadıysa (seyrek işlerde aralığın 2 katı)
 log = logging.getLogger("uvicorn.error")         # API'nin kendi log'u (api-service.err.log)
 
-# Mail türleri: renk (sorun: gri, olumlu: mavi), başlık, açıklama cümlesi, "Ne yapmalı?" önerisi.
-# "_ok" ile bitenler sorunun düzeldiğini bildirir.
+# Mesajın rengi: sorun gri, olumlu (düzeldi, makine çıkarıldı) mavi
 MAIL_GRAY = "#4b5563"
 MAIL_BLUE = "#1d5fa8"
-MAIL_TYPES = {
-    "offline": (MAIL_GRAY, "Makine ulaşılamıyor",
-                "{m} makinesinde bir yedeklemenin zamanı geldi ama makineden haber alınamıyor.",
-                "Makinenin açık ve internete bağlı olduğunu, yedekleme servisinin çalıştığını kontrol edin."),
-    "offline_ok": (MAIL_BLUE, "Makine tekrar çevrimiçi",
-                   "{m} makinesi tekrar bağlandı.", None),
-    "job_failed": (MAIL_GRAY, "Yedekleme başarısız",
-                   "{m} makinesindeki yedekleme işi, tüm yeniden denemelerden sonra da tamamlanamadı.",
-                   "Sebebi kontrol edin. İş bir sonraki zamanında tekrar çalışacak."),
-    "job_failed_ok": (MAIL_BLUE, "Yedekleme tekrar başarılı",
-                      "{m} makinesindeki yedekleme işi tekrar başarıyla tamamlandı.", None),
-    "no_access": (MAIL_GRAY, "Yedekleme başlayamadı",
-                  "{m} makinesindeki yedekleme işi başlayamadı: kaynağa ya da hedefe erişilemiyor.",
-                  "Kaynak klasörün var olduğunu ve hedefe erişilebildiğini kontrol edin. Hedef pCloud ya da "
-                  "Google Drive ise hesabın bağlı olduğunu kontrol edin. Servis erişimi düzenli olarak tekrar dener."),
-    "no_access_ok": (MAIL_BLUE, "Yedekleme tekrar başlayabiliyor",
-                     "{m} makinesindeki yedekleme işi için kaynağa ve hedefe tekrar erişilebiliyor.", None),
-    "disk_full": (MAIL_GRAY, "Hedef disk dolu",
-                  "{m} makinesindeki yedekleme işinin hedef diskinde yeterli boş alan kalmadı.",
-                  "Hedef diskte yer açın ya da işe başka bir hedef seçin."),
-    "disk_full_ok": (MAIL_BLUE, "Hedef diskte yer açıldı",
-                     "{m} makinesindeki yedekleme işi hedef diske tekrar yazabiliyor.", None),
-    "no_success": (MAIL_GRAY, "Yedekleme uzun süredir başarılı olmadı",
-                   "{m} makinesindeki yedekleme işi {days} gündür başarıyla tamamlanmadı.",
-                   "Panelde bu makinenin loglarını kontrol edin."),
-    "no_success_ok": (MAIL_BLUE, "Yedekleme tekrar başarılı",
-                      "{m} makinesindeki yedekleme işi tekrar başarıyla tamamlandı.", None),
-    "added": (MAIL_BLUE, "Makine hesaba eklendi",
-              "{m} makinesi hesabınıza eklendi.", None),
-    "removed": (MAIL_BLUE, "Makine hesaptan çıkarıldı",
-                "{m} makinesi hesabınızdan çıkarıldı. Bu makinenin işleri silindi.", None),
-}
-
-# İşletim sisteminden gelen sık hatalar İngilizce olabilir (Linux, İngilizce Windows): [Errno numara] -> Türkçesi.
-# Servisin kendi mesajları zaten Türkçe; Türkçe Windows'un hataları da Türkçe gelir.
-ERRNO_TEXTS = {2: "Dosya ya da klasör bulunamadı", 5: "Giriş/çıkış hatası", 13: "Erişim izni yok",
-               28: "Diskte yer kalmadı", 30: "Disk salt okunur"}
 ERRNO_PATTERN = re.compile(r"\[Errno (\d+)\] [^:]*(: .*)?$")
 
 
 def translate_os_error(text):
-    # İşletim sisteminin sık İngilizce hatalarını Türkçeye çevirir (log satırları ve mailler için)
+    # Eski biçim (kodsuz) log satırlarındaki işletim sistemi hataları: [Errno numara] -> dil dosyasındaki karşılığı (errno.N)
     if not text:
         return text
     match = ERRNO_PATTERN.search(text)
-    if match and int(match.group(1)) in ERRNO_TEXTS:
-        text = text[:match.start()] + ERRNO_TEXTS[int(match.group(1))] + (match.group(2) or "")
+    if match and "errno.%s" % match.group(1) in TEXTS:
+        text = text[:match.start()] + TEXTS["errno.%s" % match.group(1)] + (match.group(2) or "")
     return text
 
 
 def turkish_error(text):
-    # Maildeki "Sebep" satırı: işletim sistemi hataları çevrilir, ilk harf büyütülür
+    # Mesajdaki "Sebep" satırı: işletim sistemi hataları çevrilir, ilk harf büyütülür
     if not text:
         return text
     text = translate_os_error(text)
@@ -926,26 +977,38 @@ def format_duration(seconds):
     minutes = int(seconds // 60)
     days, minutes = divmod(minutes, 1440)
     hours, minutes = divmod(minutes, 60)
-    parts = [("%d gün" % days) if days else "", ("%d saat" % hours) if hours else "",
-             ("%d dakika" % minutes) if minutes and not days else ""]
-    return " ".join(p for p in parts if p) or "1 dakikadan az"
+    parts = [text("duration.day", {"n": days}) if days else "", text("duration.hour", {"n": hours}) if hours else "",
+             text("duration.minute", {"n": minutes}) if minutes and not days else ""]
+    return " ".join(p for p in parts if p) or text("duration.less_than_minute")
 
 
-def build_mail(kind, machine_name, details, panel_url):
-    # Konu, düz metin ve HTML hâli. details: [(satır adı, değer, yazı tipi sabit genişlikte mi)]
-    color, title, sentence, tip = MAIL_TYPES[kind]
-    now = datetime.now().strftime("%d.%m.%Y %H:%M")
-    rows = [("Makine", machine_name, False)] + details + [("Zaman", now, False)]
-    sentence = sentence.format(m=machine_name, days=dict((r[0], r[1]) for r in rows).get("Gün", ""))
-    rows = [r for r in rows if r[0] != "Gün"]
+def mail_title_code(kind):
+    # Mesaj türünün başlığının kodu: panelin sorun ve olay başlıklarıyla aynı yazılar
+    if kind == "removed":
+        return "event.machine_removed"
+    if kind.endswith("_ok"):
+        return "problem.%s.resolved" % kind[:-3]
+    return "problem.%s.title" % kind
 
-    text = [title, "", sentence, ""] + ["%s: %s" % (label, value) for label, value, _ in rows]
+
+def build_mail(kind, machine_name, details, panel_url, params=None):
+    # Başlık, düz metin ve HTML hâli. details: [(satır adının kodu, değer, yazı tipi sabit genişlikte mi)]
+    # params: açıklama cümlesindeki değerler ({days} gibi)
+    color = MAIL_BLUE if kind.endswith("_ok") or kind == "removed" else MAIL_GRAY
+    title = text(mail_title_code(kind))
+    sentence = text("mail.%s.sentence" % kind, dict(params or {}, machine=machine_name))
+    tip = TEXTS.get("mail.%s.tip" % kind)
+    now = datetime.now().strftime(TEXTS["mail.date_format"])
+    rows = [(text(label), value, mono) for label, value, mono in
+            [("mail.row.machine", machine_name, False)] + details + [("mail.row.time", now, False)]]
+    footer = text("mail.footer")
+
+    lines = [title, "", sentence, ""] + ["%s: %s" % (label, value) for label, value, _ in rows]
     if tip:
-        text += ["", "Ne yapmalı? " + tip]
+        lines += ["", "%s %s" % (text("mail.tip_label"), tip)]
     if panel_url:
-        text += ["", "Panel: " + panel_url]
-    text += ["", "Bu mail yedekleme sistemi tarafından otomatik gönderildi. "
-                 "Bildirim adresini panelde Ayarlar'dan değiştirebilirsiniz."]
+        lines += ["", text("mail.panel_text", {"url": panel_url})]
+    lines += ["", footer]
 
     e = html.escape
     bold_sentence = e(sentence).replace(e(machine_name), "<b>%s</b>" % e(machine_name), 1)
@@ -956,10 +1019,10 @@ def build_mail(kind, machine_name, details, panel_url):
         % (e(label), "font-family:Consolas,monospace;font-size:13px;" if mono else "", e(str(value)))
         for label, value, mono in rows)
     tip_html = ('<div style="background:#f4f6f8;border-radius:8px;padding:12px 14px;font-size:14px;margin-top:4px">'
-                '<b>Ne yapmalı?</b> %s</div>' % e(tip)) if tip else ""
+                '<b>%s</b> %s</div>' % (e(text("mail.tip_label")), e(tip))) if tip else ""
     button = ('<a href="%s" style="display:inline-block;background:#0f6e78;color:#ffffff;padding:10px 18px;'
-              'border-radius:6px;font-weight:600;text-decoration:none;margin-top:16px">Panele git</a>'
-              % e(panel_url)) if panel_url else ""
+              'border-radius:6px;font-weight:600;text-decoration:none;margin-top:16px">%s</a>'
+              % (e(panel_url), e(text("mail.panel_link")))) if panel_url else ""
     body = (
         '<div style="background:#eef1f4;padding:24px 12px;font-family:Segoe UI,Arial,sans-serif">'
         '<div style="max-width:600px;margin:0 auto;background:#ffffff;border:1px solid #d6dce2;border-radius:10px;overflow:hidden">'
@@ -969,59 +1032,89 @@ def build_mail(kind, machine_name, details, panel_url):
         '<div style="padding:22px 24px;color:#16202a;font-size:15px;line-height:1.55">%s'
         '<table style="border-collapse:collapse;width:100%%;margin:14px 0;font-size:14px">%s</table>%s%s</div>'
         '<div style="padding:14px 24px;font-size:12px;color:#5a6875;border-top:1px solid #e5e9ed;background:#fafbfc">'
-        'Bu mail yedekleme sistemi tarafından otomatik gönderildi. Bildirim adresini panelde Ayarlar\'dan değiştirebilirsiniz.'
-        '</div></div></div>'
-        % (color, e(title), e(machine_name), now, bold_sentence, table, tip_html, button))
-    return "%s: %s" % (machine_name, title), "\n".join(text), body
+        '%s</div></div></div>'
+        % (color, e(title), e(machine_name), now, bold_sentence, table, tip_html, button, e(footer, quote=False)))
+    return text("mail.subject", {"machine": machine_name, "title": title}), "\n".join(lines), body
 
 
-def send_mail(to, kind, machine_name, details, on_error):
-    # Maili arka planda gönderir: API'nin cevabı mail gidene kadar beklemesin.
-    # Gönderilemezse on_error(hata metni) çağrılır.
+def notification_settings():
+    # notification.json: her seferinde okunur (değişince API'yi yeniden başlatmak gerekmesin). Okunamazsa None.
+    try:
+        with open(NOTIFICATION_PATH, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError) as error:
+        log.warning("notification.json okunamadı: %s", error)
+        return None
+
+
+def notification_owner(account_id):
+    # Bildirim sisteminde kanalların sahibi: hesap (başka projeler de aynı bildirim sistemini kullanabileceği için önekli)
+    return "backup-account-%d" % account_id
+
+
+def notification_request(settings, method, path, **arguments):
+    # Bildirim API'sine istek (API anahtarı başlıkta). Ulaşılamazsa requests.RequestException.
+    return requests.request(method, settings["url"].rstrip("/") + path, headers={"X-Api-Key": settings["api_key"]},
+                            timeout=NOTIFICATION_TIMEOUT, **arguments)
+
+
+def notification_failed_log(machine_id, account_id, kind, error):
+    # Gönderilemeyen bildirim o makinenin loglarına ERROR satırı olarak yazılır (kod + değerler).
+    # error: bildirim sisteminin hata kodu (invalid_channel, auth_failed ...) -> dil dosyasında notification.error.<kod>
+    log.warning("Bildirim gönderilemedi (%s, %s): %s", machine_id, kind, error)
+    if account_id is None:
+        return   # makine artık bir hesapta değil: sadece API'nin kendi log'una
+    error_connection = connect()
+    with error_connection:
+        error_connection.execute(
+            "INSERT INTO logs (machine_id, account_id, time, level, code, params) VALUES (?, ?, ?, ?, ?, ?)",
+            (machine_id, account_id, datetime.now().isoformat(timespec="milliseconds"), "ERROR",
+             "log.notification_failed", json.dumps({"notification": {"code": mail_title_code(kind)},
+                                                    "error": {"code": "notification.error.%s" % error}}))
+        )
+    error_connection.close()
+
+
+def job_channel_ids(connection, machine_id, job_id):
+    # Bildirimin gideceği kanallar. job_id varsa o işin kanalları, 0 ise makinenin bütün işlerinin kanalları
+    if job_id:
+        rows = connection.execute("SELECT channel_id FROM job_channels WHERE job_id = ?", (job_id,))
+    else:
+        rows = connection.execute(
+            "SELECT DISTINCT job_channels.channel_id FROM job_channels JOIN jobs ON jobs.id = job_channels.job_id"
+            " WHERE jobs.machine_id = ?", (machine_id,))
+    return [row[0] for row in rows]
+
+
+def notify(connection, account_id, machine_id, machine_name, kind, details=(), job_id=0, params=None):
+    # Bildirim sistemine mesaj: işin (job_id) ya da makinenin bütün işlerinin kanallarına. Kanal yoksa gönderilmez.
+    # İstek arka planda gönderilir: API'nin cevabı bildirim sistemini beklemesin.
+    # Bildirim sistemi kabul etmezse ya da ulaşılamazsa makinenin loglarına yazılır, bildirim tekrar denenmez.
+    channel_ids = job_channel_ids(connection, machine_id, job_id)
+    if not channel_ids:
+        return
+    settings = notification_settings()
+    if settings is None:
+        notification_failed_log(machine_id, account_id, kind, "not_configured")
+        return
+    title, plain, body = build_mail(kind, machine_name, list(details), settings.get("panel_url"), params)
+    message = {"owner": notification_owner(account_id), "channel_ids": channel_ids, "title": title, "text": plain,
+               "html": body, "reference": "%s:%s" % (machine_id, kind), "callback_url": settings.get("callback_url")}
+
     def worker():
         try:
-            with open(SMTP_PATH, encoding="utf-8") as f:
-                smtp = json.load(f)
-        except (OSError, ValueError) as error:
-            log.warning("Mail gönderilmedi (smtp.json okunamadı: %s): %s", error, MAIL_TYPES[kind][1])
-            on_error("smtp.json okunamadı: %s" % error)
+            response = notification_request(settings, "POST", "/messages", json=message)
+        except requests.RequestException:
+            notification_failed_log(machine_id, account_id, kind, "unreachable")
             return
-        subject, text, body = build_mail(kind, machine_name, details, smtp.get("panel_url"))
-        message = EmailMessage()
-        message["From"] = smtp["from"]
-        message["To"] = to
-        message["Subject"] = subject
-        message.set_content(text)
-        message.add_alternative(body, subtype="html")
-        try:
-            with smtplib.SMTP(smtp["host"], int(smtp.get("port", 587)), timeout=30) as server:
-                server.starttls(context=ssl.create_default_context())
-                server.login(smtp["username"], smtp["password"])
-                server.send_message(message)
-        except (OSError, smtplib.SMTPException) as error:
-            log.warning("Mail gönderilemedi: %s: %s", subject, error)
-            on_error(str(error))
+        if response.status_code != 202:
+            try:
+                error = response.json().get("detail")
+            except ValueError:
+                error = None
+            notification_failed_log(machine_id, account_id, kind, error if isinstance(error, str) else "rejected")
+
     threading.Thread(target=worker, daemon=True).start()
-
-
-def notify(connection, account_id, machine_id, machine_name, kind, details=()):
-    # Hesabın e-posta adresine mail. Gönderilemezse o makinenin loglarına ERROR satırı yazılır.
-    row = connection.execute("SELECT email FROM accounts WHERE id = ?", (account_id,)).fetchone()
-    if row is None or not row[0]:
-        return
-    title = MAIL_TYPES[kind][1]
-
-    def mail_error(error):
-        error_connection = connect()
-        with error_connection:
-            error_connection.execute(
-                "INSERT INTO logs (machine_id, account_id, time, level, message, error) VALUES (?, ?, ?, ?, ?, ?)",
-                (machine_id, account_id, datetime.now().isoformat(timespec="milliseconds"), "ERROR",
-                 translate_os_error("Mail gönderilemedi (%s): %s" % (title, error)), None)
-            )
-        error_connection.close()
-
-    send_mail(row[0], kind, machine_name, list(details), mail_error)
 
 
 def add_event(connection, account_id, machine_id, kind, job=None, params=None, time=None):
@@ -1032,29 +1125,31 @@ def add_event(connection, account_id, machine_id, kind, job=None, params=None, t
     )
 
 
-def open_problem(connection, account_id, machine_id, machine_name, kind, job, details, params):
+def open_problem(connection, account_id, machine_id, machine_name, kind, job_id, job_text, details, params, service_time=None):
     # Sorun zaten açıksa hiçbir şey yapma (sorun başına tek mail).
+    # job_id: sorunun işi (makinenin kendisiyle ilgili sorunda 0); job_text: olay akışı için "kaynak -> hedef"
     # details: mail için satırlar; params: panel için değerler (panel cümleyi dil dosyasından kurar)
     cursor = connection.execute(
-        "INSERT OR IGNORE INTO problems (machine_id, kind, job, opened_at, params) VALUES (?, ?, ?, ?, ?)",
-        (machine_id, kind, job, datetime.now().isoformat(timespec="seconds"), json.dumps(params))
+        "INSERT OR IGNORE INTO problems (machine_id, kind, job_id, opened_at, params, service_time) VALUES (?, ?, ?, ?, ?, ?)",
+        (machine_id, kind, job_id, datetime.now().isoformat(timespec="seconds"), json.dumps(params), service_time)
     )
     if cursor.rowcount:
-        notify(connection, account_id, machine_id, machine_name, kind, details)
-        add_event(connection, account_id, machine_id, "problem", job, dict(params, problem=kind))
+        notify(connection, account_id, machine_id, machine_name, kind, details, job_id, params)
+        add_event(connection, account_id, machine_id, "problem", job_text, dict(params, problem=kind))
 
 
-def close_problem(connection, account_id, machine_id, machine_name, kind, job, details):
+def close_problem(connection, account_id, machine_id, machine_name, kind, job_id, job_text, details):
     # Sorun açıksa kapat ve "düzeldi" maili gönder (sorunun ne kadar sürdüğüyle)
-    row = connection.execute("SELECT opened_at FROM problems WHERE machine_id = ? AND kind = ? AND job = ?",
-                             (machine_id, kind, job)).fetchone()
+    row = connection.execute("SELECT opened_at FROM problems WHERE machine_id = ? AND kind = ? AND job_id = ?",
+                             (machine_id, kind, job_id)).fetchone()
     if row is None:
         return
-    connection.execute("DELETE FROM problems WHERE machine_id = ? AND kind = ? AND job = ?", (machine_id, kind, job))
+    connection.execute("DELETE FROM problems WHERE machine_id = ? AND kind = ? AND job_id = ?",
+                       (machine_id, kind, job_id))
     seconds = (datetime.now() - datetime.fromisoformat(row[0])).total_seconds()
     notify(connection, account_id, machine_id, machine_name, kind + "_ok",
-           list(details) + [("Sorun süresi", format_duration(seconds), False)])
-    add_event(connection, account_id, machine_id, "resolved", job, {"problem": kind, "seconds": int(seconds)})
+           list(details) + [("mail.row.duration", format_duration(seconds), False)], job_id)
+    add_event(connection, account_id, machine_id, "resolved", job_text, {"problem": kind, "seconds": int(seconds)})
 
 
 def schedule_gap_days(schedule):
@@ -1077,41 +1172,44 @@ def check_status(connection, machine_id, status):
     if account_id is None:
         return   # hesaba bağlı olmayan makine için bildirim yok
 
-    close_problem(connection, account_id, machine_id, name, "offline", "", [])
+    close_problem(connection, account_id, machine_id, name, "offline", 0, "", [])
 
-    target_types = {(source, target): target_type for source, target, target_type in connection.execute(
-        "SELECT source, target, target_type FROM jobs WHERE machine_id = ?", (machine_id,))}
+    # İşler numarasıyla (id) tanınır. Numarası olmayan ya da bu makinede artık olmayan (silinmiş) iş atlanır:
+    # servis işlerin son hâlini API'den alana kadar silinen işi bir süre daha bildirebilir.
+    target_types = {job_id: target_type for job_id, target_type in connection.execute(
+        "SELECT id, target_type FROM jobs WHERE machine_id = ?", (machine_id,))}
     now = datetime.now()
-    current = []
     for job in status.get("jobs", []):
-        key = job["source"] + " -> " + job["target"]
-        current.append(key)
+        job_id = job.get("id")
+        if job_id not in target_types:
+            continue
+        key = job["source"] + " -> " + job["target"]   # olay akışında ve mailde görünen yazı
         # Hedef türünün adı: dil dosyasından (target.<tür>.label)
-        target_type = target_types.get((job["source"], job["target"]))
+        target_type = target_types[job_id]
         target_label = TEXTS.get("target.%s.label" % target_type, "")
-        job_rows = [("Kaynak", job["source"], True),
-                    ("Hedef", job["target"] + (" (%s)" % target_label if target_label else ""), True)]
+        job_rows = [("mail.row.source", job["source"], True),
+                    ("mail.row.target", job["target"] + (" (%s)" % target_label if target_label else ""), True)]
         # Hata servisten kod + değer olarak gelir: mail için cümleye çevrilir, panele kod olarak gider
-        reason = [("Sebep", turkish_error(error_text(job["last_error"])), False)] if job.get("last_error") else []
+        reason = [("mail.row.reason", turkish_error(error_text(job["last_error"])), False)] if job.get("last_error") else []
         error = {"error": job["last_error"]} if job.get("last_error") else {}
         result = job.get("last_result")
         state = job.get("state")
 
         # Çalışma geçmişi: başlayan ve biten her çalışma kaydedilir (Genel bakış)
         connection.execute(
-            "INSERT OR IGNORE INTO job_health (machine_id, job, first_seen) VALUES (?, ?, ?)",
-            (machine_id, key, now.isoformat(timespec="seconds"))
+            "INSERT OR IGNORE INTO job_health (job_id, machine_id, first_seen) VALUES (?, ?, ?)",
+            (job_id, machine_id, now.isoformat(timespec="seconds"))
         )
-        last_started = connection.execute("SELECT last_started FROM job_health WHERE machine_id = ? AND job = ?",
-                                          (machine_id, key)).fetchone()[0]
+        last_started = connection.execute("SELECT last_started FROM job_health WHERE job_id = ?",
+                                          (job_id,)).fetchone()[0]
         if state == "running" and job.get("last_run") and job["last_run"] != last_started:
-            connection.execute("UPDATE job_health SET last_started = ? WHERE machine_id = ? AND job = ?",
-                               (job["last_run"], machine_id, key))
+            connection.execute("UPDATE job_health SET last_started = ? WHERE job_id = ?",
+                               (job["last_run"], job_id))
             add_event(connection, account_id, machine_id, "run_started", key, time=job["last_run"])
         if result and result.get("finished"):
             cursor = connection.execute(
-                "INSERT OR IGNORE INTO runs (machine_id, job, started, finished, files, failed) VALUES (?, ?, ?, ?, ?, ?)",
-                (machine_id, key, job.get("last_run") or result["finished"], result["finished"], result["files"], result["failed"])
+                "INSERT OR IGNORE INTO runs (machine_id, job_id, started, finished, files, failed) VALUES (?, ?, ?, ?, ?, ?)",
+                (machine_id, job_id, job.get("last_run") or result["finished"], result["finished"], result["files"], result["failed"])
             )
             if cursor.rowcount and result["failed"] == 0:
                 add_event(connection, account_id, machine_id, "run_ok", key, {"files": result["files"]}, result["finished"])
@@ -1121,46 +1219,47 @@ def check_status(connection, machine_id, status):
 
         # A: tüm denemelerden sonra hatalı dosya kaldı
         if result and result["failed"] > 0 and state not in ("running", "waiting_retry"):
-            open_problem(connection, account_id, machine_id, name, "job_failed", key,
-                         job_rows + [("Sonuç", "%d dosyadan %d tanesi kopyalanamadı" % (result["files"], result["failed"]), False)]
+            open_problem(connection, account_id, machine_id, name, "job_failed", job_id, key,
+                         job_rows + [("mail.row.result", text("problem.job_failed.detail",
+                                                              {"files": result["files"], "failed": result["failed"]}), False)]
                          + reason, dict(error, files=result["files"], failed=result["failed"]))
         elif result and result["failed"] == 0:
-            close_problem(connection, account_id, machine_id, name, "job_failed", key, job_rows)
+            close_problem(connection, account_id, machine_id, name, "job_failed", job_id, key, job_rows)
 
-        # C: iş başlayamıyor (kaynak/hedef erişilemiyor, token geçersiz)
+        # C: iş başlayamıyor (kaynak/hedef erişilemiyor, token geçersiz).
+        # Sorun ancak iş gerçekten başlayınca kapanır: çalışıyorsa ya da son başlama zamanı sorunun açıldığı andan
+        # sonraysa (ikisi de servisin saatiyle). İş düzenlenince servis yeni yolu henüz denememiş olabilir; yeni yol
+        # daha önce çalışmışsa bile o eski çalışma sorunu kapatmaz.
         if state == "waiting_access":
-            open_problem(connection, account_id, machine_id, name, "no_access", key, job_rows + reason, error)
+            open_problem(connection, account_id, machine_id, name, "no_access", job_id, key, job_rows + reason, error,
+                         status.get("updated"))
         else:
-            close_problem(connection, account_id, machine_id, name, "no_access", key, job_rows)
+            row = connection.execute(
+                "SELECT service_time FROM problems WHERE machine_id = ? AND kind = 'no_access' AND job_id = ?",
+                (machine_id, job_id)).fetchone()
+            if row and (state == "running" or (job.get("last_run") and job["last_run"] > (row[0] or ""))):
+                close_problem(connection, account_id, machine_id, name, "no_access", job_id, key, job_rows)
 
         # D: hedef diskte yer kalmadı
         if isinstance(job.get("last_error"), dict) and job["last_error"].get("code") == "error.disk_full":
-            open_problem(connection, account_id, machine_id, name, "disk_full", key, job_rows + reason, error)
+            open_problem(connection, account_id, machine_id, name, "disk_full", job_id, key, job_rows + reason, error)
         else:
-            close_problem(connection, account_id, machine_id, name, "disk_full", key, job_rows)
+            close_problem(connection, account_id, machine_id, name, "disk_full", job_id, key, job_rows)
 
         # E: iş uzun süredir hiç başarılı olmadı
         first_seen, last_success, last_finished = connection.execute(
-            "SELECT first_seen, last_success, last_finished FROM job_health WHERE machine_id = ? AND job = ?",
-            (machine_id, key)
+            "SELECT first_seen, last_success, last_finished FROM job_health WHERE job_id = ?", (job_id,)
         ).fetchone()
         if result and result["failed"] == 0 and result["finished"] != last_finished:
             last_success = now.isoformat(timespec="seconds")
-            connection.execute("UPDATE job_health SET last_success = ?, last_finished = ? WHERE machine_id = ? AND job = ?",
-                               (last_success, result["finished"], machine_id, key))
-            close_problem(connection, account_id, machine_id, name, "no_success", key, job_rows)
+            connection.execute("UPDATE job_health SET last_success = ?, last_finished = ? WHERE job_id = ?",
+                               (last_success, result["finished"], job_id))
+            close_problem(connection, account_id, machine_id, name, "no_success", job_id, key, job_rows)
         gap = schedule_gap_days(job.get("schedule", {}))
         limit = timedelta(days=NO_SUCCESS_DAYS if gap <= NO_SUCCESS_DAYS else 2 * gap)
         if now - datetime.fromisoformat(last_success or first_seen) > limit:
-            open_problem(connection, account_id, machine_id, name, "no_success", key,
-                         [("Gün", limit.days, False)] + job_rows + reason, {"days": limit.days})
-
-    # Silinen işlerin sorunları ve kayıtları sessizce kaldırılır
-    marks = ",".join("?" * len(current))
-    connection.execute("DELETE FROM problems WHERE machine_id = ? AND job != '' AND job NOT IN (%s)" % marks,
-                       [machine_id] + current)
-    connection.execute("DELETE FROM job_health WHERE machine_id = ? AND job NOT IN (%s)" % marks,
-                       [machine_id] + current)
+            open_problem(connection, account_id, machine_id, name, "no_success", job_id, key,
+                         job_rows + reason, {"days": limit.days})
 
 
 def last_due_time(schedule, last_run, now):
@@ -1196,21 +1295,20 @@ def check_offline():
     with connection:
         for machine_id, account_id, name, updated_at, status in machines:
             last_seen = datetime.fromisoformat(updated_at)
-            last_runs = {(job["source"], job["target"]): job.get("last_run")
-                         for job in json.loads(status).get("jobs", [])}
+            last_runs = {job.get("id"): job.get("last_run") for job in json.loads(status).get("jobs", [])}
             missed = []
-            for source, target, schedule in connection.execute(
-                    "SELECT source, target, schedule FROM jobs WHERE machine_id = ?", (machine_id,)).fetchall():
-                last_run = last_runs.get((source, target))
+            for job_id, source, target, schedule in connection.execute(
+                    "SELECT id, source, target, schedule FROM jobs WHERE machine_id = ?", (machine_id,)).fetchall():
+                last_run = last_runs.get(job_id)
                 due = last_due_time(json.loads(schedule), datetime.fromisoformat(last_run) if last_run else None, now)
                 if due is not None and last_seen < due and now - due >= OFFLINE_AFTER:
                     missed.append((due, source, target))
             if missed:
                 due, source, target = min(missed)   # zamanı ilk geçen iş
-                open_problem(connection, account_id, machine_id, name, "offline", "", [
-                    ("Kaynak", source, True), ("Hedef", target, True),
-                    ("Yedekleme zamanı", due.strftime("%d.%m.%Y %H:%M"), False),
-                    ("Son haber", last_seen.strftime("%d.%m.%Y %H:%M"), False)],
+                open_problem(connection, account_id, machine_id, name, "offline", 0, "", [
+                    ("mail.row.source", source, True), ("mail.row.target", target, True),
+                    ("mail.row.due", due.strftime(TEXTS["mail.date_format"]), False),
+                    ("mail.row.last_seen", last_seen.strftime(TEXTS["mail.date_format"]), False)],
                     {"due": due.isoformat(timespec="minutes"), "last_seen": last_seen.isoformat(timespec="minutes")})
     connection.close()
 
@@ -1234,13 +1332,15 @@ def overview(day: Optional[str] = None, account_id: int = Depends(require_login)
     own = "SELECT id FROM machines WHERE account_id = ?"
     connection = connect()
     problems = connection.execute(
-        "SELECT problems.machine_id, machines.name, problems.kind, problems.job, problems.opened_at, problems.params"
-        " FROM problems JOIN machines ON machines.id = problems.machine_id"
+        # job: işin şu anki "kaynak -> hedef" yazısı (makinenin kendisiyle ilgili sorunda boş)
+        "SELECT problems.machine_id, machines.name, problems.kind, problems.job_id,"
+        " COALESCE(jobs.source || ' -> ' || jobs.target, ''), problems.opened_at, problems.params"
+        " FROM problems JOIN machines ON machines.id = problems.machine_id LEFT JOIN jobs ON jobs.id = problems.job_id"
         " WHERE machines.account_id = ? ORDER BY problems.opened_at", (account_id,)
     ).fetchall()
     since = min((now - timedelta(days=14)).strftime("%Y-%m-%dT00:00:00"), day + "T00:00:00")   # 14 gün ya da seçilen gün
     runs = connection.execute(
-        "SELECT machine_id, job, started, finished, files, failed FROM runs"
+        "SELECT machine_id, job_id, started, finished, files, failed FROM runs"
         " WHERE machine_id IN (%s) AND finished >= ? ORDER BY finished" % own, (account_id, since)
     ).fetchall()
     events = connection.execute(
@@ -1252,9 +1352,9 @@ def overview(day: Optional[str] = None, account_id: int = Depends(require_login)
     connection.close()
     return {
         "now": now.isoformat(timespec="seconds"),
-        "problems": [{"machine_id": m, "machine_name": n, "kind": k, "job": j, "opened_at": o,
-                      "params": json.loads(p) if p else {}} for m, n, k, j, o, p in problems],
-        "runs": [{"machine_id": m, "job": j, "started": s, "finished": f, "files": fi, "failed": fa}
+        "problems": [{"machine_id": m, "machine_name": n, "kind": k, "job_id": i, "job": j, "opened_at": o,
+                      "params": json.loads(p) if p else {}} for m, n, k, i, j, o, p in problems],
+        "runs": [{"machine_id": m, "job_id": j, "started": s, "finished": f, "files": fi, "failed": fa}
                  for m, j, s, f, fi, fa in runs],
         "events": [{"machine_id": m, "machine_name": n, "time": t, "kind": k, "job": j,
                     "params": json.loads(p) if p else {}} for m, n, t, k, j, p in events],
@@ -1264,12 +1364,11 @@ def overview(day: Optional[str] = None, account_id: int = Depends(require_login)
 # ---------------- Ayarlar ----------------
 @app.get("/account")
 def get_account(account_id: int = Depends(require_login)):
-    # Panel: hesabın kullanıcı adı ve bildirim e-postası
+    # Panel: hesabın kullanıcı adı
     connection = connect()
-    username, email = connection.execute("SELECT username, email FROM accounts WHERE id = ?",
-                                         (account_id,)).fetchone()
+    username = connection.execute("SELECT username FROM accounts WHERE id = ?", (account_id,)).fetchone()[0]
     connection.close()
-    return {"username": username, "email": email or ""}
+    return {"username": username}
 
 
 @app.put("/account/password")
@@ -1311,17 +1410,93 @@ def change_password(body: dict = Body(), session: Optional[str] = Cookie(None)):
     return {"changed": True}
 
 
-@app.put("/account/email")
-def set_email(body: dict = Body(), account_id: int = Depends(require_login)):
-    # Panel: bildirim e-postası (boş bırakılırsa mail gönderilmez)
-    email = body.get("email")
-    if not isinstance(email, str):
-        raise HTTPException(400, "email_not_text")
-    email = email.strip()
-    if email and "@" not in email:
-        raise HTTPException(400, "invalid_email")
+# ---------------- Bildirim kanalları (panel -> API -> bildirim sistemi) ----------------
+# Panel bildirim sistemiyle doğrudan konuşmaz: API araya girer (proxy), hesabı (owner) kendisi ekler
+# ve API anahtarını panele göstermez. Bildirim sisteminin hata kodları olduğu gibi panele gider;
+# API'nin kendi hata kodları da aynı biçimde (dil dosyasında hepsi notification.error.<kod>).
+def notification_proxy(method, path, **arguments):
+    settings = notification_settings()
+    if settings is None:
+        raise HTTPException(503, "not_configured")
+    try:
+        response = notification_request(settings, method, path, **arguments)
+    except requests.RequestException:
+        raise HTTPException(503, "unreachable")
+    if response.status_code == 401:
+        # Bildirim sistemi API anahtarını kabul etmedi: panelin oturumuyla ilgisi yok, 401 olarak gitmesin
+        raise HTTPException(502, "invalid_api_key")
+    try:
+        content = response.json()
+    except ValueError:
+        raise HTTPException(502, "bad_response")
+    if response.status_code >= 400:
+        raise HTTPException(response.status_code, content.get("detail") if isinstance(content, dict) else None)
+    return content
+
+
+@app.get("/notification/types")
+def get_notification_types(account_id: int = Depends(require_login)):
+    # Panel: kullanılabilir kanal türleri (bildirim sisteminde açık olanlar)
+    return notification_proxy("GET", "/types")
+
+
+@app.get("/notification/channels")
+def get_notification_channels(account_id: int = Depends(require_login)):
+    # Panel: bu hesabın kanalları
+    return notification_proxy("GET", "/channels", params={"owner": notification_owner(account_id)})
+
+
+@app.post("/notification/channels", status_code=201)
+def add_notification_channel(body: dict = Body(), account_id: int = Depends(require_login)):
+    # Panel: Body {"type", "address", "name"} -> yeni kanal ({"id"})
+    return notification_proxy("POST", "/channels", json={"owner": notification_owner(account_id),
+                                                         "type": body.get("type"), "address": body.get("address"),
+                                                         "name": body.get("name") or ""})
+
+
+@app.put("/notification/channels/{channel_id}")
+def update_notification_channel(channel_id: str, body: dict = Body(), account_id: int = Depends(require_login)):
+    # Panel: Body {"type", "address", "name"}
+    return notification_proxy("PUT", "/channels/" + channel_id, params={"owner": notification_owner(account_id)},
+                              json={"type": body.get("type"), "address": body.get("address"),
+                                    "name": body.get("name") or ""})
+
+
+@app.delete("/notification/channels/{channel_id}")
+def delete_notification_channel(channel_id: str, account_id: int = Depends(require_login)):
+    # Panel: kanalı sil; bu hesabın işlerinden de çıkarılır
+    result = notification_proxy("DELETE", "/channels/" + channel_id, params={"owner": notification_owner(account_id)})
     connection = connect()
     with connection:
-        connection.execute("UPDATE accounts SET email = ? WHERE id = ?", (email, account_id))
+        connection.execute(
+            "DELETE FROM job_channels WHERE channel_id = ? AND job_id IN"
+            " (SELECT id FROM jobs WHERE machine_id IN (SELECT id FROM machines WHERE account_id = ?))",
+            (channel_id, account_id))
     connection.close()
-    return {"email": email}
+    return result
+
+
+@app.post("/notification/callback")
+async def notification_callback(request: Request, x_signature: Optional[str] = Header(None)):
+    # Bildirim sistemi: bir mesajın sonucu {"id", "reference", "status", "error"}. Giriş yok; imza (X-Signature)
+    # gövdenin callback_secret ile HMAC-SHA256'sı olmalı. Gönderilemeyen (failed) mesaj makinenin loglarına yazılır.
+    # reference: "<makine_id>:<tür>"
+    body = await request.body()
+    settings = notification_settings()
+    secret = (settings or {}).get("callback_secret")
+    if not secret or not x_signature:
+        raise HTTPException(401, "invalid_signature")
+    expected = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, x_signature):
+        raise HTTPException(401, "invalid_signature")
+    try:
+        result = json.loads(body)
+        machine_id, kind = result["reference"].rsplit(":", 1)
+    except (ValueError, KeyError, AttributeError):
+        raise HTTPException(400, "invalid_callback")
+    if result.get("status") == "failed":
+        connection = connect()
+        row = connection.execute("SELECT account_id FROM machines WHERE id = ?", (machine_id,)).fetchone()
+        connection.close()
+        notification_failed_log(machine_id, row[0] if row else None, kind, result.get("error") or "unknown")
+    return {"received": True}
