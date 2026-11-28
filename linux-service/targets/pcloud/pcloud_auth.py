@@ -1,11 +1,14 @@
-import json, webbrowser, requests
+import json, os, webbrowser, requests
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlencode, urlparse, parse_qs
 
 PORT = 65432
 REDIRECT_URI = f"http://localhost:{PORT}/"
 
-with open("pcloud_credentials.json", "r", encoding="utf-8") as f:
+# Bu dosya servis klasörünün targets/pcloud/ klasöründe; credential ve token dosyaları servis klasöründe durur
+SERVICE_DIR = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+
+with open(os.path.join(SERVICE_DIR, "pcloud_credentials.json"), "r", encoding="utf-8") as f:
     app = json.load(f)
 
 result = {}
@@ -48,7 +51,7 @@ data = response.json()
 if data["result"] != 0:
     print("Token hatası:", data.get("error"))
 else:
-    with open("pcloud_token.json", "w", encoding="utf-8") as f:
+    with open(os.path.join(SERVICE_DIR, "pcloud_token.json"), "w", encoding="utf-8") as f:
         json.dump({"api": "https://" + result["hostname"],
                    "access_token": data["access_token"]}, f, indent=4)
     print("Token pcloud_token.json dosyasına kaydedildi")
