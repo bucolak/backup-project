@@ -22,11 +22,17 @@ from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from zipfile import ZIP_DEFLATED, ZipFile
 
+import servicemanager
 import win32event
 import win32service
 import win32serviceutil
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+# Servisin klasörü: kurulum dosyasıyla kurulduysa (PyInstaller ile .exe'ye çevrilmiş) exe'nin klasörü,
+# python service.py ile çalıştırılıyorsa service.py'nin klasörü
+if getattr(sys, "frozen", False):
+    BASE_DIR = os.path.dirname(sys.executable)
+else:
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 TARGETS_DIR = os.path.join(BASE_DIR, "targets")   # her hedef türü burada kendi klasöründe: local/, pcloud/, gdrive/ ...
 MACHINE_PATH = os.path.join(BASE_DIR, "machine.json")   # API'nin verdiği kimlik: id + gizli anahtar
@@ -1334,4 +1340,11 @@ class BackupService(win32serviceutil.ServiceFramework):
 
 
 if __name__ == "__main__":
-    win32serviceutil.HandleCommandLine(BackupService)
+    if len(sys.argv) == 1 and getattr(sys, "frozen", False):
+        # Windows servisi başlatıyor (exe argümansız çalıştırıldı): servisi Windows'un servis yöneticisine bağla
+        servicemanager.Initialize()
+        servicemanager.PrepareToHostSingle(BackupService)
+        servicemanager.StartServiceCtrlDispatcher()
+    else:
+        # Komut satırı: install / start / stop / remove ... (kurulum dosyası da bunları kullanır)
+        win32serviceutil.HandleCommandLine(BackupService)
