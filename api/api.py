@@ -5,7 +5,9 @@ import json
 import logging
 import os
 import re
+import io
 import secrets
+import tarfile
 import threading
 import time
 import uuid
@@ -15,14 +17,14 @@ from typing import Optional
 
 import requests
 from fastapi import Body, Cookie, Depends, FastAPI, Header, HTTPException, Request, Response
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import Text, cast, delete, exists, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from starlette.background import BackgroundTask
 
 # Veritabanı bağlantısı ve tablolar models.py'de (SQLAlchemy)
-from models import (Account, Event, Job, JobChannel, JobHealth, Log, Machine, MachineStatus, Problem,
+from models import (Account, EnrollCode, Event, Job, JobChannel, JobHealth, Log, Machine, MachineStatus, Problem,
                     RestoreRequest, Run, Session)
 
 LOG_RETENTION_DAYS = 30   # API'de kaç günlük log tutulacak
@@ -30,7 +32,11 @@ WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "web") 
 RESTORE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "restore_tmp")   # servisten gelen dosyalar, indirilene kadar
 PASSWORD_ITERATIONS = 600_000   # şifre hash'i kaç tur hesaplanır: tahmin denemelerini yavaşlatır (create_account.py de kullanır)
 PASSWORD_MIN_LENGTH = 8         # yeni şifre en az kaç karakter olmalı (create_account.py de kullanır)
-LANG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lang")   # dil dosyaları: tr.json ...; hangisi kullanılacak: language.json
+LANG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lang")
+ROOT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+LINUX_SERVICE_DIR = os.path.join(ROOT_DIR, "linux-service")   # Linux kurulumunun indirdiği servis dosyaları
+DOWNLOADS_DIR = os.path.join(ROOT_DIR, "downloads")           # Windows kurulum dosyası (Git'te değil, elle konur)
+WINDOWS_SETUP = "backup-setup.exe"   # dil dosyaları: tr.json ...; hangisi kullanılacak: language.json
 
 
 def load_language():
@@ -98,6 +104,45 @@ def get_language():
     return {"language": LANGUAGE, "texts": TEXTS}
 
 
+# ---------------- Kurulum dosyaları ----------------
+# Giriş istemez: kurulum dosyaları herkese açık, makineyi hesaba ekleyen şey kurulum kodu.
+@app.get("/install.sh")
+def linux_install_script(request: Request):
+    # Linux kurulumu: curl -fsSL https://<sunucu>/install.sh | sudo bash -s <kod>
+    # Betiğin içine API'nin adresi yazılır (isteğin geldiği adres): servis aynı adrese bağlanır
+    with open(os.path.join(LINUX_SERVICE_DIR, "install.sh"), encoding="utf-8") as f:
+        script = f.read().replace("\r\n", "\n")   # Windows'ta CRLF'e dönmüşse bash çalıştıramaz
+    return PlainTextResponse(script.replace("__API_URL__", str(request.base_url).rstrip("/")),
+                             media_type="text/x-shellscript")
+
+
+@app.get("/downloads/linux-service.tar.gz")
+def linux_service_files():
+    # Linux servisinin dosyaları (install.sh indirir): service.py, requirements.txt ve targets/ altındaki .py dosyaları.
+    # Makineye özel dosyalar (machine.json, config.json, token'lar, loglar) gönderilmez.
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+        for name in ("service.py", "requirements.txt"):
+            archive.add(os.path.join(LINUX_SERVICE_DIR, name), arcname=name)
+        targets = os.path.join(LINUX_SERVICE_DIR, "targets")
+        for folder, _, files in os.walk(targets):
+            for name in sorted(files):
+                if name.endswith(".py"):
+                    path = os.path.join(folder, name)
+                    archive.add(path, arcname=os.path.relpath(path, LINUX_SERVICE_DIR))
+    return Response(buffer.getvalue(), media_type="application/gzip",
+                    headers={"Content-Disposition": 'attachment; filename="linux-service.tar.gz"'})
+
+
+@app.get("/downloads/" + WINDOWS_SETUP)
+def windows_setup():
+    # Windows kurulum dosyası: Windows'ta derlenip sunucuda downloads/ klasörüne konur
+    path = os.path.join(DOWNLOADS_DIR, WINDOWS_SETUP)
+    if not os.path.exists(path):
+        raise HTTPException(404, "setup_not_available")
+    return FileResponse(path, filename=WINDOWS_SETUP)
+
+
 # Panelin stil, kod ve yazı tipi dosyaları: /assets/style.css, /assets/app.js, /assets/fonts/...
 app.mount("/assets", StaticFiles(directory=WEB_DIR), name="assets")
 
@@ -144,7 +189,7 @@ def login(request: Request, response: Response, body: dict = Body()):
     with Session() as db:
         has_account = db.scalar(select(exists().select_from(Account)))
     if not has_account:
-        raise HTTPException(503, "no_account")
+        raise HTTPException(401, "wrong_credentials")   # henüz hiç hesap yok: kayıt sayfasından açılır
     username = body.get("username", "")
     key = (request.client.host if request.client else "", username)
     now = datetime.now()
@@ -159,11 +204,53 @@ def login(request: Request, response: Response, body: dict = Body()):
         LOGIN_FAILS[key] = fails
         raise HTTPException(401, "wrong_credentials")
     LOGIN_FAILS.pop(key, None)   # doğru giriş: o IP'nin o hesap için yanlış deneme sayacı sıfırlanır
-    token = secrets.token_urlsafe(32)
-    SESSIONS[token] = account_id
+    start_session(response, account_id)
+    return {"ok": True}
+
+
+def start_session(response, account_id):
+    # Yeni oturum: rastgele anahtar tarayıcıya çerez olarak verilir.
     # httponly: sayfadaki JavaScript çerezi okuyamaz; secure: sadece HTTPS'te gönderilir;
     # samesite=strict: başka bir siteden gelen isteklere çerez eklenmez
+    token = secrets.token_urlsafe(32)
+    SESSIONS[token] = account_id
     response.set_cookie("session", token, httponly=True, secure=True, samesite="strict")
+
+
+# Kayıt sınırı: aynı IP'den saatte en fazla 5 hesap açılabilir
+SIGNUP_MAX = 5
+SIGNUP_WINDOW = timedelta(hours=1)
+SIGNUPS = {}   # IP -> açılan hesapların zamanları (hafızada)
+EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+@app.post("/signup")
+def signup(request: Request, response: Response, body: dict = Body()):
+    # Kayıt sayfası: Body {"company", "username", "email", "password"} -> hesap açılır ve giriş yapılmış olur
+    ip = request.client.host if request.client else ""
+    now = datetime.now()
+    recent = [t for t in SIGNUPS.get(ip, []) if now - t < SIGNUP_WINDOW]
+    if len(recent) >= SIGNUP_MAX:
+        raise HTTPException(429, "too_many_attempts")
+    values = {key: body.get(key) for key in ("company", "username", "email", "password")}
+    if not all(isinstance(value, str) and value.strip() for value in values.values()):
+        raise HTTPException(400, "signup_fields_required")
+    company, username, email = (values[key].strip() for key in ("company", "username", "email"))
+    if not EMAIL_PATTERN.match(email):
+        raise HTTPException(400, "signup_email_invalid")
+    if len(values["password"]) < PASSWORD_MIN_LENGTH:
+        raise HTTPException(400, "new_password_too_short")
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", values["password"].encode("utf-8"), salt, PASSWORD_ITERATIONS).hex()
+    account = Account(username=username, salt=salt.hex(), iterations=PASSWORD_ITERATIONS, hash=digest,
+                      created_at=now.isoformat(timespec="seconds"), company=company, email=email)
+    try:
+        with Session() as db, db.begin():
+            db.add(account)
+    except IntegrityError:
+        raise HTTPException(409, "username_taken")
+    SIGNUPS[ip] = recent + [now]
+    start_session(response, account.id)
     return {"ok": True}
 
 
@@ -181,20 +268,120 @@ def me(session: Optional[str] = Cookie(None)):
 
 
 # ---------------- Makineler ----------------
-@app.post("/machines/register")
-def register_machine(body: dict = Body()):
-    # Servis ilk açılışta buraya gelir: makineye yeni bir id ve gizli anahtar verilir.
+# Makine eklemek: panelde makine başına bir kurulum kodu oluşturulur (24 saat, tek kullanımlık).
+# Kurulum (Windows kurulum dosyası ya da Linux komutu) kodu önce kontrol eder (/machines/enroll/check),
+# sonra servis ilk açılışta kodla kaydolur (/machines/enroll): makine o anda hesaba eklenir, kod silinir.
+CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"   # karışan karakterler (0/O, 1/I) yok
+ENROLL_LIFETIME = timedelta(hours=24)
+ENROLL_MAX_FAILS = 10                        # aynı IP'den 10 dakikada 10 yanlış kod
+ENROLL_FAIL_WINDOW = timedelta(minutes=10)
+ENROLL_BLOCK = timedelta(minutes=10)         # -> 10 dakika kod denenemez
+ENROLL_FAILS = {}                            # IP -> yanlış denemelerin zamanları (hafızada)
+ENROLL_BLOCKED = {}                          # IP -> engelin biteceği zaman (hafızada)
+
+
+def now_utc():
+    return datetime.now(timezone.utc)
+
+
+def format_code(code):
+    # "QH7K29XMB4TP" -> "QH7K-29XM-B4TP"
+    return "-".join(code[i:i + 4] for i in range(0, len(code), 4))
+
+
+def valid_enroll_code(db, request, code):
+    # Kod geçerliyse kaydını döndürür; değilse 400 (yanlış denemeler IP başına sayılır, çoksa 429)
+    ip = request.client.host if request.client else ""
+    now = now_utc()
+    if ENROLL_BLOCKED.get(ip, now) > now:
+        raise HTTPException(429, "too_many_attempts")
+    code = str(code or "").upper().replace("-", "").replace(" ", "")
+    enroll = db.get(EnrollCode, code)
+    if enroll is None or datetime.fromisoformat(enroll.expires_at) <= now:
+        fails = [t for t in ENROLL_FAILS.get(ip, []) if now - t < ENROLL_FAIL_WINDOW] + [now]
+        if len(fails) >= ENROLL_MAX_FAILS:
+            ENROLL_BLOCKED[ip] = now + ENROLL_BLOCK
+            fails = []
+        ENROLL_FAILS[ip] = fails
+        raise HTTPException(400, "invalid_code")
+    return enroll
+
+
+@app.post("/machines/enroll/check")
+def check_enroll_code(request: Request, body: dict = Body()):
+    # Kurulum: Body {"code"} -> kod geçerli mi? (kodu harcamaz) Geçerliyse hesabın şirket adı döner
+    with Session() as db:
+        enroll = valid_enroll_code(db, request, body.get("code"))
+        account = db.get(Account, enroll.account_id)
+        return {"company": account.company or account.username}
+
+
+@app.post("/machines/enroll")
+def enroll_machine(request: Request, body: dict = Body()):
+    # Servis ilk açılışta: Body {"code", "hostname"} -> makine kaydolur ve kodun hesabına eklenir.
     # Gizli anahtar sadece bu cevapta bir kere gönderilir; servis onu machine.json'a yazar.
-    name = body.get("name")
-    if not isinstance(name, str):
-        raise HTTPException(400, "name_not_text")
+    # Makinenin adı: kod oluşturulurken yazılan ad, yoksa bilgisayarın adı. Hesapta aynı ad varsa sonuna -2, -3 ...
+    hostname = body.get("hostname")
+    if not isinstance(hostname, str) or not hostname.strip():
+        raise HTTPException(400, "name_required")
     machine_id = str(uuid.uuid4())
     secret = secrets.token_urlsafe(32)
-    secret_hash = hashlib.sha256(secret.encode("utf-8")).hexdigest()
     with Session() as db, db.begin():
-        db.add(Machine(id=machine_id, secret_hash=secret_hash, name=name.strip(),
-                       created_at=datetime.now().isoformat(timespec="seconds")))
-    return {"id": machine_id, "secret": secret}
+        enroll = valid_enroll_code(db, request, body.get("code"))
+        account_id = enroll.account_id
+        taken = set(db.scalars(select(Machine.name).where(Machine.account_id == account_id)))
+        base = (enroll.name or hostname).strip()
+        name, number = base, 2
+        while name in taken:
+            name, number = "%s-%d" % (base, number), number + 1
+        db.add(Machine(id=machine_id, secret_hash=hashlib.sha256(secret.encode("utf-8")).hexdigest(), name=name,
+                       created_at=datetime.now().isoformat(timespec="seconds"), account_id=account_id))
+        db.delete(enroll)
+        add_event_log(db, machine_id, account_id, "log.machine_added", {"name": name})
+        add_event(db, account_id, machine_id, "machine_added")
+    return {"id": machine_id, "secret": secret, "name": name}
+
+
+@app.post("/enroll-codes", status_code=201)
+def create_enroll_code(body: dict = Body(), account_id: int = Depends(require_login)):
+    # Panel: Body {"name"} (isteğe bağlı) -> yeni kurulum kodu
+    name = body.get("name")
+    name = name.strip() if isinstance(name, str) and name.strip() else None
+    with Session() as db, db.begin():
+        if name and db.scalar(select(Machine.id).where(Machine.account_id == account_id, Machine.name == name)):
+            raise HTTPException(409, "duplicate_machine_name")
+        db.execute(delete(EnrollCode).where(EnrollCode.expires_at <= now_utc().isoformat(timespec="seconds")))
+        while True:
+            code = "".join(secrets.choice(CODE_ALPHABET) for _ in range(12))
+            if db.get(EnrollCode, code) is None:
+                break
+        enroll = EnrollCode(code=code, account_id=account_id, name=name, created_at=now_utc().isoformat(timespec="seconds"),
+                            expires_at=(now_utc() + ENROLL_LIFETIME).isoformat(timespec="seconds"))
+        db.add(enroll)
+    return enroll_dict(enroll)
+
+
+def enroll_dict(enroll):
+    return {"code": format_code(enroll.code), "name": enroll.name, "expires_at": enroll.expires_at}
+
+
+@app.get("/enroll-codes")
+def get_enroll_codes(account_id: int = Depends(require_login)):
+    # Panel: bu hesabın henüz kullanılmamış, süresi dolmamış kodları (yeniden eskiye)
+    with Session() as db:
+        codes = db.scalars(select(EnrollCode).where(EnrollCode.account_id == account_id,
+                                                    EnrollCode.expires_at > now_utc().isoformat(timespec="seconds"))
+                           .order_by(EnrollCode.created_at.desc()))
+        return [enroll_dict(enroll) for enroll in codes]
+
+
+@app.delete("/enroll-codes/{code}")
+def cancel_enroll_code(code: str, account_id: int = Depends(require_login)):
+    # Panel: kullanılmamış kodu iptal et
+    with Session() as db, db.begin():
+        db.execute(delete(EnrollCode).where(EnrollCode.code == code.upper().replace("-", ""),
+                                            EnrollCode.account_id == account_id))
+    return {"cancelled": True}
 
 
 def require_machine(x_machine_id: Optional[str] = Header(None), x_machine_secret: Optional[str] = Header(None)):
@@ -210,45 +397,10 @@ def require_machine(x_machine_id: Optional[str] = Header(None), x_machine_secret
     return x_machine_id
 
 
-# Eşleştirme kodu: 8 karakter, karışan karakterler (0/O, 1/I) yok; ekranda XXXX-XXXX gösterilir
-PAIR_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-PAIR_LIFETIME = timedelta(hours=24)          # kod 24 saat içinde girilmezse geçersiz olur
-PAIR_MAX_FAILS = 5                           # bir hesap 10 dakikada 5 kez yanlış kod girerse
-PAIR_FAIL_WINDOW = timedelta(minutes=10)
-PAIR_BLOCK = timedelta(minutes=10)           # 10 dakika boyunca kod giremez
-PAIR_FAILS = {}                              # hesap id'si -> yanlış denemelerin zamanları (hafızada)
-PAIR_BLOCKED = {}                            # hesap id'si -> engelin biteceği zaman (hafızada)
-
-
-def now_utc():
-    return datetime.now(timezone.utc)
-
-
 def add_event_log(db, machine_id, account_id, code, params):
     # Panelde yapılan makine işlemleri (eklendi / çıkarıldı) o makinenin loglarına yazılır (kod + değerler)
     db.add(Log(machine_id=machine_id, account_id=account_id, time=datetime.now().isoformat(timespec="milliseconds"),
                level="INFO", code=code, params=params))
-
-
-@app.get("/machines/me")
-def machine_me(machine_id: str = Depends(require_machine)):
-    # Servis: bir hesaba bağlı mıyım? Bağlı değilse geçerli eşleştirme kodu (süresi dolmuşsa yenisi üretilir)
-    with Session() as db:
-        machine = db.get(Machine, machine_id)
-    if machine.account_id is not None:
-        return {"paired": True}
-    code, expires = machine.pair_code, machine.pair_expires
-    if code is None or datetime.fromisoformat(expires) <= now_utc():
-        expires = (now_utc() + PAIR_LIFETIME).isoformat(timespec="seconds")
-        while True:
-            code = "".join(secrets.choice(PAIR_ALPHABET) for _ in range(8))
-            try:
-                with Session() as db, db.begin():
-                    db.execute(update(Machine).where(Machine.id == machine_id).values(pair_code=code, pair_expires=expires))
-                break
-            except IntegrityError:
-                continue   # aynı kod başka makinede varsa yenisini üret
-    return {"paired": False, "pair_code": code[:4] + "-" + code[4:], "pair_expires": expires}
 
 
 @app.get("/machines")
@@ -264,41 +416,6 @@ def machine_name_or_400(body):
     if not isinstance(name, str) or not name.strip():
         raise HTTPException(400, "name_required")
     return name.strip()
-
-
-@app.post("/machines/pair")
-def pair_machine(body: dict = Body(), account_id: int = Depends(require_login)):
-    # Panel: Body {"code", "name"} -> kodun ait olduğu makineyi bu hesaba bağla
-    now = now_utc()
-    if PAIR_BLOCKED.get(account_id, now) > now:
-        raise HTTPException(429, "too_many_attempts")
-    name = machine_name_or_400(body)
-    code = str(body.get("code", "")).upper().replace("-", "").replace(" ", "")
-
-    with Session() as db:
-        machine = db.scalar(select(Machine).where(Machine.pair_code == code, Machine.account_id.is_(None)))
-    if machine is None or datetime.fromisoformat(machine.pair_expires) <= now:
-        fails = [t for t in PAIR_FAILS.get(account_id, []) if now - t < PAIR_FAIL_WINDOW] + [now]
-        if len(fails) >= PAIR_MAX_FAILS:
-            PAIR_BLOCKED[account_id] = now + PAIR_BLOCK
-            fails = []
-        PAIR_FAILS[account_id] = fails
-        raise HTTPException(400, "wrong_or_expired_code")
-
-    machine_id = machine.id
-    try:
-        with Session() as db, db.begin():
-            db.execute(update(Machine).where(Machine.id == machine_id)
-                       .values(account_id=account_id, name=name, pair_code=None, pair_expires=None))
-            db.flush()   # aynı ad bu hesapta varsa hata burada çıksın
-            # Eşleşmeden önce gelen loglar da artık bu hesapta görünsün
-            db.execute(update(Log).where(Log.machine_id == machine_id, Log.account_id.is_(None))
-                       .values(account_id=account_id))
-            add_event_log(db, machine_id, account_id, "log.machine_added", {"name": name})
-            add_event(db, account_id, machine_id, "machine_added")
-    except IntegrityError:
-        raise HTTPException(409, "duplicate_machine_name")
-    return {"id": machine_id, "name": name}
 
 
 def own_machine(db, machine_id, account_id):
@@ -325,14 +442,13 @@ def rename_machine(machine_id: str, body: dict = Body(), account_id: int = Depen
 @app.delete("/machines/{machine_id}")
 def remove_machine(machine_id: str, account_id: int = Depends(require_login)):
     # Panel: makineyi hesaptan çıkar. Makinenin işleri silinir; logları hesapta kalır.
-    # Makine kaydı silinmez: servis yeni bir eşleştirme kodu alır, istenirse tekrar eklenebilir.
+    # Makine kaydı silinmez ama hiçbir hesaba bağlı olmaz: tekrar eklemek için yeni kurulum koduyla kurulum yeniden çalıştırılır.
     with Session() as db, db.begin():
         name = own_machine(db, machine_id, account_id)
         # Bildirim, makinenin işlerinin kanallarına gider: işler silinmeden önce
         notify(db, account_id, machine_id, name, "removed")
         db.execute(delete(Job).where(Job.machine_id == machine_id))
-        db.execute(update(Machine).where(Machine.id == machine_id)
-                   .values(account_id=None, pair_code=None, pair_expires=None))
+        db.execute(update(Machine).where(Machine.id == machine_id).values(account_id=None))
         add_event_log(db, machine_id, account_id, "log.machine_removed", {"name": name})
         add_event(db, account_id, machine_id, "machine_removed")
         # Makinenin açık sorunları ve iş kayıtları sessizce silinir (hesapta değil artık)
@@ -1047,9 +1163,11 @@ def overview(day: Optional[str] = None, account_id: int = Depends(require_login)
 # ---------------- Ayarlar ----------------
 @app.get("/account")
 def get_account(account_id: int = Depends(require_login)):
-    # Panel: hesabın kullanıcı adı
+    # Panel: hesabın bilgileri
     with Session() as db:
-        return {"username": db.get(Account, account_id).username}
+        account = db.get(Account, account_id)
+        return {"username": account.username, "company": account.company, "email": account.email,
+                "created_at": account.created_at}
 
 
 @app.put("/account/password")

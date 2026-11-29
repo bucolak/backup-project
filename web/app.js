@@ -46,7 +46,6 @@ function applyTexts() {
   document.querySelectorAll("[data-t-aria-label]").forEach((el) => { el.setAttribute("aria-label", t(el.dataset.tAriaLabel)); });
   document.querySelectorAll("[data-t-title]").forEach((el) => { el.title = t(el.dataset.tTitle); });
   document.querySelectorAll("[data-t-tip]").forEach((el) => { el.dataset.tip = t(el.dataset.tTip); });
-  $("pair-hint").innerHTML = th("machines.code_hint", { file: `<span class="mono">pairing_code.txt</span>` });
 }
 
 const $ = (id) => document.getElementById(id);
@@ -277,7 +276,7 @@ function showSettings(name) {
     $("pane-" + s).hidden = s !== name;
     $("sub-" + s).setAttribute("aria-current", String(s === name));
   });
-  if (name === "machines") loadMachines();
+  if (name === "machines") { loadMachines(); loadEnroll(); }
   if (name === "channels") initChannels();
   if (name === "account") $("pw-ok").hidden = $("pw-error").hidden = true;
 }
@@ -470,7 +469,8 @@ $("channel-list").addEventListener("click", (e) => {
 });
 
 // ---- Makineler ----
-// Makine eklemek: makinedeki pairing_code.txt'deki kod + bir ad girilir. Aynı hesapta aynı ad olamaz.
+// Makine eklemek: panelde makine başına bir kurulum kodu oluşturulur, kurulumda girilir (Windows kurulum
+// dosyası ya da Linux komutu). Makine kaydolunca hesaba kendiliğinden eklenir, kod listeden düşer.
 // İstek sonucu HTTP koduyla döner: hata mesajı koda göre seçilir.
 function machineRequest(method, url, body) {
   return fetch(API_URL + url, {
@@ -480,8 +480,6 @@ function machineRequest(method, url, body) {
   }).then((response) => response.status);
 }
 
-// Makine isteklerinin HTTP koduna göre hata yazısı (dil dosyasında: machines.error_400 ...)
-const MACHINE_ERRORS = [400, 409, 429];
 
 function renderMachines() {
   const list = machineList;
@@ -508,28 +506,89 @@ function dateText(iso) {
   return t("date.short", { day: pad(d.getDate()), month: pad(d.getMonth() + 1), year: d.getFullYear() });
 }
 
-$("pair-form").addEventListener("submit", (e) => {
-  e.preventDefault();
-  $("pair-error").hidden = true;
-  $("pair-ok").hidden = true;
-  const code = $("pair-code").value.trim();
-  const name = $("pair-name").value.trim();
-  if (!code || !name) {
-    $("pair-error").textContent = t("machines.pair_required");
-    $("pair-error").hidden = false;
-    return;
-  }
-  machineRequest("POST", "/machines/pair", { code, name }).then((status) => {
-    if (status === 200) {
-      $("pair-form").reset();
-      $("pair-ok").textContent = t("machines.paired", { name });
-      $("pair-ok").hidden = false;
+// Kurulum kodları: oluştur, bekleyenleri listele, iptal et
+let enrollCodes = [];
+
+function linuxCommand(code) {
+  return "curl -fsSL " + location.origin + "/install.sh | sudo bash -s " + code;
+}
+
+function loadEnroll() {
+  apiJson("/enroll-codes").then((list) => {
+    enrollCodes = list;
+    renderEnroll();
+    // Gösterilen kod kullanıldıysa (makine eklendi) kutuyu kapat ve makineleri yenile
+    const shown = $("enroll-code").textContent;
+    if (!$("enroll-new").hidden && shown && !list.some((c) => c.code === shown)) {
+      $("enroll-new").hidden = true;
       loadMachines();
-    } else {
-      $("pair-error").textContent = MACHINE_ERRORS.includes(status) ? t("machines.error_" + status) : t("machines.pair_failed", { status });
-      $("pair-error").hidden = false;
     }
+  }).catch(() => {});
+}
+
+function renderEnroll() {
+  $("enroll-list").innerHTML = enrollCodes.length
+    ? `<h3>${esc(t("machines.enroll_pending"))}</h3><table class="tbl"><thead><tr><th>${esc(t("machines.col_name"))}</th>
+        <th>${esc(t("machines.enroll_code"))}</th><th>${esc(t("machines.enroll_valid_col"))}</th><th></th></tr></thead><tbody>` +
+      enrollCodes.map((c) => `<tr>
+        <td>${c.name ? `<b>${esc(c.name)}</b>` : `<span class="muted">${esc(t("machines.enroll_hostname"))}</span>`}</td>
+        <td class="mono">${esc(c.code)}</td>
+        <td class="muted">${esc(durationText(new Date(c.expires_at) - new Date()))}</td>
+        <td class="acts"><button class="edit cancel-code" type="button" data-code="${esc(c.code)}">${esc(t("machines.enroll_cancel"))}</button></td>
+      </tr>`).join("") + `</tbody></table>`
+    : "";
+}
+
+function showEnrollCode(c) {
+  $("enroll-for").textContent = c.name ? t("machines.enroll_for", { name: c.name }) : t("machines.enroll_for_host");
+  $("enroll-code").textContent = c.code;
+  const until = new Date(c.expires_at);
+  $("enroll-valid").textContent = t("machines.enroll_valid", { time: pad(until.getHours()) + ":" + pad(until.getMinutes()) });
+  $("linux-command").textContent = linuxCommand(c.code);
+  $("windows-download").href = API_URL + "/downloads/backup-setup.exe";
+  $("enroll-new").hidden = false;
+}
+
+$("enroll-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  $("enroll-error").hidden = true;
+  const name = $("enroll-name").value.trim();
+  fetch(API_URL + "/enroll-codes", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name })
+  }).then((response) => {
+    if (!response.ok) {
+      $("enroll-error").textContent = response.status === 409 ? t("machines.error_409") : t("error.http", { status: response.status });
+      $("enroll-error").hidden = false;
+      return;
+    }
+    return response.json().then((c) => {
+      $("enroll-form").reset();
+      showEnrollCode(c);
+      loadEnroll();
+    });
+  }).catch((error) => {
+    $("enroll-error").textContent = error.message;
+    $("enroll-error").hidden = false;
   });
+});
+
+$("enroll-list").addEventListener("click", (e) => {
+  const btn = e.target.closest(".cancel-code");
+  if (!btn) return;
+  fetch(API_URL + "/enroll-codes/" + encodeURIComponent(btn.dataset.code), { method: "DELETE" }).then(() => {
+    if ($("enroll-code").textContent === btn.dataset.code) $("enroll-new").hidden = true;
+    loadEnroll();
+  });
+});
+
+// "Kopyala" düğmeleri: data-copy'deki öğenin yazısını panoya kopyalar
+document.addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-copy]");
+  if (!btn) return;
+  navigator.clipboard.writeText($(btn.dataset.copy).textContent).then(() => {
+    btn.textContent = t("common.copied");
+    setTimeout(() => { btn.textContent = t("common.copy"); }, 1500);
+  }).catch(() => {});
 });
 
 $("machine-list").addEventListener("click", (e) => {
@@ -999,24 +1058,68 @@ window.fetch = (url, options) => apiFetch(url, options).then((response) => {
 function showLogin() {
   loggedIn = false;
   $("app").hidden = true;
+  $("signup-view").hidden = true;
   $("login-view").hidden = false;
   $("login-user").focus();
 }
 
-function showApp() {
+function showSignup() {
+  $("login-view").hidden = true;
+  $("signup-view").hidden = false;
+  $("signup-error").hidden = true;
+  $("signup-company").focus();
+}
+$("to-signup").addEventListener("click", showSignup);
+$("to-login").addEventListener("click", showLogin);
+
+// Kayıt: hesap açılınca giriş yapılmış olur, ilk iş makine eklemek: Ayarlar > Makineler açılır
+$("signup-view").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const fail = (key, params) => { $("signup-error").textContent = t(key, params); $("signup-error").hidden = false; };
+  const body = { company: $("signup-company").value.trim(), username: $("signup-user").value.trim(),
+                 email: $("signup-email").value.trim(), password: $("signup-pass").value };
+  if (!body.company || !body.username || !body.email || !body.password) return fail("signup.error_signup_fields_required");
+  if (body.password !== $("signup-pass2").value) return fail("signup.error_mismatch");
+  fetch(API_URL + "/signup", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
+    .then((response) => {
+      if (response.ok) {
+        $("signup-view").reset();
+        $("signup-view").hidden = true;
+        showApp("machines");
+        return;
+      }
+      return response.json().catch(() => ({})).then((data) => {
+        const key = "signup.error_" + data.detail;
+        fail(response.status === 429 ? "common.too_many_attempts" : key in TEXTS ? key : "error.http", { status: response.status });
+      });
+    })
+    .catch((error) => fail("login.unreachable", { error: error.message }));
+});
+
+function showApp(firstSettings) {
   loggedIn = true;
   $("login-view").hidden = true;
+  $("signup-view").hidden = true;
   $("app").hidden = false;
   apiJson("/account").then((account) => {
+    $("user-company").textContent = account.company || "";
     $("user-name").textContent = account.username;
+    $("account-company").textContent = account.company || "—";
     $("account-name").textContent = account.username;
+    $("account-email").textContent = account.email || "—";
+    $("account-created").textContent = account.created_at ? dateText(account.created_at) : "—";
   }).catch(() => {});
   loadMachines();
   loadTargets();
   loadChannels();
   load();
   loadStatus();
-  showTab("overview");
+  if (firstSettings) {
+    currentSettings = firstSettings;
+    showTab("settings");
+  } else {
+    showTab("overview");
+  }
 }
 
 $("login-view").addEventListener("submit", (e) => {
@@ -1098,7 +1201,12 @@ function loadOverview() {
     });
 }
 // Açık sorun sayısı her sekmede (üst sekmedeki rozet) görünsün diye genel bakış hep yenilenir
-setInterval(() => { if (loggedIn) loadOverview(); }, 10000);
+setInterval(() => {
+  if (!loggedIn) return;
+  loadOverview();
+  // Makineler sayfası açıkken: bekleyen kodlar ve yeni eklenen makineler
+  if (!$("settings-view").hidden && !$("pane-machines").hidden) { loadEnroll(); loadMachines(); }
+}, 10000);
 
 // Sayıdan sonra gelen iyelik eki ("3'ü", "5'i", "2'si"). Ekler dil dosyasındaki "number.suffix" bilgisinden;
 // dilde böyle bir ek yoksa (bilgi yoksa) sayı olduğu gibi döner.

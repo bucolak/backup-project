@@ -93,6 +93,28 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
 .login { max-width: 380px; margin: 12vh auto 0; display: flex; flex-direction: column; gap: 14px; padding: 28px; }
 .login-brand { display: flex; align-items: center; gap: 9px; font-weight: 700; font-size: 19px; color: var(--accent); margin-bottom: 6px; }
 .login h1 { font-size: 22px; font-weight: 600; }
+#signup-view { max-width: 440px; margin-top: 8vh; }
+.login .two { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.login .switch { text-align: center; color: var(--muted); }
+.login .switch .link-btn { color: var(--accent); font-weight: 600; text-decoration: none; }
+a.btn { text-decoration: none; display: inline-flex; align-items: center; }
+.user b { color: #fff; font-weight: 600; }
+.user b:empty { display: none; }
+.enroll-form { display: flex; flex-direction: row; align-items: flex-end; gap: 12px; padding: 16px 18px 0; flex-wrap: wrap; }
+.enroll-form .field { width: 300px; }
+.enroll-form .hint { padding-bottom: 9px; }
+#enroll-error { margin: 12px 18px 0; }
+.enroll-new { margin: 16px 18px 0; border: 1px solid var(--line); background: var(--accent-soft); border-radius: 10px; padding: 16px; }
+.enroll-code { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.enroll-code code { font-size: 17px; letter-spacing: 1px; background: var(--surface); border: 1px solid var(--line); border-radius: 7px; padding: 7px 12px; }
+.enroll-os { display: grid; grid-template-columns: 1fr 1.6fr; gap: 14px; margin-top: 14px; }
+.enroll-os .os { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+.enroll-os .hint { margin-bottom: 6px; }
+.enroll-os .cmd { display: flex; gap: 10px; width: 100%; }
+.enroll-os .cmd code { flex: 1; background: var(--surface-2, #eef1f6); border: 1px solid var(--line); border-radius: 7px; padding: 8px 10px; font-size: 12.5px; word-break: break-all; }
+#enroll-list { padding: 16px 0 4px; }
+#enroll-list h3 { font-size: 13px; font-weight: 600; padding: 0 18px 8px; }
+@media (max-width: 760px) { .enroll-os { grid-template-columns: 1fr; } .enroll-form .field { width: 100%; } }
 
 /* Kutular ve formlar */
 .box { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; }

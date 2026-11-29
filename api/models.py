@@ -46,7 +46,9 @@ Json = JSON(none_as_null=True)
 
 
 class Account(Base):
-    # Panel hesapları: şifrenin kendisi saklanmaz, rastgele salt ile PBKDF2 hash'i saklanır (create_account.py ekler)
+    # Panel hesapları (bir hesap = bir şirket): kayıt sayfasından ya da create_account.py ile açılır.
+    # Şifrenin kendisi saklanmaz, rastgele salt ile PBKDF2 hash'i saklanır.
+    # email: şimdilik sadece kaydedilir (ileride "şifremi unuttum" için)
     __tablename__ = "accounts"
     __table_args__ = {"sqlite_autoincrement": True}
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -55,12 +57,14 @@ class Account(Base):
     iterations: Mapped[int] = mapped_column(Integer)
     hash: Mapped[str] = mapped_column(Text)
     created_at: Mapped[str | None] = mapped_column(Text)
+    company: Mapped[str | None] = mapped_column(Text)
+    email: Mapped[str | None] = mapped_column(Text)
 
 
 class Machine(Base):
-    # Makineler: her servis ilk açılışta kaydolur, bir kimlik (id) ve gizli anahtar alır.
+    # Makineler: servis kurulum koduyla (enroll_codes) kaydolur, bir kimlik (id) ve gizli anahtar alır.
     # Gizli anahtarın kendisi saklanmaz, sadece SHA-256 hash'i saklanır.
-    # account_id: makinenin bağlı olduğu hesap (eşleştirme kodu panele girilene kadar boş).
+    # account_id: makinenin bağlı olduğu hesap (hesaptan çıkarılınca boş).
     # Aynı hesapta iki makine aynı adı alamaz; farklı hesaplar aynı adı kullanabilir.
     __tablename__ = "machines"
     __table_args__ = (UniqueConstraint("account_id", "name"),)
@@ -69,8 +73,17 @@ class Machine(Base):
     name: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[str | None] = mapped_column(Text)
     account_id: Mapped[int | None] = mapped_column(Integer)
-    pair_code: Mapped[str | None] = mapped_column(Text, unique=True)
-    pair_expires: Mapped[str | None] = mapped_column(Text)
+
+
+class EnrollCode(Base):
+    # Kurulum kodları: panelde makine başına bir kod oluşturulur, kurulumda girilir. Tek kullanımlık:
+    # makine kaydolunca silinir. expires_at: UTC zamanı (24 saat). name: makinenin adı (boşsa bilgisayarın adı)
+    __tablename__ = "enroll_codes"
+    code: Mapped[str] = mapped_column(Text, primary_key=True)
+    account_id: Mapped[int] = mapped_column(Integer)
+    name: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[str | None] = mapped_column(Text)
+    expires_at: Mapped[str] = mapped_column(Text)
 
 
 class Job(Base):

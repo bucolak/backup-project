@@ -1,0 +1,2 @@
+# Linux betikleri her zaman LF satır sonuyla (Windows'ta CRLF olursa bash çalıştıramaz)
+*.sh text eol=lf

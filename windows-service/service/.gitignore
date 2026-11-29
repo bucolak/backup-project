@@ -16,4 +16,4 @@ credentials.json
 api_ca.crt
 config.json
 machine.json
-pairing_code.txt
+enroll.json

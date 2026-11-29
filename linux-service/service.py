@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -27,7 +28,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 TARGETS_DIR = os.path.join(BASE_DIR, "targets")   # her hedef türü burada kendi klasöründe: local/, pcloud/, gdrive/ ...
 MACHINE_PATH = os.path.join(BASE_DIR, "machine.json")   # API'nin verdiği kimlik: id + gizli anahtar
-PAIRING_PATH = os.path.join(BASE_DIR, "pairing_code.txt")   # makine bir hesaba eklenene kadar eşleştirme kodu
+ENROLL_PATH = os.path.join(BASE_DIR, "enroll.json")   # kurulumun yazdığı kurulum kodu: {"code"}; kayıttan sonra silinir
 
 # targets/ klasörü service.py'nin yanında;
 # servis hangi klasörde çalışırsa çalışsın bulunabilsin
@@ -280,7 +281,6 @@ last_results = {}                 # (source, target) -> işin son çalışmasın
 api_error = False                 # API'ye ulaşılamadığı zaten loglandı mı?
 machine = None                    # bu makinenin API'deki kimliği: {"id", "secret"}; henüz yoksa None
 register_error = False            # kayıt hatası zaten loglandı mı?
-shown_pair_code = None            # en son dosyaya/loga yazılan eşleştirme kodu
 
 
 def machine_headers(content_type="application/json"):
@@ -292,8 +292,9 @@ def machine_headers(content_type="application/json"):
 
 def register_machine():
     """Makinenin API'deki kimliğini (id + gizli anahtar) hazırlar.
-    machine.json varsa kimlik oradan okunur. Yoksa API'ye kaydolunur, API'nin verdiği
-    kimlik machine.json'a yazılır. API'ye ulaşılamazsa bir sonraki API kontrolünde tekrar denenir."""
+    machine.json varsa kimlik oradan okunur. Yoksa kurulumun yazdığı enroll.json'daki kurulum koduyla
+    API'ye kaydolunur: makine kodun hesabına eklenir, kimlik machine.json'a yazılır, enroll.json silinir.
+    API'ye ulaşılamazsa bir sonraki API kontrolünde tekrar denenir."""
     global machine, register_error
     if os.path.exists(MACHINE_PATH):
         try:
@@ -305,15 +306,32 @@ def register_machine():
                 register_error = True
         return
 
+    try:
+        with open(ENROLL_PATH, encoding="utf-8") as f:
+            code = json.load(f)["code"]
+    except (OSError, ValueError, KeyError):
+        if not register_error:
+            log.error("log.enroll_missing")   # kurulum kodu yok: kurulum yeniden çalıştırılmalı
+            register_error = True
+        return
+
     request = urllib.request.Request(
-        API_URL + "/machines/register",
-        data=json.dumps({"name": socket.gethostname()}).encode("utf-8"),
+        API_URL + "/machines/enroll",
+        data=json.dumps({"code": code, "hostname": socket.gethostname()}).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST"
     )
     try:
         with urllib.request.urlopen(request, timeout=5, context=API_SSL) as response:
             answer = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as error:
+        if not register_error:
+            if error.code == 400:
+                log.error("log.enroll_invalid")   # kod yanlış, süresi dolmuş ya da iptal edilmiş
+            else:
+                log.error("log.register_failed", error=error_info(error))
+            register_error = True
+        return
     except (OSError, ValueError) as error:
         if not register_error:
             log.error("log.register_failed", error=error_info(error))
@@ -322,40 +340,9 @@ def register_machine():
 
     machine = {"id": answer["id"], "secret": answer["secret"]}
     write_json(MACHINE_PATH, machine)
+    os.remove(ENROLL_PATH)
     register_error = False
-    log.info("log.registered", id=machine["id"])
-
-
-def check_pairing():
-    """Makine bir hesaba bağlı mı, API'ye sorar.
-    Bağlı değilse eşleştirme kodu pairing_code.txt'ye ve loga yazılır (kod değiştiğinde).
-    Bağlıysa pairing_code.txt silinir. Hata olursa sessizce geçilir (API hatasını sync_from_api loglar)."""
-    global shown_pair_code
-    if machine is None:
-        return
-    request = urllib.request.Request(API_URL + "/machines/me", headers=machine_headers())
-    try:
-        with urllib.request.urlopen(request, timeout=5, context=API_SSL) as response:
-            answer = json.loads(response.read().decode("utf-8"))
-    except (OSError, ValueError):
-        return
-
-    if answer["paired"]:
-        shown_pair_code = None
-        if os.path.exists(PAIRING_PATH):
-            os.remove(PAIRING_PATH)
-        return
-
-    code = answer["pair_code"]
-    if code == shown_pair_code:
-        return
-    valid_until = datetime.fromisoformat(answer["pair_expires"]).astimezone().strftime("%Y-%m-%d %H:%M")
-    # Dosyada sadece kod ve geçerlilik zamanı (dilden bağımsız): ilk satır kod, ikinci satır son geçerlilik
-    with open(PAIRING_PATH, "w", encoding="utf-8") as f:
-        f.write(code + "\n")
-        f.write(valid_until + "\n")
-    shown_pair_code = code
-    log.info("log.pair_code", code=code, valid_until=valid_until)
+    log.info("log.enrolled", name=answer["name"])
 
 
 def sync_from_api():
@@ -1223,8 +1210,7 @@ def run():
             if time.time() - last_api_check >= API_CHECK_SECONDS:
                 last_api_check = time.time()
                 if machine is None:
-                    register_machine()   # ilk açılışta API'ye kaydol (kimlik yoksa)
-                check_pairing()          # hesaba bağlı değilse eşleştirme kodunu göster
+                    register_machine()   # ilk açılışta kurulum koduyla API'ye kaydol (kimlik yoksa)
                 sync_from_api()
 
             reload_config()

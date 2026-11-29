@@ -23,6 +23,41 @@
   </div>
   <p class="error" id="login-error" role="alert" hidden></p>
   <button class="btn primary" type="submit" data-t="login.submit"></button>
+  <p class="switch"><span data-t="signup.no_account"></span> <button class="link-btn" type="button" id="to-signup" data-t="signup.title"></button></p>
+</form>
+
+<form class="box login" id="signup-view" hidden novalidate>
+  <div class="login-brand"><svg width="22" height="22" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3a7 7 0 1 1-6.6 4.7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/><path d="M2 3.5v4.5h4.5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg><span data-t="app.name"></span></div>
+  <div>
+    <h1 data-t="signup.title"></h1>
+    <p class="hint" data-t="signup.desc"></p>
+  </div>
+  <div class="field">
+    <label for="signup-company" data-t="signup.company"></label>
+    <input type="text" id="signup-company" autocomplete="organization">
+  </div>
+  <div class="field">
+    <label for="signup-user" data-t="login.username"></label>
+    <input type="text" id="signup-user" autocomplete="username" spellcheck="false">
+  </div>
+  <div class="field">
+    <label for="signup-email" data-t="signup.email"></label>
+    <input type="email" id="signup-email" autocomplete="email" spellcheck="false">
+  </div>
+  <div class="two">
+    <div class="field">
+      <label for="signup-pass" data-t="login.password"></label>
+      <input type="password" id="signup-pass" autocomplete="new-password">
+    </div>
+    <div class="field">
+      <label for="signup-pass2" data-t="signup.password_again"></label>
+      <input type="password" id="signup-pass2" autocomplete="new-password">
+    </div>
+  </div>
+  <p class="hint" data-t="signup.password_hint"></p>
+  <p class="error" id="signup-error" role="alert" hidden></p>
+  <button class="btn primary" type="submit" data-t="signup.submit"></button>
+  <p class="switch"><span data-t="signup.have_account"></span> <button class="link-btn" type="button" id="to-login" data-t="login.submit"></button></p>
 </form>
 
 <div id="app" hidden>
@@ -36,7 +71,7 @@
           <button class="tab" type="button" role="tab" id="tab-logs" aria-selected="false" data-t="tab.logs"></button>
           <button class="tab" type="button" role="tab" id="tab-settings" aria-selected="false" data-t="tab.settings"></button>
         </nav>
-        <div class="user"><span id="user-name"></span><button class="link-btn" type="button" id="logout-btn" data-t="app.logout"></button></div>
+        <div class="user"><b id="user-company"></b><span id="user-name"></span><button class="link-btn" type="button" id="logout-btn" data-t="app.logout"></button></div>
       </div>
     </div>
   </header>
@@ -254,23 +289,30 @@
             <p class="error" id="machine-error" role="alert" hidden></p>
             <div id="machine-list"></div>
           </section>
-          <form class="box pair-form" id="pair-form" novalidate>
-            <h2 data-t="machines.add_title"></h2>
-            <div class="filters">
+          <section class="box enroll">
+            <div class="box-head"><h2 data-t="machines.add_title"></h2><span class="hint" data-t="machines.add_hint"></span></div>
+            <form class="enroll-form" id="enroll-form" novalidate>
               <div class="field">
-                <label for="pair-code" data-t="machines.code"></label>
-                <input type="text" id="pair-code" class="path" data-t-placeholder="machines.code_placeholder" autocomplete="off" spellcheck="false">
+                <label for="enroll-name" data-t="machines.enroll_name"></label>
+                <input type="text" id="enroll-name" data-t-placeholder="machines.name_placeholder" autocomplete="off" spellcheck="false">
               </div>
-              <div class="field">
-                <label for="pair-name" data-t="machines.name"></label>
-                <input type="text" id="pair-name" data-t-placeholder="machines.name_placeholder" autocomplete="off" spellcheck="false">
+              <button class="btn primary" type="submit" data-t="machines.enroll_create"></button>
+              <span class="hint" data-t="machines.enroll_name_hint"></span>
+            </form>
+            <p class="error" id="enroll-error" role="alert" hidden></p>
+            <div class="enroll-new" id="enroll-new" hidden>
+              <div class="enroll-code"><span id="enroll-for"></span><code class="mono" id="enroll-code"></code>
+                <button class="btn" type="button" data-copy="enroll-code" data-t="common.copy"></button>
+                <span class="hint" id="enroll-valid"></span></div>
+              <div class="enroll-os">
+                <div class="os"><b data-t="machines.windows"></b><p class="hint" data-t="machines.windows_hint"></p>
+                  <a class="btn primary" id="windows-download" download data-t="machines.windows_download"></a></div>
+                <div class="os"><b data-t="machines.linux"></b><p class="hint" data-t="machines.linux_hint"></p>
+                  <div class="cmd"><code class="mono" id="linux-command"></code><button class="btn" type="button" data-copy="linux-command" data-t="common.copy"></button></div></div>
               </div>
             </div>
-            <p class="hint" id="pair-hint"></p>
-            <p class="error" id="pair-error" role="alert" hidden></p>
-            <p class="ok-msg" id="pair-ok" role="status" hidden></p>
-            <div class="actions"><button class="btn primary" type="submit" data-t="machines.add"></button></div>
-          </form>
+            <div id="enroll-list"></div>
+          </section>
         </div>
 
         <div id="pane-channels" class="pane" hidden>
@@ -308,7 +350,10 @@
         <div id="pane-account" class="pane" hidden>
           <section class="box">
             <div class="box-head"><h2 data-t="settings.account_title"></h2></div>
-            <div class="kv"><span data-t="settings.username"></span><b id="account-name"></b></div>
+            <div class="kv"><span data-t="signup.company"></span><b id="account-company"></b>
+              <span data-t="settings.username"></span><b id="account-name"></b>
+              <span data-t="signup.email"></span><span id="account-email"></span>
+              <span data-t="settings.created"></span><span id="account-created"></span></div>
           </section>
           <form class="box pair-form" id="password-form" novalidate>
             <h2 data-t="settings.pw_title"></h2>
