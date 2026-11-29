@@ -85,8 +85,6 @@ def process_callbacks():
                    "status": message["status"], "error": message["error"]}
         security = security_settings()
         secret = security.get("callback_secret")
-        # Karşı tarafın sertifikası kendi CA'mızla imzalıysa (geliştirme) o CA dosyası; boşsa sistemin tanıdıkları (canlı: Let's Encrypt)
-        verify = security.get("callback_ca_file") or True
         ok = False
         if not secret:
             log.error("callback_secret ayarlanmamış, sonuç imzalanamadı: %s", message["id"])
@@ -94,7 +92,7 @@ def process_callbacks():
             body = json.dumps(payload).encode("utf-8")   # imza tam olarak gönderilen bu baytlardan hesaplanır
             signature = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
             try:
-                ok = requests.post(message["callback_url"], data=body, timeout=CALLBACK_TIMEOUT, verify=verify,
+                ok = requests.post(message["callback_url"], data=body, timeout=CALLBACK_TIMEOUT,
                                    headers={"Content-Type": "application/json", "X-Signature": signature}).ok
             except requests.RequestException:
                 ok = False

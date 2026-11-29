@@ -78,7 +78,8 @@ async def lifespan(app):
 
 
 # CORS yok: panel API'nin kendi adresinden açılıyor, başka sitelerin sayfaları API'nin cevaplarını okuyamaz
-app = FastAPI(lifespan=lifespan)
+# /docs, /redoc ve /openapi.json kapalı: API'nin bütün adreslerini dışarıya listelemesin
+app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 
 @app.get("/")

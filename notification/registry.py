@@ -27,8 +27,7 @@ log = logging.getLogger("notification")
 
 def security_settings():
     """settings.json'un "security" bölümü: api_key (bildirim API'sinin anahtarı) ve
-    callback_secret (callback imzasının anahtarı), callback_ca_file (callback adresinin sertifikasını
-    imzalayan CA dosyası; boşsa sistemin tanıdıkları). Okunamazsa boş sözlük."""
+    callback_secret (callback imzasının anahtarı). Okunamazsa boş sözlük."""
     try:
         with open(SETTINGS_PATH, encoding="utf-8") as f:
             return json.load(f).get("security", {})

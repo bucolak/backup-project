@@ -28,7 +28,6 @@ import win32serviceutil
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 TARGETS_DIR = os.path.join(BASE_DIR, "targets")   # her hedef türü burada kendi klasöründe: local/, pcloud/, gdrive/ ...
-API_CA_PATH = os.path.join(BASE_DIR, "api_ca.crt")   # API'nin sertifikasını onaylayan CA (make_cert.py'nin ca.crt'si)
 MACHINE_PATH = os.path.join(BASE_DIR, "machine.json")   # API'nin verdiği kimlik: id + gizli anahtar
 PAIRING_PATH = os.path.join(BASE_DIR, "pairing_code.txt")   # makine bir hesaba eklenene kadar eşleştirme kodu
 
@@ -50,8 +49,8 @@ with open(SERVER_PATH, encoding="utf-8") as _f:
 API_CHECK_SECONDS = 30                    # API'ye kaç saniyede bir sorulacak
 STATUS_REPORT_SECONDS = 5                 # durum (sonuçlar ve ilerleme) ve yeni loglar API'ye kaç saniyede bir gönderilecek
 PENDING_LOGS_MAX = 5000                   # API'ye gönderilmeyi bekleyen en fazla log satırı
-# API'ye HTTPS ile bağlanırken sadece bizim CA'nın onayladığı sertifikaya güven
-API_SSL = ssl.create_default_context(cafile=API_CA_PATH)
+# API'ye HTTPS ile bağlanırken bilgisayarın güvendiği sertifika otoritelerini kullan (sunucuda Let's Encrypt)
+API_SSL = ssl.create_default_context()
 LOG_NAME_RE = re.compile(r"^log_(\d{4}-\d{2}-\d{2})\.jsonl$")
 
 # config.json'daki "settings" bölümünde yazılmayan ayarlar için varsayılanlar
