@@ -55,6 +55,7 @@ const addBtn = $("add-btn");
 
 let jobs = [];
 let machines = {};      // makine id'si -> makine adı (API'ye kayıtlı makineler)
+let machineList = [];   // makineler API'den geldiği sırayla: {id, name, created_at}
 let statuses = {};      // makine id'si -> makinenin API'ye son gönderdiği durum
 let targetTypes = {};   // hedef türleri (API'deki targets.json): tür -> ad, alan yazısı, örnek yol
 let editIndex = null;   // düzenlenen işin sırası; yeni iş eklenirken null
@@ -71,7 +72,7 @@ function load() {
       if (!response.ok) throw new Error(t("error.http", { status: response.status }));
       return response.json();
     })
-    .then((data) => { jobs = data; render(); })
+    .then((data) => { jobs = data; render(); renderChannels(); renderMachines(); })
     .catch((error) => showApiError(t("jobs.load_failed", { error: error.message })));
 }
 
@@ -84,14 +85,16 @@ function loadMachines() {
     })
     .then((data) => {
       machines = {};
+      machineList = data;
       data.forEach((m) => { machines[m.id] = m.name; });
       const select = $("machine");
       const current = select.value;
       select.innerHTML = `<option value="">${esc(t("common.pick_machine"))}</option>` +
         data.map((m) => `<option value="${esc(m.id)}">${esc(m.name)}</option>`).join("");
       select.value = current in machines ? current : "";
+      updateJobMachines();
       render();
-      renderMachines(data);
+      renderMachines();
     })
     .catch((error) => showApiError(t("machines.load_failed", { error: error.message })));
 }
@@ -128,6 +131,7 @@ function loadStatus() {
       statuses = {};
       data.forEach((row) => { statuses[row.machine_id] = row; });
       render();
+      if (!$("pane-machines").hidden && !$("settings-view").hidden) renderMachines();
       if (!$("overview-view").hidden) renderOverview();
     })
     .catch(() => {});   // durum alınamazsa liste eskisi gibi görünür; hata kutusu işler içindir
@@ -194,6 +198,13 @@ function loadLogs() {
   const params = new URLSearchParams();
   if ($("log-client").value) params.set("machine_id", $("log-client").value);
   if ($("log-level").value) params.set("level", $("log-level").value);
+  // Zaman filtresi: bugün ya da son 7 gün (API'nin saatine göre)
+  if ($("log-since").value) {
+    const d = apiNow();
+    if ($("log-since").value === "week") d.setDate(d.getDate() - 6);
+    params.set("since", dayKey(d));
+  }
+  if ($("log-search").value.trim()) params.set("q", $("log-search").value.trim());
   fetch(API_URL + "/logs?" + params)
     .then((response) => {
       if (!response.ok) throw new Error(t("error.http", { status: response.status }));
@@ -231,29 +242,46 @@ function updateLogClients() {
   select.value = ids.includes(current) ? current : "";
 }
 
+// Üstteki dört sekme. Geri yükleme bir sekme değil: İşler'deki bir işin "Geri yükle" düğmesiyle açılır.
+const TABS = ["overview", "jobs", "logs", "settings"];
 function showTab(name) {
-  ["overview", "jobs", "logs", "restore", "machines", "settings"].forEach((tab) => {
+  TABS.forEach((tab) => {
     $(tab + "-view").hidden = tab !== name;
     $("tab-" + tab).setAttribute("aria-selected", String(tab === name));
   });
-  $("channels-view").hidden = true;   // Bildirim kanalları sayfası Ayarlar'ın içinde: sekme değişince kapanır
-  // Üst banttaki sayfa başlığı ve açıklaması, sekmeye göre
+  $("restore-view").hidden = true;
+  $("page-crumb").hidden = true;
+  restoreRun++;   // geri yükleme sayfasından çıkıldıysa bekleyen istekler yok sayılsın
+  // Sayfa başlığı ve açıklaması, sekmeye göre
   $("page-title").textContent = t("page." + name + ".title");
   $("page-desc").textContent = t("page." + name + ".desc");
   addBtn.hidden = name !== "jobs";   // "Yeni iş" butonu sadece İşler sekmesinde
   $("ov-add-machine").hidden = $("ov-add-job").hidden = name !== "overview";
+  if (name !== "jobs") openForm(false);
   if (name === "overview") { loadOverview(); renderOverview(); }
   if (name === "logs") { updateLogClients(); loadLogs(); }
-  if (name === "restore") updateRestoreClients();
-  if (name === "machines") loadMachines();
+  if (name === "settings") showSettings(currentSettings);
 }
 
 $("tab-overview").addEventListener("click", () => showTab("overview"));
 $("tab-jobs").addEventListener("click", () => showTab("jobs"));
 $("tab-logs").addEventListener("click", () => showTab("logs"));
-$("tab-restore").addEventListener("click", () => showTab("restore"));
-$("tab-machines").addEventListener("click", () => showTab("machines"));
 $("tab-settings").addEventListener("click", () => showTab("settings"));
+
+// Ayarlar'ın kendi menüsü: Makineler, Bildirim kanalları, Hesap
+const SETTINGS = ["machines", "channels", "account"];
+let currentSettings = "machines";
+function showSettings(name) {
+  currentSettings = name;
+  SETTINGS.forEach((s) => {
+    $("pane-" + s).hidden = s !== name;
+    $("sub-" + s).setAttribute("aria-current", String(s === name));
+  });
+  if (name === "machines") loadMachines();
+  if (name === "channels") initChannels();
+  if (name === "account") $("pw-ok").hidden = $("pw-error").hidden = true;
+}
+SETTINGS.forEach((s) => $("sub-" + s).addEventListener("click", () => showSettings(s)));
 
 // ---- Ayarlar ----
 $("password-form").addEventListener("submit", (e) => {
@@ -336,19 +364,26 @@ function renderJobChannels(selected = []) {
     : channels.length ? t("form.channels_hint") : t("form.channels_empty");
 }
 
+// Kaç iş bu kanala bildirim gönderiyor
+function channelUse(id) {
+  return jobs.filter((j) => (j.channel_ids || []).includes(id)).length;
+}
+
 function renderChannels() {
   $("channel-error").textContent = channelsError;
   $("channel-error").hidden = !channelsError;
   $("channel-list").hidden = !channelsLoaded;
   $("channel-list").innerHTML = channels.length
-    ? channels.map((c) => `
-      <div class="mrow">
-        <span class="name">${esc(c.name || c.address)}<span class="sub">${esc(c.name
-          ? channelTypeLabel(c.type) + " · " + c.address : channelTypeLabel(c.type))}</span></span>
-        <button class="edit" type="button" data-id="${esc(c.id)}">${esc(t("channels.edit"))}</button>
-        <button class="trash" type="button" data-id="${esc(c.id)}" aria-label="${esc(t("channels.remove"))}" title="${esc(t("channels.remove"))}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6"/></svg></button>
-      </div>`).join("")
-    : `<div class="mrow muted">${esc(t("channels.empty"))}</div>`;
+    ? `<table class="tbl"><thead><tr><th>${esc(t("channels.name"))}</th><th>${esc(t("channels.type"))}</th>
+        <th>${esc(t("channels.address"))}</th><th>${esc(t("channels.used"))}</th><th></th></tr></thead><tbody>` +
+      channels.map((c) => `<tr>
+        <td><b>${esc(c.name || "—")}</b></td>
+        <td>${esc(channelTypeLabel(c.type))}</td>
+        <td class="mono">${esc(c.address)}</td>
+        <td>${channelUse(c.id)}</td>
+        <td class="acts"><button class="edit" type="button" data-id="${esc(c.id)}">${esc(t("channels.edit"))}</button><button class="trash" type="button" data-id="${esc(c.id)}" aria-label="${esc(t("channels.remove"))}" title="${esc(t("channels.remove"))}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6"/></svg></button></td>
+      </tr>`).join("") + `</tbody></table>`
+    : `<div class="empty">${esc(t("channels.empty"))}</div>`;
 }
 
 // Kanal formu: yeni kanal ya da düzenlenen kanal (channel: {id, name, type, address})
@@ -371,10 +406,8 @@ function updateChannelPlaceholder() {
   $("channel-address").placeholder = key in TEXTS ? t(key) : "";
 }
 
-function showChannels(open) {
-  $("settings-view").hidden = open;
-  $("channels-view").hidden = !open;
-  if (!open) return;
+// Ayarlar > Bildirim kanalları açılınca: türler ve kanallar yeniden alınır, form boşalır
+function initChannels() {
   $("channel-ok").hidden = true;
   fillChannelForm(null);
   channelRequest("GET", "/notification/types")
@@ -383,8 +416,6 @@ function showChannels(open) {
   loadChannels();
 }
 
-$("channels-open").addEventListener("click", () => showChannels(true));
-$("channels-back").addEventListener("click", () => showChannels(false));
 $("channel-type").addEventListener("change", updateChannelPlaceholder);
 $("channel-cancel").addEventListener("click", () => fillChannelForm(null));
 
@@ -452,15 +483,29 @@ function machineRequest(method, url, body) {
 // Makine isteklerinin HTTP koduna göre hata yazısı (dil dosyasında: machines.error_400 ...)
 const MACHINE_ERRORS = [400, 409, 429];
 
-function renderMachines(list) {
+function renderMachines() {
+  const list = machineList;
+  $("machine-count").textContent = list.length ? t("machines.count", { n: list.length }) : "";
   $("machine-list").innerHTML = list.length
-    ? list.map((m) => `
-      <div class="mrow">
-        <span class="name">${esc(m.name)}</span>
-        <button class="edit" type="button" data-id="${esc(m.id)}">${esc(t("machines.rename"))}</button>
-        <button class="trash" type="button" data-id="${esc(m.id)}" aria-label="${esc(t("machines.remove"))}" title="${esc(t("machines.remove"))}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6"/></svg></button>
-      </div>`).join("")
-    : `<div class="mrow muted">${esc(t("machines.empty"))}</div>`;
+    ? `<table class="tbl"><thead><tr><th>${esc(t("machines.col_name"))}</th><th>${esc(t("machines.col_status"))}</th>
+        <th>${esc(t("machines.col_jobs"))}</th><th>${esc(t("machines.col_added"))}</th><th></th></tr></thead><tbody>` +
+      list.map((m) => {
+        const st = machineState(m.id);
+        return `<tr>
+        <td><b>${esc(m.name)}</b></td>
+        <td><span class="dot ${st.online ? "" : "off"}"></span> ${esc(capitalize(st.online ? t("machines.online") : st.seen ? t("overview.offline") : t("overview.never_seen")))}</td>
+        <td>${jobs.filter((j) => j.machine_id === m.id).length}</td>
+        <td class="muted">${esc(m.created_at ? dateText(m.created_at) : "—")}</td>
+        <td class="acts"><button class="edit" type="button" data-id="${esc(m.id)}">${esc(t("machines.rename"))}</button><button class="trash" type="button" data-id="${esc(m.id)}" aria-label="${esc(t("machines.remove"))}" title="${esc(t("machines.remove"))}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6"/></svg></button></td>
+      </tr>`;
+      }).join("") + `</tbody></table>`
+    : `<div class="empty">${esc(t("machines.empty"))}</div>`;
+}
+
+// "2026-11-29T20:30:40" -> "29.11.2026" (dil dosyasındaki tarih biçimiyle)
+function dateText(iso) {
+  const d = new Date(iso);
+  return t("date.short", { day: pad(d.getDate()), month: pad(d.getMonth() + 1), year: d.getFullYear() });
 }
 
 $("pair-form").addEventListener("submit", (e) => {
@@ -514,10 +559,14 @@ $("machine-list").addEventListener("click", (e) => {
 });
 $("log-client").addEventListener("change", loadLogs);
 $("log-level").addEventListener("change", loadLogs);
+$("log-since").addEventListener("change", loadLogs);
+let logSearchTimer = null;   // yazarken her tuşta değil, yazmayı bırakınca ara
+$("log-search").addEventListener("input", () => { clearTimeout(logSearchTimer); logSearchTimer = setTimeout(loadLogs, 400); });
 setInterval(() => { if (loggedIn && !$("logs-view").hidden) loadLogs(); }, 5000);   // sekme açıkken 5 saniyede bir yenile
 
 // ---- Geri yükleme ----
-// Makine seçilir; o makinenin her işi için hedefteki tarih klasörleri listelenir, klasör açılınca dosyaları görünür.
+// İşler'de bir işin "Geri yükle" düğmesiyle açılır: o işin hedefindeki tarih klasörleri listelenir,
+// klasör açılınca dosyaları görünür.
 // Hedef türü ne olursa olsun liste ve dosyalar servisten gelir (servis 5 saniyede bir sorar).
 let restoreRun = 0;      // başka makine seçilirse eski isteklerin cevapları yok sayılsın
 let restoreJobs = [];    // seçili makinenin işleri (indirmede hangi işe ait olduğu buradan bulunur)
@@ -550,14 +599,20 @@ function waitRequest(id, run) {
   });
 }
 
-// Makine listesi: işi olan makineler
-function updateRestoreClients() {
-  const ids = [...new Set(jobs.map((j) => j.machine_id))];
-  const select = $("restore-client");
-  const current = select.value;
-  select.innerHTML = `<option value="">${esc(t("common.pick_machine"))}</option>` + machineOptions(ids);
-  select.value = ids.includes(current) ? current : "";
+// Bir işin geri yükleme sayfasını aç (İşler'in alt sayfası; üstte "İşler / iş" yolu)
+function showRestore(job) {
+  TABS.forEach((tab) => { $(tab + "-view").hidden = true; });
+  openForm(false);
+  addBtn.hidden = true;
+  $("restore-view").hidden = false;
+  $("page-crumb").hidden = false;
+  $("restore-title").textContent = t("restore.job", { machine: machineName(job.machine_id), source: job.source,
+    target: typeLabel(job.target_type) + " · " + job.target });
+  $("page-title").textContent = t("page.restore.title");
+  $("page-desc").textContent = t("page.restore.desc");
+  loadRestore([job]);
 }
+$("restore-back").addEventListener("click", () => showTab("jobs"));
 
 // Dosyaları tarih klasörlerine ayır: "2026-11-23_02-00-00/alt/a.txt" -> klasör "2026-11-23_02-00-00", ad "alt/a.txt"
 function groupByFolder(files) {
@@ -574,10 +629,9 @@ function groupByFolder(files) {
     .map((folder) => ({ folder, files: groups[folder].sort((x, y) => x.name.localeCompare(y.name)) }));
 }
 
-function loadRestore() {
+function loadRestore(list) {
   const run = ++restoreRun;
-  const client = $("restore-client").value;
-  restoreJobs = jobs.filter((j) => j.machine_id === client);
+  restoreJobs = list;
   $("restore-foot").hidden = true;
   updateRestoreCount();
   $("restore-jobs").innerHTML = restoreJobs.map((j, n) => `
@@ -650,7 +704,6 @@ function downloadOne(box, run) {
     });
 }
 
-$("restore-client").addEventListener("change", loadRestore);
 $("restore-jobs").addEventListener("click", (e) => {
   const toggle = e.target.closest(".rf-toggle");
   if (!toggle) return;
@@ -771,19 +824,88 @@ function readForm() {
   };
 }
 
+// İşler filtresindeki makineler (Bütün makineler + hesabın makineleri)
+function updateJobMachines() {
+  const select = $("job-machine");
+  const current = select.value;
+  select.innerHTML = `<option value="">${esc(t("jobs.all_machines"))}</option>` + machineOptions(Object.keys(machines));
+  select.value = current in machines ? current : "";
+}
+
+// Bir işin şu anki durumu filtre için: "problem" (açık sorunu ya da erişim/yeniden deneme), "running", "ok"
+function jobState(j) {
+  const row = statuses[j.machine_id];
+  const s = row && row.status.jobs.find((x) => x.id === j.id);
+  if ((overview && overview.problems.some((p) => p.job_id === j.id)) ||
+      (s && (s.state === "waiting_access" || s.state === "waiting_retry"))) return "problem";
+  if (s && s.state === "running") return "running";
+  return "ok";
+}
+
+// İşin bildirim kanallarının adları (silinmiş kanallar görünmez)
+function jobChannelsText(j) {
+  const names = (j.channel_ids || []).map((id) => channels.find((c) => c.id === id)).filter(Boolean).map(channelLabel);
+  return names.length ? names.join(", ") : t("jobs.no_channels");
+}
+
 function render() {
-  $("count").textContent = jobs.length ? t("jobs.count", { n: jobs.length }) : "";
-  $("list").innerHTML = jobs.length
-    ? jobs.map((j, i) => `
-      <div class="job">
-        <div class="route mono"><span class="client">${esc(machineName(j.machine_id))}</span><span>${esc(j.source)}</span><span class="to"><span class="type">${esc([t("mode." + (j.mode || "copy")), (j.compression || "none") === "zip" ? t("compression.zip_short") : "",
+  const machineFilter = $("job-machine").value;
+  const stateFilter = $("job-state").value;
+  const search = $("job-search").value.trim().toLocaleLowerCase();
+  const shown = jobs.map((j, i) => ({ j, i })).filter(({ j }) =>
+    (!machineFilter || j.machine_id === machineFilter) &&
+    (!stateFilter || jobState(j) === stateFilter) &&
+    (!search || (j.source + " " + j.target).toLocaleLowerCase().includes(search)));
+  $("count").textContent = jobs.length ? t("jobs.count_shown", { n: shown.length, total: jobs.length }) : "";
+
+  if (!jobs.length) {
+    $("list").innerHTML = `<div class="box empty"><b>${esc(t("jobs.empty_title"))}</b><br>${esc(t("jobs.empty_hint"))}</div>`;
+    return;
+  }
+  if (!shown.length) {
+    $("list").innerHTML = `<div class="box empty">${esc(t("jobs.no_match"))}</div>`;
+    return;
+  }
+  // Makineye göre gruplar, makine adına göre sıralı
+  const ids = [...new Set(shown.map(({ j }) => j.machine_id))].sort((a, b) => machineName(a).localeCompare(machineName(b)));
+  $("list").innerHTML = ids.map((id) => {
+    const st = machineState(id);
+    const items = shown.filter(({ j }) => j.machine_id === id);
+    return `<section class="box list">
+      <div class="group-head"><span class="dot ${st.online ? "" : "off"}"></span><b>${esc(machineName(id))}</b>
+        <span class="muted">${esc([st.online ? t("machines.online") : t("overview.offline"), t("jobs.count", { n: jobs.filter((j) => j.machine_id === id).length })].join(" · "))}</span></div>
+      ${items.map(({ j, i }) => `
+      <div class="job${j.id === highlightJob && Date.now() < highlightUntil ? " hl" : ""}" data-job-id="${j.id}">
+        <div class="route mono"><span>${esc(j.source)}</span><span class="to"><span class="type">${esc([t("mode." + (j.mode || "copy")), (j.compression || "none") === "zip" ? t("compression.zip_short") : "",
           t("backup_type." + (j.backup_type || "full")), typeLabel(j.target_type)].filter(Boolean).join(" · "))}</span>${esc(j.target)}</span></div>
         <span class="chip">${esc(scheduleText(j.schedule))}</span>
+        <span class="chans" title="${esc(t("form.channels"))}">🔔 ${esc(jobChannelsText(j))}</span>
         <button class="edit" type="button" data-i="${i}">${esc(t("jobs.edit"))}</button>
+        <button class="edit restore" type="button" data-i="${i}">${esc(t("jobs.restore"))}</button>
         <button class="del" type="button" data-i="${i}" aria-label="${esc(t("jobs.delete", { source: j.source }))}">×</button>
         ${statusHtml(j)}
-      </div>`).join("")
-    : `<div class="empty"><b>${esc(t("jobs.empty_title"))}</b><br>${esc(t("jobs.empty_hint"))}</div>`;
+      </div>`).join("")}
+    </section>`;
+  }).join("");
+}
+["job-machine", "job-state"].forEach((id) => $(id).addEventListener("change", render));
+$("job-search").addEventListener("input", render);
+
+// Genel bakış'taki "İşe git": İşler'e geç, işi göster ve birkaç saniye vurgula
+// (liste 3 saniyede bir yeniden çizildiği için vurgu render'da da uygulanır)
+let highlightJob = null;
+let highlightUntil = 0;
+function goToJob(jobId) {
+  showTab("jobs");
+  $("job-machine").value = "";
+  $("job-state").value = "";
+  $("job-search").value = "";
+  highlightJob = jobId;
+  highlightUntil = Date.now() + 4000;
+  render();
+  setTimeout(render, 4100);   // süre dolunca vurguyu kaldır
+  const el = document.querySelector(`.job[data-job-id="${jobId}"]`);
+  if (el) el.scrollIntoView({ block: "center" });
 }
 
 // Formu bir işin değerleriyle doldur (düzenleme için)
@@ -816,14 +938,16 @@ function openForm(open, index = null) {
   $("form-title").textContent = editIndex !== null ? t("form.title_edit") : t("form.title_new");
   $("submit-btn").textContent = editIndex !== null ? t("common.save") : t("form.add");
   form.hidden = !open;
-  addBtn.setAttribute("aria-expanded", String(open));
-  addBtn.textContent = open ? t("jobs.close_form") : t("jobs.new");
+  $("drawer-backdrop").hidden = !open;
   $("form-error").hidden = true;
   if (open) $("machine").focus();
 }
 
-addBtn.addEventListener("click", () => openForm(form.hidden || editIndex !== null));
+addBtn.addEventListener("click", () => openForm(true));
 $("cancel-btn").addEventListener("click", () => openForm(false));
+$("drawer-close").addEventListener("click", () => openForm(false));
+$("drawer-backdrop").addEventListener("click", () => openForm(false));
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !form.hidden) openForm(false); });
 $("type").addEventListener("change", updateScheduleFields);
 $("target-type").addEventListener("change", updateTargetField);
 $("machine").addEventListener("change", updateTargetField);   // bulut türlerinde örnek yolda makinenin adı var
@@ -846,6 +970,11 @@ form.addEventListener("submit", (e) => {
 });
 
 $("list").addEventListener("click", (e) => {
+  const restoreBtn = e.target.closest(".restore");
+  if (restoreBtn) {
+    showRestore(jobs[Number(restoreBtn.dataset.i)]);
+    return;
+  }
   const editBtn = e.target.closest(".edit");
   if (editBtn) {
     openForm(true, Number(editBtn.dataset.i));
@@ -878,7 +1007,10 @@ function showApp() {
   loggedIn = true;
   $("login-view").hidden = true;
   $("app").hidden = false;
-  apiJson("/account").then((account) => { $("user-name").textContent = account.username; }).catch(() => {});
+  apiJson("/account").then((account) => {
+    $("user-name").textContent = account.username;
+    $("account-name").textContent = account.username;
+  }).catch(() => {});
   loadMachines();
   loadTargets();
   loadChannels();
@@ -965,7 +1097,8 @@ function loadOverview() {
       $("ov-error").hidden = false;
     });
 }
-setInterval(() => { if (loggedIn && !$("overview-view").hidden) loadOverview(); }, 10000);
+// Açık sorun sayısı her sekmede (üst sekmedeki rozet) görünsün diye genel bakış hep yenilenir
+setInterval(() => { if (loggedIn) loadOverview(); }, 10000);
 
 // Sayıdan sonra gelen iyelik eki ("3'ü", "5'i", "2'si"). Ekler dil dosyasındaki "number.suffix" bilgisinden;
 // dilde böyle bir ek yoksa (bilgi yoksa) sayı olduğu gibi döner.
@@ -1040,6 +1173,10 @@ function machineState(id) {
 
 function renderOverview() {
   if (!overview) return;
+  // Üst sekmedeki rozet: açık sorun sayısı
+  $("tab-badge").textContent = overview.problems.length;
+  $("tab-badge").hidden = !overview.problems.length;
+  if ($("overview-view").hidden) return;
   const ids = Object.keys(machines).sort((a, b) => machines[a].localeCompare(machines[b]));
   const problemJobs = new Set(overview.problems.filter((p) => p.job_id).map((p) => p.job_id));
 
@@ -1057,7 +1194,17 @@ function renderOverview() {
     summary += " " + t("overview.summary_today", { total: todayRuns.length + runningCount, ok: todayRuns.filter((r) => !r.failed).length,
       failed: todayRuns.filter((r) => r.failed).length, running: runningCount });
   }
-  if (!$("overview-view").hidden) $("page-desc").textContent = summary;
+  if (!$("overview-view").hidden) $("page-desc").textContent = ids.length
+    ? t("overview.summary_today", { total: todayRuns.length + runningCount, ok: todayRuns.filter((r) => !r.failed).length,
+      failed: todayRuns.filter((r) => r.failed).length, running: runningCount })
+    : summary;
+
+  // Özet kartlar
+  const problems = overview.problems.length;
+  $("ov-stats").innerHTML = `
+    <div class="stat"><div class="l">${esc(t("overview.stat_machines"))}</div><div class="n">${ids.length}<small>${esc(t("overview.stat_online", { n: online }))}</small></div></div>
+    <div class="stat"><div class="l">${esc(t("overview.stat_jobs"))}</div><div class="n">${jobs.length}<small>${esc(t("overview.stat_ok", { n: okJobs }))}</small></div></div>
+    <div class="stat ${problems ? "warn" : ""}"><div class="l">${esc(t("overview.problems"))}</div><div class="n">${problems}</div></div>`;
 
   // Açık sorunlar
   $("ov-prob-note").textContent = overview.problems.length ? t("overview.problems_note") : "";
@@ -1068,6 +1215,7 @@ function renderOverview() {
         <div><b>${esc(p.machine_name)} · ${esc(t("problem." + p.kind + ".title"))}</b>
           <span>${esc([p.job, problemDetail(p.kind, p.params)].filter(Boolean).join(" · "))}</span></div>
         <small>${esc(durationText(apiNow() - new Date(p.opened_at)))}</small>
+        ${p.job_id ? `<button class="edit go" type="button" data-job="${p.job_id}">${esc(t("overview.go_to_job"))}</button>` : ""}
       </div>`).join("")
     : `<div class="empty">${esc(t("overview.problems_empty"))}</div>`;
 
@@ -1229,5 +1377,9 @@ $("ov-next").addEventListener("click", () => {
   const d = new Date((ovDay || dayKey(apiNow())) + "T00:00:00"); d.setDate(d.getDate() + 1);
   ovDay = dayKey(d) >= dayKey(apiNow()) ? null : dayKey(d); loadOverview();
 });
-$("ov-add-machine").addEventListener("click", () => showTab("machines"));
+$("ov-add-machine").addEventListener("click", () => { currentSettings = "machines"; showTab("settings"); });
+$("ov-problems").addEventListener("click", (e) => {
+  const btn = e.target.closest(".go");
+  if (btn) goToJob(Number(btn.dataset.job));
+});
 $("ov-add-job").addEventListener("click", () => { showTab("jobs"); openForm(true); });

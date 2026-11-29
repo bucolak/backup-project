@@ -31,32 +31,32 @@
       <div class="topbar">
         <div class="brand"><svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3a7 7 0 1 1-6.6 4.7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/><path d="M2 3.5v4.5h4.5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg><span data-t="app.name"></span></div>
         <nav class="tabs" role="tablist">
-          <button class="tab" type="button" role="tab" id="tab-overview" aria-selected="true" data-t="tab.overview"></button>
+          <button class="tab" type="button" role="tab" id="tab-overview" aria-selected="true"><span data-t="tab.overview"></span><span class="tab-badge" id="tab-badge" hidden></span></button>
           <button class="tab" type="button" role="tab" id="tab-jobs" aria-selected="false" data-t="tab.jobs"></button>
           <button class="tab" type="button" role="tab" id="tab-logs" aria-selected="false" data-t="tab.logs"></button>
-          <button class="tab" type="button" role="tab" id="tab-restore" aria-selected="false" data-t="tab.restore"></button>
-          <button class="tab" type="button" role="tab" id="tab-machines" aria-selected="false" data-t="tab.machines"></button>
           <button class="tab" type="button" role="tab" id="tab-settings" aria-selected="false" data-t="tab.settings"></button>
         </nav>
         <div class="user"><span id="user-name"></span><button class="link-btn" type="button" id="logout-btn" data-t="app.logout"></button></div>
-      </div>
-      <div class="hero">
-        <div>
-          <h1 id="page-title"></h1>
-          <p id="page-desc"></p>
-        </div>
-        <div class="hero-actions">
-          <button class="btn ghost" id="ov-add-machine" type="button" data-t="overview.add_machine"></button>
-          <button class="btn light" id="ov-add-job" type="button" data-t="overview.add_job"></button>
-          <button class="btn light" id="add-btn" type="button" aria-expanded="false" aria-controls="job-form" hidden data-t="jobs.new"></button>
-        </div>
       </div>
     </div>
   </header>
 
   <main class="content">
+  <div class="hero">
+    <div>
+      <div class="crumb" id="page-crumb" hidden><button class="link" type="button" id="restore-back" data-t="restore.back"></button><span>/</span><span id="restore-title"></span></div>
+      <h1 id="page-title"></h1>
+      <p id="page-desc"></p>
+    </div>
+    <div class="hero-actions">
+      <button class="btn" id="ov-add-machine" type="button" data-t="overview.add_machine"></button>
+      <button class="btn primary" id="ov-add-job" type="button" data-t="overview.add_job"></button>
+      <button class="btn primary" id="add-btn" type="button" aria-controls="job-form" hidden data-t="jobs.new_plus"></button>
+    </div>
+  </div>
   <div id="overview-view" style="display:flex;flex-direction:column;gap:20px">
     <p class="error" id="ov-error" role="alert" hidden></p>
+    <div class="stats" id="ov-stats"></div>
     <div class="ov-top">
       <section class="box">
         <div class="box-head"><h2 data-t="overview.problems"></h2><span class="hint" id="ov-prob-note"></span></div>
@@ -95,8 +95,9 @@
 
   <div id="jobs-view" hidden style="display:flex;flex-direction:column;gap:20px">
 
-  <form class="box" id="job-form" hidden novalidate>
-    <h2 id="form-title"></h2>
+  <div class="drawer-backdrop" id="drawer-backdrop" hidden></div>
+  <form class="drawer" id="job-form" hidden novalidate>
+    <div class="drawer-head"><h2 id="form-title"></h2><button class="del" type="button" id="drawer-close" data-t-aria-label="form.cancel">×</button></div>
 
     <div class="field">
       <label for="machine" data-t="common.machine"></label>
@@ -114,28 +115,12 @@
       <label for="target" id="target-label" data-t="form.target"></label>
       <input class="path" type="text" id="target" autocomplete="off" spellcheck="false">
     </div>
-    <div class="row">
-      <fieldset class="field">
+    <fieldset class="field">
         <div class="legend-row"><legend data-t="form.backup_type"></legend><button class="tip" type="button" data-t-aria-label="form.backup_type_about" data-t-tip="form.backup_type_tip">!</button></div>
         <div class="seg" role="radiogroup" data-t-aria-label="form.backup_type">
           <label><input type="radio" name="backup-type" value="full" checked><span data-t="backup_type.full"></span></label>
           <label><input type="radio" name="backup-type" value="incremental"><span data-t="backup_type.incremental"></span></label>
         </div>
-      </fieldset>
-      <fieldset class="field">
-        <div class="legend-row"><legend data-t="form.mode"></legend><button class="tip" type="button" data-t-aria-label="form.mode_about" data-t-tip="form.mode_tip">!</button></div>
-        <div class="seg" role="radiogroup" data-t-aria-label="form.mode">
-          <label><input type="radio" name="mode" value="copy" checked><span data-t="mode.copy"></span></label>
-          <label><input type="radio" name="mode" value="move"><span data-t="mode.move"></span></label>
-        </div>
-      </fieldset>
-    </div>
-    <fieldset class="field">
-      <div class="legend-row"><legend data-t="form.compression"></legend><button class="tip" type="button" data-t-aria-label="form.compression_about" data-t-tip="form.compression_tip">!</button></div>
-      <div class="seg" role="radiogroup" data-t-aria-label="form.compression">
-        <label><input type="radio" name="compression" value="none" checked><span data-t="compression.none"></span></label>
-        <label><input type="radio" name="compression" value="zip"><span data-t="compression.zip"></span></label>
-      </div>
     </fieldset>
 
     <div class="row">
@@ -164,6 +149,26 @@
 
     <p class="hint" id="schedule-hint"></p>
 
+    <details class="adv">
+      <summary data-t="form.advanced"></summary>
+      <div class="row">
+      <fieldset class="field">
+        <div class="legend-row"><legend data-t="form.mode"></legend><button class="tip" type="button" data-t-aria-label="form.mode_about" data-t-tip="form.mode_tip">!</button></div>
+        <div class="seg" role="radiogroup" data-t-aria-label="form.mode">
+          <label><input type="radio" name="mode" value="copy" checked><span data-t="mode.copy"></span></label>
+          <label><input type="radio" name="mode" value="move"><span data-t="mode.move"></span></label>
+        </div>
+      </fieldset>
+      <fieldset class="field">
+        <div class="legend-row"><legend data-t="form.compression"></legend><button class="tip" type="button" data-t-aria-label="form.compression_about" data-t-tip="form.compression_tip">!</button></div>
+        <div class="seg" role="radiogroup" data-t-aria-label="form.compression">
+          <label><input type="radio" name="compression" value="none" checked><span data-t="compression.none"></span></label>
+          <label><input type="radio" name="compression" value="zip"><span data-t="compression.zip"></span></label>
+        </div>
+      </fieldset>
+      </div>
+    </details>
+
     <fieldset class="field">
       <legend data-t="form.channels"></legend>
       <div class="days" id="job-channels"></div>
@@ -179,11 +184,18 @@
 
   <p class="error" id="api-error" role="alert" hidden></p>
 
-  <section class="section-head" aria-labelledby="list-title">
-    <h2 id="list-title" data-t="jobs.list_title"></h2>
+  <div class="filters inline">
+    <select id="job-machine" data-t-aria-label="common.machine"></select>
+    <select id="job-state" data-t-aria-label="jobs.state_filter">
+      <option value="" data-t="jobs.all_states"></option>
+      <option value="problem" data-t="jobs.state_problem"></option>
+      <option value="running" data-t="jobs.state_running"></option>
+      <option value="ok" data-t="jobs.state_ok"></option>
+    </select>
+    <input type="search" id="job-search" data-t-placeholder="jobs.search_placeholder" data-t-aria-label="jobs.search_placeholder" autocomplete="off" spellcheck="false">
     <span class="muted" id="count"></span>
-  </section>
-  <div class="box list" id="list"></div>
+  </div>
+  <div id="list" class="groups"></div>
 
   </div>
 
@@ -202,6 +214,18 @@
           <option value="ERROR" data-t="level.ERROR"></option>
         </select>
       </div>
+      <div class="field">
+        <label for="log-since" data-t="logs.since"></label>
+        <select id="log-since">
+          <option value="" data-t="logs.since_all"></option>
+          <option value="today" data-t="logs.since_today"></option>
+          <option value="week" data-t="logs.since_week"></option>
+        </select>
+      </div>
+      <div class="field grow">
+        <label for="log-search" data-t="logs.search"></label>
+        <input type="search" id="log-search" data-t-placeholder="logs.search_placeholder" autocomplete="off" spellcheck="false">
+      </div>
     </div>
     <p class="error" id="log-error" role="alert" hidden></p>
     <div class="box logs" id="logs"></div>
@@ -209,12 +233,6 @@
   </div>
 
   <div id="restore-view" hidden style="display:flex;flex-direction:column;gap:16px">
-    <div class="filters">
-      <div class="field">
-        <label for="restore-client" data-t="common.machine"></label>
-        <select id="restore-client"><option value="" data-t="common.pick_machine"></option></select>
-      </div>
-    </div>
     <div id="restore-jobs" style="display:flex;flex-direction:column;gap:16px"></div>
     <div class="box restore-foot" id="restore-foot" hidden>
       <span class="hint" id="restore-count"></span>
@@ -222,84 +240,100 @@
     </div>
   </div>
 
-  <div id="machines-view" hidden style="display:flex;flex-direction:column;gap:16px">
-    <form class="box pair-form" id="pair-form" novalidate>
-      <h2 style="font-size:15px;font-weight:600" data-t="machines.add_title"></h2>
-      <div class="filters">
-        <div class="field">
-          <label for="pair-code" data-t="machines.code"></label>
-          <input type="text" id="pair-code" class="path" data-t-placeholder="machines.code_placeholder" autocomplete="off" spellcheck="false">
+  <div id="settings-view" hidden>
+    <div class="settings">
+      <nav class="subnav" data-t-aria-label="tab.settings">
+        <button type="button" class="sub" id="sub-machines" data-t="settings.nav_machines"></button>
+        <button type="button" class="sub" id="sub-channels" data-t="settings.nav_channels"></button>
+        <button type="button" class="sub" id="sub-account" data-t="settings.nav_account"></button>
+      </nav>
+      <div class="panes">
+        <div id="pane-machines" class="pane">
+          <section class="box">
+            <div class="box-head"><h2 data-t="settings.nav_machines"></h2><span class="hint" id="machine-count"></span></div>
+            <p class="error" id="machine-error" role="alert" hidden></p>
+            <div id="machine-list"></div>
+          </section>
+          <form class="box pair-form" id="pair-form" novalidate>
+            <h2 data-t="machines.add_title"></h2>
+            <div class="filters">
+              <div class="field">
+                <label for="pair-code" data-t="machines.code"></label>
+                <input type="text" id="pair-code" class="path" data-t-placeholder="machines.code_placeholder" autocomplete="off" spellcheck="false">
+              </div>
+              <div class="field">
+                <label for="pair-name" data-t="machines.name"></label>
+                <input type="text" id="pair-name" data-t-placeholder="machines.name_placeholder" autocomplete="off" spellcheck="false">
+              </div>
+            </div>
+            <p class="hint" id="pair-hint"></p>
+            <p class="error" id="pair-error" role="alert" hidden></p>
+            <p class="ok-msg" id="pair-ok" role="status" hidden></p>
+            <div class="actions"><button class="btn primary" type="submit" data-t="machines.add"></button></div>
+          </form>
         </div>
-        <div class="field">
-          <label for="pair-name" data-t="machines.name"></label>
-          <input type="text" id="pair-name" data-t-placeholder="machines.name_placeholder" autocomplete="off" spellcheck="false">
+
+        <div id="pane-channels" class="pane" hidden>
+          <section class="box">
+            <div class="box-head"><h2 data-t="settings.nav_channels"></h2><span class="hint" data-t="settings.channels_hint"></span></div>
+            <p class="error" id="channel-error" role="alert" hidden></p>
+            <div id="channel-list"></div>
+          </section>
+          <form class="box pair-form" id="channel-form" novalidate>
+            <h2 id="channel-form-title"></h2>
+            <div class="filters">
+              <div class="field">
+                <label for="channel-name" data-t="channels.name"></label>
+                <input type="text" id="channel-name" autocomplete="off" data-t-placeholder="channels.name_placeholder">
+              </div>
+              <div class="field">
+                <label for="channel-type" data-t="channels.type"></label>
+                <select id="channel-type"></select>
+              </div>
+              <div class="field">
+                <label for="channel-address" data-t="channels.address"></label>
+                <input type="text" id="channel-address" autocomplete="off" spellcheck="false">
+              </div>
+            </div>
+            <p class="hint" data-t="channels.hint"></p>
+            <p class="error" id="channel-form-error" role="alert" hidden></p>
+            <p class="ok-msg" id="channel-ok" role="status" hidden></p>
+            <div class="actions">
+              <button class="btn" type="button" id="channel-cancel" data-t="form.cancel" hidden></button>
+              <button class="btn primary" type="submit" id="channel-submit"></button>
+            </div>
+          </form>
+        </div>
+
+        <div id="pane-account" class="pane" hidden>
+          <section class="box">
+            <div class="box-head"><h2 data-t="settings.account_title"></h2></div>
+            <div class="kv"><span data-t="settings.username"></span><b id="account-name"></b></div>
+          </section>
+          <form class="box pair-form" id="password-form" novalidate>
+            <h2 data-t="settings.pw_title"></h2>
+            <div class="filters">
+              <div class="field">
+                <label for="pw-current" data-t="settings.pw_current"></label>
+                <input type="password" id="pw-current" autocomplete="current-password">
+              </div>
+              <div class="field">
+                <label for="pw-new" data-t="settings.pw_new"></label>
+                <input type="password" id="pw-new" autocomplete="new-password">
+              </div>
+              <div class="field">
+                <label for="pw-new2" data-t="settings.pw_new2"></label>
+                <input type="password" id="pw-new2" autocomplete="new-password">
+              </div>
+            </div>
+            <p class="hint" data-t="settings.pw_hint"></p>
+            <p class="error" id="pw-error" role="alert" hidden></p>
+            <p class="ok-msg" id="pw-ok" role="status" hidden></p>
+            <div class="actions"><button class="btn primary" type="submit" data-t="settings.pw_submit"></button></div>
+          </form>
         </div>
       </div>
-      <p class="hint" id="pair-hint"></p>
-      <p class="error" id="pair-error" role="alert" hidden></p>
-      <p class="ok-msg" id="pair-ok" role="status" hidden></p>
-      <div class="actions"><button class="btn primary" type="submit" data-t="machines.add"></button></div>
-    </form>
-    <p class="error" id="machine-error" role="alert" hidden></p>
-    <div class="box list" id="machine-list"></div>
-  </div>
-
-  <div id="settings-view" hidden style="display:flex;flex-direction:column;gap:16px">
-    <div class="box pair-form" id="channels-box">
-      <h2 style="font-size:15px;font-weight:600" data-t="settings.channels_title"></h2>
-      <p class="hint" data-t="settings.channels_hint"></p>
-      <div class="actions"><button class="btn" type="button" id="channels-open" data-t="settings.channels_open"></button></div>
     </div>
-
-    <form class="box pair-form" id="password-form" novalidate>
-      <h2 style="font-size:15px;font-weight:600" data-t="settings.pw_title"></h2>
-      <div class="field">
-        <label for="pw-current" data-t="settings.pw_current"></label>
-        <input type="password" id="pw-current" autocomplete="current-password">
-      </div>
-      <div class="field">
-        <label for="pw-new" data-t="settings.pw_new"></label>
-        <input type="password" id="pw-new" autocomplete="new-password">
-      </div>
-      <div class="field">
-        <label for="pw-new2" data-t="settings.pw_new2"></label>
-        <input type="password" id="pw-new2" autocomplete="new-password">
-      </div>
-      <p class="hint" data-t="settings.pw_hint"></p>
-      <p class="error" id="pw-error" role="alert" hidden></p>
-      <p class="ok-msg" id="pw-ok" role="status" hidden></p>
-      <div class="actions"><button class="btn primary" type="submit" data-t="settings.pw_submit"></button></div>
-    </form>
-  </div>
-
-  <div id="channels-view" hidden style="display:flex;flex-direction:column;gap:16px">
-    <div><button class="btn" type="button" id="channels-back" data-t="channels.back"></button></div>
-    <p class="error" id="channel-error" role="alert" hidden></p>
-    <div class="box list" id="channel-list"></div>
-    <form class="box pair-form" id="channel-form" novalidate>
-      <h2 style="font-size:15px;font-weight:600" id="channel-form-title"></h2>
-      <div class="filters">
-        <div class="field">
-          <label for="channel-name" data-t="channels.name"></label>
-          <input type="text" id="channel-name" autocomplete="off" data-t-placeholder="channels.name_placeholder">
-        </div>
-        <div class="field">
-          <label for="channel-type" data-t="channels.type"></label>
-          <select id="channel-type"></select>
-        </div>
-        <div class="field">
-          <label for="channel-address" data-t="channels.address"></label>
-          <input type="text" id="channel-address" autocomplete="off" spellcheck="false">
-        </div>
-      </div>
-      <p class="hint" data-t="channels.hint"></p>
-      <p class="error" id="channel-form-error" role="alert" hidden></p>
-      <p class="ok-msg" id="channel-ok" role="status" hidden></p>
-      <div class="actions">
-        <button class="btn" type="button" id="channel-cancel" data-t="form.cancel" hidden></button>
-        <button class="btn primary" type="submit" id="channel-submit"></button>
-      </div>
-    </form>
   </div>
   </main>
 </div>

@@ -471,12 +471,12 @@ def machine_me(machine_id: str = Depends(require_machine)):
 
 @app.get("/machines")
 def get_machines(account_id: int = Depends(require_login)):
-    # Panel: bu hesabın makineleri (id ve adı)
+    # Panel: bu hesabın makineleri (id, adı ve API'ye ilk kaydolduğu zaman)
     connection = connect()
-    rows = connection.execute("SELECT id, name FROM machines WHERE account_id = ? ORDER BY name, id",
+    rows = connection.execute("SELECT id, name, created_at FROM machines WHERE account_id = ? ORDER BY name, id",
                               (account_id,)).fetchall()
     connection.close()
-    return [{"id": id, "name": name} for id, name in rows]
+    return [{"id": id, "name": name, "created_at": created_at} for id, name, created_at in rows]
 
 
 def machine_name_or_400(body):
@@ -759,9 +759,10 @@ def save_logs(entries: list = Body(), machine_id: str = Depends(require_machine)
 
 
 @app.get("/logs")
-def get_logs(machine_id: Optional[str] = None, level: Optional[str] = None, limit: int = 500,
-             account_id: int = Depends(require_login)):
-    # Panel: bu hesabın en yeni log satırları; makineye ve seviyeye göre filtrelenebilir.
+def get_logs(machine_id: Optional[str] = None, level: Optional[str] = None, since: Optional[str] = None,
+             q: Optional[str] = None, limit: int = 500, account_id: int = Depends(require_login)):
+    # Panel: bu hesabın en yeni log satırları; makineye, seviyeye, başlangıç zamanına (since, "YYYY-AA-GG...")
+    # ve aramaya (q: satırın değerlerinde ya da eski biçimdeki mesajında geçen yazı) göre filtrelenebilir.
     # Makinenin adı da gelir: hesaptan çıkarılmış makinenin eski logları da adıyla görünsün.
     query = ("SELECT logs.machine_id, machines.name, logs.time, logs.level, logs.message, logs.error, logs.code, logs.params"
              " FROM logs LEFT JOIN machines ON machines.id = logs.machine_id WHERE logs.account_id = ?")
@@ -772,6 +773,14 @@ def get_logs(machine_id: Optional[str] = None, level: Optional[str] = None, limi
     if level:
         query += " AND logs.level = ?"
         params.append(level)
+    if since:
+        query += " AND logs.time >= ?"
+        params.append(since)
+    if q:
+        # Değerler (dosya yolları, makine adları...) params'ta JSON olarak duruyor; JSON'da \ iki kez yazılır
+        query += " AND (logs.params LIKE ? OR logs.message LIKE ? OR logs.code LIKE ?)"
+        like = "%" + q.replace("\\", "\\\\") + "%"
+        params += [like, "%" + q + "%", "%" + q + "%"]
     query += " ORDER BY logs.time DESC, logs.id DESC LIMIT ?"
     params.append(limit)
 
