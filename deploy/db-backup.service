@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily backup of the server database to pCloud
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=backupapp
+Group=backupapp
+WorkingDirectory=/opt/backup-project
+ExecStart=/opt/backup-project/venv/bin/python -u deploy/db_backup.py

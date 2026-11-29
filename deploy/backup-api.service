@@ -1,0 +1,14 @@
+[Unit]
+Description=Backup API and web panel
+After=network.target
+
+[Service]
+User=backupapp
+Group=backupapp
+WorkingDirectory=/opt/backup-project/api
+ExecStart=/opt/backup-project/venv/bin/uvicorn api:app --host 127.0.0.1 --port 8001 --proxy-headers --forwarded-allow-ips 127.0.0.1
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,14 @@
+[Unit]
+Description=Notification worker
+After=network.target
+
+[Service]
+User=backupapp
+Group=backupapp
+WorkingDirectory=/opt/backup-project/notification
+ExecStart=/opt/backup-project/venv/bin/python -u worker.py
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
