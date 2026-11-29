@@ -10,10 +10,12 @@ Yeni hesapla giriş yapmak için API'yi yeniden başlatmaya gerek yoktur.
 import getpass
 import hashlib
 import secrets
-import sqlite3
 from datetime import datetime
 
-from api import PASSWORD_ITERATIONS, PASSWORD_MIN_LENGTH, connect   # tablo yapısı ve şifre ayarları api.py ile aynı olsun
+from sqlalchemy.exc import IntegrityError
+
+from api import PASSWORD_ITERATIONS, PASSWORD_MIN_LENGTH   # şifre ayarları api.py ile aynı olsun
+from models import Account, Session
 
 
 def main():
@@ -31,18 +33,13 @@ def main():
 
     salt = secrets.token_bytes(16)
     digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PASSWORD_ITERATIONS)
-    connection = connect()
     try:
-        with connection:
-            connection.execute(
-                "INSERT INTO accounts (username, salt, iterations, hash, created_at) VALUES (?, ?, ?, ?, ?)",
-                (username, salt.hex(), PASSWORD_ITERATIONS, digest.hex(), datetime.now().isoformat(timespec="seconds"))
-            )
-    except sqlite3.IntegrityError:
+        with Session() as db, db.begin():
+            db.add(Account(username=username, salt=salt.hex(), iterations=PASSWORD_ITERATIONS, hash=digest.hex(),
+                           created_at=datetime.now().isoformat(timespec="seconds")))
+    except IntegrityError:
         print("Bu kullanıcı adıyla bir hesap zaten var, hesap açılmadı.")
         return
-    finally:
-        connection.close()
     print("Hesap açıldı:", username)
 
 

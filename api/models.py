@@ -1,0 +1,196 @@
+"""Veritabanı: bağlantı ve tablolar (SQLAlchemy).
+
+Her tablo bir Python sınıfı; sınıfın her alanı bir sütun (EF Core'daki entity sınıfları gibi).
+Sorgular bu sınıflarla yazılır, SQLAlchemy onları kullanılan veritabanının diline çevirir.
+Hangi veritabanı: DATABASE_URL ortam değişkeni; yoksa api klasöründeki backup.db (SQLite).
+PostgreSQL'e geçmek için sadece bu adres değişir: postgresql+psycopg://kullanıcı:şifre@sunucu/veritabanı
+
+Tablo yapısı değişince (sütun eklendi, silindi ...) migrations/versions altına yeni bir migration yazılır
+ve veritabanına "alembic upgrade head" ile uygulanır (EF Core'daki migration'lar gibi).
+
+Zamanlar ISO yazısı olarak tutulur ("2026-11-30T03:00:00"): servisler ve panel de bu biçimi kullanıyor.
+"""
+import json
+import os
+
+from sqlalchemy import JSON, ForeignKey, Integer, Text, UniqueConstraint, create_engine, event
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
+
+DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "backup.db")
+DATABASE_URL = os.environ.get("DATABASE_URL") or "sqlite:///" + DB_PATH
+
+# JSON sütunları yazılırken Türkçe harfler kaçışsız (ü, ü değil) yazılır: loglarda arama bulabilsin
+engine = create_engine(DATABASE_URL, json_serializer=lambda value: json.dumps(value, ensure_ascii=False))
+
+
+# Her istek kendi oturumunu (Session) açar: "with Session() as db, db.begin():" bloğu bitince değişiklikler kaydedilir
+# (commit), blokta hata çıkarsa hiçbiri kaydedilmez (rollback). expire_on_commit=False: kayıttan sonra da
+# nesnelerin alanları okunabilsin.
+Session = sessionmaker(engine, expire_on_commit=False)
+
+
+@event.listens_for(engine, "connect")
+def sqlite_foreign_keys(connection, record):
+    # SQLite'ta yabancı anahtar kuralları (ON DELETE CASCADE) varsayılan olarak kapalı: her bağlantıda açılır.
+    # PostgreSQL'de hep açık, orada bir şey yapılmaz.
+    if engine.dialect.name == "sqlite":
+        connection.execute("PRAGMA foreign_keys = ON")
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+# JSON olarak tutulan alanlar: Python'daki None veritabanına "null" yazısı değil boş (NULL) olarak yazılır
+Json = JSON(none_as_null=True)
+
+
+class Account(Base):
+    # Panel hesapları: şifrenin kendisi saklanmaz, rastgele salt ile PBKDF2 hash'i saklanır (create_account.py ekler)
+    __tablename__ = "accounts"
+    __table_args__ = {"sqlite_autoincrement": True}
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    username: Mapped[str] = mapped_column(Text, unique=True)
+    salt: Mapped[str] = mapped_column(Text)
+    iterations: Mapped[int] = mapped_column(Integer)
+    hash: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[str | None] = mapped_column(Text)
+
+
+class Machine(Base):
+    # Makineler: her servis ilk açılışta kaydolur, bir kimlik (id) ve gizli anahtar alır.
+    # Gizli anahtarın kendisi saklanmaz, sadece SHA-256 hash'i saklanır.
+    # account_id: makinenin bağlı olduğu hesap (eşleştirme kodu panele girilene kadar boş).
+    # Aynı hesapta iki makine aynı adı alamaz; farklı hesaplar aynı adı kullanabilir.
+    __tablename__ = "machines"
+    __table_args__ = (UniqueConstraint("account_id", "name"),)
+    id: Mapped[str] = mapped_column(Text, primary_key=True)
+    secret_hash: Mapped[str] = mapped_column(Text)
+    name: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[str | None] = mapped_column(Text)
+    account_id: Mapped[int | None] = mapped_column(Integer)
+    pair_code: Mapped[str | None] = mapped_column(Text, unique=True)
+    pair_expires: Mapped[str | None] = mapped_column(Text)
+
+
+class Job(Base):
+    # Yedekleme işleri. id: işin kalıcı numarası (iş düzenlense de değişmez)
+    # schedule: {"type": "daily", "time": "03:00"} gibi
+    __tablename__ = "jobs"
+    __table_args__ = {"sqlite_autoincrement": True}
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    machine_id: Mapped[str | None] = mapped_column(Text)
+    source: Mapped[str | None] = mapped_column(Text)
+    target_type: Mapped[str | None] = mapped_column(Text)
+    target: Mapped[str | None] = mapped_column(Text)
+    schedule: Mapped[dict | None] = mapped_column(Json)
+    mode: Mapped[str | None] = mapped_column(Text, server_default="copy")
+    compression: Mapped[str | None] = mapped_column(Text, server_default="none")
+    backup_type: Mapped[str | None] = mapped_column(Text, server_default="full")
+
+
+class JobChannel(Base):
+    # İşlerin bildirim kanalları (bir işin birden çok kanalı, bir kanalın birden çok işi olabilir).
+    # channel_id: bildirim sistemindeki kanalın kimliği. İş silinince kanal bağları da silinir (CASCADE).
+    __tablename__ = "job_channels"
+    job_id: Mapped[int] = mapped_column(Integer, ForeignKey("jobs.id", ondelete="CASCADE"), primary_key=True)
+    channel_id: Mapped[str] = mapped_column(Text, primary_key=True)
+
+
+class MachineStatus(Base):
+    # Her makinenin son gönderdiği durum (sonuçlar ve ilerleme); makine başına tek satır
+    __tablename__ = "machine_status"
+    machine_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    updated_at: Mapped[str | None] = mapped_column(Text)
+    status: Mapped[dict | None] = mapped_column(Json)
+
+
+class Log(Base):
+    # Servislerin gönderdiği log satırları. code + params: cümle değil kod ve değerler
+    # (panel cümleyi dil dosyasından kurar: log.copied + {"path": ...}); message: kodu olmayan eski biçim satırlar
+    __tablename__ = "logs"
+    __table_args__ = {"sqlite_autoincrement": True}
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    machine_id: Mapped[str | None] = mapped_column(Text)
+    account_id: Mapped[int | None] = mapped_column(Integer)
+    time: Mapped[str | None] = mapped_column(Text)
+    level: Mapped[str | None] = mapped_column(Text)
+    message: Mapped[str | None] = mapped_column(Text)
+    error: Mapped[str | None] = mapped_column(Text)
+    code: Mapped[str | None] = mapped_column(Text)
+    params: Mapped[dict | None] = mapped_column(Json)
+
+
+class Problem(Base):
+    # Açık sorunlar: her sorun bir kere açılır (bir bildirim), düzelince silinir (bir bildirim).
+    # job_id: sorunun ait olduğu iş (makinenin kendisiyle ilgili sorunda 0)
+    # service_time: sorunun açıldığı an, servisin saatiyle (servisin durumdaki "updated" zamanı).
+    # "Başlayamadı" sorunu, iş bu andan sonra gerçekten başlayınca kapanır (başlama zamanı da servisin saatiyle).
+    __tablename__ = "problems"
+    machine_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    kind: Mapped[str] = mapped_column(Text, primary_key=True)
+    job_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    opened_at: Mapped[str | None] = mapped_column(Text)
+    params: Mapped[dict | None] = mapped_column(Json)
+    service_time: Mapped[str | None] = mapped_column(Text)
+
+
+class Run(Base):
+    # Biten her çalışma (Genel bakış: zaman çizelgesi ve son 14 gün). 30 günden eskiler silinir.
+    # İş silinince çalışmaları da silinir (CASCADE).
+    __tablename__ = "runs"
+    __table_args__ = (UniqueConstraint("job_id", "finished"), {"sqlite_autoincrement": True})
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    machine_id: Mapped[str | None] = mapped_column(Text)
+    job_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("jobs.id", ondelete="CASCADE"))
+    started: Mapped[str | None] = mapped_column(Text)
+    finished: Mapped[str | None] = mapped_column(Text)
+    files: Mapped[int | None] = mapped_column(Integer)
+    failed: Mapped[int | None] = mapped_column(Integer)
+
+
+class Event(Base):
+    # Genel bakıştaki olay akışı: yedekleme başladı/bitti, sorun açıldı/düzeldi, makine eklendi/çıkarıldı,
+    # geri yükleme indirildi. 30 günden eskiler silinir.
+    # Cümle saklanmaz: olayın türü (kind), işi (job) ve değerleri (params); panel cümleyi dil dosyasından kurar.
+    # job: o anki "kaynak -> hedef" yazısı (iş sonradan değişse de olay o anki hâlini gösterir)
+    __tablename__ = "events"
+    __table_args__ = {"sqlite_autoincrement": True}
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    account_id: Mapped[int | None] = mapped_column(Integer)
+    machine_id: Mapped[str | None] = mapped_column(Text)
+    time: Mapped[str | None] = mapped_column(Text)
+    kind: Mapped[str | None] = mapped_column(Text)
+    job: Mapped[str | None] = mapped_column(Text)
+    params: Mapped[dict | None] = mapped_column(Json)
+
+
+class JobHealth(Base):
+    # İşlerin en son ne zaman başarılı olduğu ("uzun süredir başarılı olmadı" bildirimi için).
+    # İş silinince kaydı da silinir (CASCADE).
+    __tablename__ = "job_health"
+    job_id: Mapped[int] = mapped_column(Integer, ForeignKey("jobs.id", ondelete="CASCADE"), primary_key=True)
+    machine_id: Mapped[str | None] = mapped_column(Text)
+    first_seen: Mapped[str | None] = mapped_column(Text)
+    last_success: Mapped[str | None] = mapped_column(Text)
+    last_finished: Mapped[str | None] = mapped_column(Text)
+    last_started: Mapped[str | None] = mapped_column(Text)
+
+
+class RestoreRequest(Base):
+    # Geri yükleme istekleri: "list" (işin hedefindeki dosyaları listele) ya da "file" (bir dosyayı getir)
+    # status: pending (servis bekleniyor) -> ready (hazır) / error; indirilen dosya: downloaded
+    # error: servisin hatası, kod + değerler JSON yazısı olarak (eski kayıtlarda düz yazı olabilir)
+    __tablename__ = "restore_requests"
+    __table_args__ = {"sqlite_autoincrement": True}
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    machine_id: Mapped[str | None] = mapped_column(Text)
+    source: Mapped[str | None] = mapped_column(Text)
+    target: Mapped[str | None] = mapped_column(Text)
+    target_type: Mapped[str | None] = mapped_column(Text)
+    kind: Mapped[str | None] = mapped_column(Text)
+    path: Mapped[str | None] = mapped_column(Text)
+    status: Mapped[str | None] = mapped_column(Text)
+    files: Mapped[list | None] = mapped_column(Json)
+    error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[str | None] = mapped_column(Text)

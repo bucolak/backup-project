@@ -1,4 +1,6 @@
 fastapi
 uvicorn
 requests
+sqlalchemy   # veritabanı (models.py)
+alembic      # veritabanı migration'ları (migrations/)
 cryptography   # sadece make_cert.py için

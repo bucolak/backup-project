@@ -1,4 +1,5 @@
 backup.db
+backup.db.old
 __pycache__/
 api-service.exe
 logs/
