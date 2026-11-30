@@ -36,43 +36,92 @@ LANG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lang")
 ROOT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 LINUX_SERVICE_DIR = os.path.join(ROOT_DIR, "linux-service")   # Linux kurulumunun indirdiği servis dosyaları
 DOWNLOADS_DIR = os.path.join(ROOT_DIR, "downloads")           # Windows kurulum dosyası (Git'te değil, elle konur)
-WINDOWS_SETUP = "backup-setup.exe"   # dil dosyaları: tr.json ...; hangisi kullanılacak: language.json
+WINDOWS_SETUP = "backup-setup.exe"
 
 
-def load_language():
-    # lang/language.json'daki dilin yazılarını okur: {"language": "tr"} -> lang/tr.json (API açılırken bir kez)
-    with open(os.path.join(LANG_DIR, "language.json"), encoding="utf-8") as f:
-        language = json.load(f)["language"]
-    with open(os.path.join(LANG_DIR, language + ".json"), encoding="utf-8") as f:
-        return language, json.load(f)
+# ---------------- Diller ----------------
+# Her dil lang/ klasöründe tek bir dosya: en.json, tr.json ... Dosyanın adı dilin kodu, içindeki
+# "language.name" dilin kendi dilindeki adı (panelde seçicide görünür). Yeni dil eklemek için klasöre bir dosya
+# koymak yeter: dosyalar birkaç saniyede bir kontrol edilir, API'yi yeniden başlatmak gerekmez.
+# Varsayılan dil lang/language.json'da: {"default": "en"}. Giriş öncesi ekranlar ve dili seçilmemiş
+# hesaplar bu dili kullanır. Bir dilde eksik olan yazı varsayılan dilden alınır.
+LANG_CHECK_SECONDS = 5
+_languages = {}         # dil kodu -> (dosyanın değişme zamanı, yazılar)
+_languages_checked = 0  # dosyaların en son ne zaman kontrol edildiği
 
 
-LANGUAGE, TEXTS = load_language()
+def languages():
+    # Bütün diller: {kod: yazılar}. Dosyalar en fazla 5 saniyede bir yeniden kontrol edilir.
+    global _languages_checked
+    if time.time() - _languages_checked >= LANG_CHECK_SECONDS:
+        _languages_checked = time.time()
+        found = {}
+        for name in sorted(os.listdir(LANG_DIR)):
+            if not name.endswith(".json") or name == "language.json":
+                continue
+            path = os.path.join(LANG_DIR, name)
+            code = name[:-len(".json")]
+            try:
+                changed = os.path.getmtime(path)
+                if code not in _languages or _languages[code][0] != changed:
+                    with open(path, encoding="utf-8") as f:
+                        _languages[code] = (changed, json.load(f))
+                found[code] = _languages[code]
+            except (OSError, ValueError) as error:
+                log.warning("Dil dosyası okunamadı (%s): %s", name, error)
+        _languages.clear()
+        _languages.update(found)
+    return {code: texts for code, (_, texts) in _languages.items()}
 
 
-def text(code, params=None):
+def default_language():
+    try:
+        with open(os.path.join(LANG_DIR, "language.json"), encoding="utf-8") as f:
+            return json.load(f)["default"]
+    except (OSError, ValueError, KeyError):
+        return "en"
+
+
+def language_or_default(code):
+    # Dil yoksa (dosyası silinmiş, hesapta seçilmemiş) varsayılan dil
+    return code if code in languages() else default_language()
+
+
+def texts(lang=None):
+    return languages().get(language_or_default(lang), {})
+
+
+def text(code, params=None, lang=None):
     # Kod + değerlerden cümle (panelin t() fonksiyonunun aynısı): "{ad}" yerlerine değerler konur.
     # Değer de bir kod + değer ise ({"code", "params"}) önce o yazıya çevrilir.
-    sentence = TEXTS.get(code, code)
+    sentence = texts(lang).get(code)
+    if sentence is None:
+        sentence = texts().get(code, code)   # bu dilde yoksa varsayılan dilden
     for name, value in (params or {}).items():
         if isinstance(value, dict) and "code" in value:
-            value = error_text(value)
+            value = error_text(value, lang)
         sentence = sentence.replace("{%s}" % name, str(value))
     return sentence
 
 
-def error_text(error):
+def error_text(error, lang=None):
     # Servisten gelen hata ({"code", "params"}) -> cümle. İşletim sistemi hatası: dil dosyasında
     # errno'sunun karşılığı varsa o, yoksa hatanın kendi yazısı. Eski biçim (düz yazı) olduğu gibi.
     if not isinstance(error, dict):
         return error
     params = error.get("params") or {}
     if error.get("code") == "error.os":
-        reason = TEXTS.get("errno.%s" % params.get("errno"))
+        reason = texts(lang).get("errno.%s" % params.get("errno"))
         if reason is None:
             return params.get("text", "")
-        return text("error.os_path", {"reason": reason, "path": params["path"]}) if params.get("path") else reason
-    return text(error.get("code", ""), params)
+        return text("error.os_path", {"reason": reason, "path": params["path"]}, lang) if params.get("path") else reason
+    return text(error.get("code", ""), params, lang)
+
+
+def account_language(db, account_id):
+    account = db.get(Account, account_id) if account_id else None
+    return language_or_default(account.language if account else None)
+
 
 # Hedef türlerinin yazı olmayan bilgileri (local_path: hedef bu bilgisayardaki bir klasör mü); panel okur.
 # Türlerin yazıları (ad, alan yazısı, örnek yol, hataları) dil dosyasında: target.<tür>.label ... (API açılırken bir kez)
@@ -99,9 +148,13 @@ def web():
 
 
 @app.get("/lang")
-def get_language():
-    # Panelin yazıları: seçili dilin dosyası. Giriş ekranının yazıları da buradan geldiği için giriş istemez.
-    return {"language": LANGUAGE, "texts": TEXTS}
+def get_language(code: Optional[str] = None):
+    # Panelin yazıları: istenen dil (?code=tr), yoksa varsayılan dil. Giriş ekranının yazıları da buradan
+    # geldiği için giriş istemez. Bu dilde eksik yazılar varsayılan dilden tamamlanır.
+    # languages: seçici için bütün diller [{code, name}]
+    lang = language_or_default(code)
+    return {"language": lang, "texts": dict(texts(), **texts(lang)), "default": default_language(),
+            "languages": [{"code": c, "name": t.get("language.name", c)} for c, t in sorted(languages().items())]}
 
 
 # ---------------- Kurulum dosyaları ----------------
@@ -208,14 +261,14 @@ def start_session(db, response, account_id):
     response.set_cookie("session", token, **COOKIE)
 
 
-def device_text(user_agent):
+def device_text(user_agent, lang=None):
     # Tarayıcının kendini tanıttığı yazıdan (User-Agent) "Chrome · Windows" gibi kısa bir ad
     agent = user_agent or ""
     browser = next((name for key, name in (("Edg/", "Edge"), ("OPR/", "Opera"), ("Firefox/", "Firefox"),
                                            ("Chrome/", "Chrome"), ("Safari/", "Safari")) if key in agent), None)
     system = next((name for key, name in (("Windows", "Windows"), ("Android", "Android"), ("iPhone", "iOS"),
                                           ("iPad", "iOS"), ("Mac OS", "macOS"), ("Linux", "Linux")) if key in agent), None)
-    return " · ".join(part for part in (browser, system) if part) or TEXTS.get("auth.unknown_device", "?")
+    return " · ".join(part for part in (browser, system) if part) or text("auth.unknown_device", lang=lang)
 
 
 def masked_email(email):
@@ -270,17 +323,17 @@ def check_code(pending, purposes, code):
     return result
 
 
-def send_auth_email(email, kind, code, params=None):
+def send_auth_email(email, kind, code, lang, params=None):
     # Kod e-postası bildirim sistemi üzerinden, kanal olmadan doğrudan adrese gider (sistemin e-posta hesabından).
-    # kind: verify / login / reset. Bildirim sistemine ulaşılamazsa 503 email_unavailable.
+    # kind: verify / login / reset; lang: hesabın dili. Bildirim sistemine ulaşılamazsa 503 email_unavailable.
     settings = notification_settings()
     if settings is None:
         raise HTTPException(503, "email_unavailable")
     values = dict(params or {}, code=code)
-    title = text("auth.mail.%s.subject" % kind, values)
-    intro = text("auth.mail.%s.intro" % kind, values)
-    note = text("auth.mail.%s.note" % kind, values)
-    plain = "\n".join([intro, "", code[:3] + " " + code[3:], "", note, "", text("mail.footer")])
+    title = text("auth.mail.%s.subject" % kind, values, lang)
+    intro = text("auth.mail.%s.intro" % kind, values, lang)
+    note = text("auth.mail.%s.note" % kind, values, lang)
+    plain = "\n".join([intro, "", code[:3] + " " + code[3:], "", note, "", text("mail.footer", lang=lang)])
     e = html.escape
     body = (
         '<div style="background:#eef1f4;padding:24px 12px;font-family:Segoe UI,Arial,sans-serif">'
@@ -386,10 +439,15 @@ def login(request: Request, response: Response, body: dict = Body()):
         else:
             code = issue_code(db, request, response, "login", account.id)
             kind, step = "login", "login_code"
-        send_auth_email(account.email, kind, code, {
-            "username": account.username, "device": device_text(request.headers.get("user-agent")),
-            "time": datetime.now().strftime(TEXTS["mail.date_format"])})
+        send_auth_email(account.email, kind, code, account_language(db, account.id), login_mail_params(request, account))
     return {"next": step, "email": masked_email(account.email)}
+
+
+def login_mail_params(request, account):
+    # Giriş kodu e-postasındaki bilgiler: hesap, tarayıcı ve saat (hesabın dilinde)
+    lang = language_or_default(account.language)
+    return {"username": account.username, "device": device_text(request.headers.get("user-agent"), lang),
+            "time": datetime.now().strftime(text("mail.date_format", lang=lang))}
 
 
 @app.post("/signup")
@@ -415,7 +473,7 @@ def signup(request: Request, response: Response, body: dict = Body()):
             db.add(account)
             db.flush()
             code = issue_code(db, request, response, "verify", account.id)
-            send_auth_email(email, "verify", code)
+            send_auth_email(email, "verify", code, default_language())   # kayıt ekranı varsayılan dilde
     except IntegrityError:
         raise HTTPException(409, "username_taken")
     count()
@@ -454,9 +512,8 @@ def resend_code(request: Request, pending: Optional[str] = Cookie(None)):
         row.sent_at, row.expires_at = utc_text(now), utc_text(now + CODE_LIFETIME)
         account = db.get(Account, row.account_id) if row.account_id else None
         if account is not None:   # şifre sıfırlamada hesap yoksa kod gönderilmez, cevap yine aynı
-            send_auth_email(account.email, row.purpose, code, {
-                "username": account.username, "device": device_text(request.headers.get("user-agent")),
-                "time": datetime.now().strftime(TEXTS["mail.date_format"])})
+            send_auth_email(account.email, row.purpose, code, account_language(db, account.id),
+                            login_mail_params(request, account))
     return {"sent": True}
 
 
@@ -473,7 +530,7 @@ def change_email(request: Request, response: Response, body: dict = Body(), pend
             raise HTTPException(409, "email_taken")
         account.email = email
         code = issue_code(db, request, response, "verify", account.id)
-        send_auth_email(email, "verify", code)
+        send_auth_email(email, "verify", code, account_language(db, account.id))
     return {"next": "verify", "email": email}
 
 
@@ -492,7 +549,7 @@ def forgot_password(request: Request, response: Response, body: dict = Body()):
             account = None   # doğrulanmamış adrese sıfırlama kodu gönderilmez
         code = issue_code(db, request, response, "reset", account.id if account else None)
         if account is not None:
-            send_auth_email(account.email, "reset", code)
+            send_auth_email(account.email, "reset", code, account_language(db, account.id))
     count()
     return {"next": "reset"}
 
@@ -539,12 +596,13 @@ def logout_all(response: Response, account_id: int = Depends(require_login)):
 
 @app.get("/me")
 def me(session: Optional[str] = Cookie(None)):
-    # Panel açılınca: giriş yapılmış mı?
+    # Panel açılınca: giriş yapılmış mı, yapıldıysa panel hangi dilde açılsın (giriş yoksa varsayılan dil)
     try:
-        require_login(session)
-        return {"logged_in": True}
+        account_id = require_login(session)
     except HTTPException:
-        return {"logged_in": False}
+        return {"logged_in": False, "language": default_language()}
+    with Session() as db:
+        return {"logged_in": True, "language": account_language(db, account_id)}
 
 
 def remove_unverified():
@@ -1079,33 +1137,59 @@ MAIL_BLUE = "#1d5fa8"
 ERRNO_PATTERN = re.compile(r"\[Errno (\d+)\] [^:]*(: .*)?$")
 
 
-def translate_os_error(text):
+def translate_os_error(message, lang=None):
     # Eski biçim (kodsuz) log satırlarındaki işletim sistemi hataları: [Errno numara] -> dil dosyasındaki karşılığı (errno.N)
-    if not text:
-        return text
-    match = ERRNO_PATTERN.search(text)
-    if match and "errno.%s" % match.group(1) in TEXTS:
-        text = text[:match.start()] + TEXTS["errno.%s" % match.group(1)] + (match.group(2) or "")
-    return text
+    if not message:
+        return message
+    match = ERRNO_PATTERN.search(message)
+    reason = texts(lang).get("errno.%s" % match.group(1)) if match else None
+    if reason:
+        message = message[:match.start()] + reason + (match.group(2) or "")
+    return message
 
 
-def turkish_error(text):
-    # Mesajdaki "Sebep" satırı: işletim sistemi hataları çevrilir, ilk harf büyütülür
-    if not text:
-        return text
-    text = translate_os_error(text)
-    first = "İ" if text[0] == "i" else text[0].upper()
-    return first + text[1:]
+def capitalize(sentence, lang):
+    # İlk harf büyük, dilin kuralıyla (Türkçede i -> İ; dil dosyasındaki app.html_lang'e göre)
+    if not sentence:
+        return sentence
+    first = sentence[0]
+    if first == "i" and text("app.html_lang", lang=lang) in ("tr", "az"):
+        return "İ" + sentence[1:]
+    return first.upper() + sentence[1:]
 
 
-def format_duration(seconds):
-    # 13860 -> "3 saat 51 dakika"
+def format_duration(seconds, lang=None):
+    # 13860 -> "3 saat 51 dakika" / "3 hours 51 minutes"
     minutes = int(seconds // 60)
     days, minutes = divmod(minutes, 1440)
     hours, minutes = divmod(minutes, 60)
-    parts = [text("duration.day", {"n": days}) if days else "", text("duration.hour", {"n": hours}) if hours else "",
-             text("duration.minute", {"n": minutes}) if minutes and not days else ""]
-    return " ".join(p for p in parts if p) or text("duration.less_than_minute")
+    parts = [text("duration.day", {"n": days}, lang) if days else "",
+             text("duration.hour", {"n": hours}, lang) if hours else "",
+             text("duration.minute", {"n": minutes}, lang) if minutes and not days else ""]
+    return " ".join(p for p in parts if p) or text("duration.less_than_minute", lang=lang)
+
+
+def localize(value, lang):
+    # Bildirimdeki bir satırın değeri, mesajın dilinde. Değer düz yazı olabilir ya da dile göre yazılacak bir şey:
+    #   {"text": kod, "params": {...}}  dil dosyasından cümle
+    #   {"date": datetime}               tarih ve saat (dilin biçimiyle)
+    #   {"duration": saniye}             "3 saat 51 dakika"
+    #   {"error": servisin hatası}       sebep cümlesi (ilk harfi büyük)
+    #   {"target": hedef, "type": tür}   "D:\Yedek (Yerel)"
+    if not isinstance(value, dict):
+        return value
+    if "text" in value:
+        return text(value["text"], value.get("params"), lang)
+    if "date" in value:
+        return value["date"].strftime(text("mail.date_format", lang=lang))
+    if "duration" in value:
+        return format_duration(value["duration"], lang)
+    if "error" in value:
+        return capitalize(translate_os_error(error_text(value["error"], lang), lang), lang)
+    if "target" in value:
+        label = texts(lang).get("target.%s.label" % value.get("type"), "")
+        return value["target"] + (" (%s)" % label if label else "")
+    return str(value)
 
 
 def mail_title_code(kind):
@@ -1117,23 +1201,26 @@ def mail_title_code(kind):
     return "problem.%s.title" % kind
 
 
-def build_mail(kind, machine_name, details, panel_url, params=None):
-    # Başlık, düz metin ve HTML hâli. details: [(satır adının kodu, değer, yazı tipi sabit genişlikte mi)]
+def build_mail(kind, machine_name, details, panel_url, params=None, lang=None):
+    # Başlık, düz metin ve HTML hâli, hesabın dilinde (lang).
+    # details: [(satır adının kodu, değer, yazı tipi sabit genişlikte mi)]; değer dile göre yazılabilir (localize)
     # params: açıklama cümlesindeki değerler ({days} gibi)
     color = MAIL_BLUE if kind.endswith("_ok") or kind == "removed" else MAIL_GRAY
-    title = text(mail_title_code(kind))
-    sentence = text("mail.%s.sentence" % kind, dict(params or {}, machine=machine_name))
-    tip = TEXTS.get("mail.%s.tip" % kind)
-    now = datetime.now().strftime(TEXTS["mail.date_format"])
-    rows = [(text(label), value, mono) for label, value, mono in
+    title = text(mail_title_code(kind), lang=lang)
+    sentence = text("mail.%s.sentence" % kind, dict(params or {}, machine=machine_name), lang)
+    tip = text("mail.%s.tip" % kind, lang=lang)
+    if tip == "mail.%s.tip" % kind:
+        tip = None   # bu türün ipucu yok
+    now = datetime.now().strftime(text("mail.date_format", lang=lang))
+    rows = [(text(label, lang=lang), localize(value, lang), mono) for label, value, mono in
             [("mail.row.machine", machine_name, False)] + details + [("mail.row.time", now, False)]]
-    footer = text("mail.footer")
+    footer = text("mail.footer", lang=lang)
 
     lines = [title, "", sentence, ""] + ["%s: %s" % (label, value) for label, value, _ in rows]
     if tip:
-        lines += ["", "%s %s" % (text("mail.tip_label"), tip)]
+        lines += ["", "%s %s" % (text("mail.tip_label", lang=lang), tip)]
     if panel_url:
-        lines += ["", text("mail.panel_text", {"url": panel_url})]
+        lines += ["", text("mail.panel_text", {"url": panel_url}, lang)]
     lines += ["", footer]
 
     e = html.escape
@@ -1145,10 +1232,10 @@ def build_mail(kind, machine_name, details, panel_url, params=None):
         % (e(label), "font-family:Consolas,monospace;font-size:13px;" if mono else "", e(str(value)))
         for label, value, mono in rows)
     tip_html = ('<div style="background:#f4f6f8;border-radius:8px;padding:12px 14px;font-size:14px;margin-top:4px">'
-                '<b>%s</b> %s</div>' % (e(text("mail.tip_label")), e(tip))) if tip else ""
+                '<b>%s</b> %s</div>' % (e(text("mail.tip_label", lang=lang)), e(tip))) if tip else ""
     button = ('<a href="%s" style="display:inline-block;background:#0f6e78;color:#ffffff;padding:10px 18px;'
               'border-radius:6px;font-weight:600;text-decoration:none;margin-top:16px">%s</a>'
-              % (e(panel_url), e(text("mail.panel_link")))) if panel_url else ""
+              % (e(panel_url), e(text("mail.panel_link", lang=lang)))) if panel_url else ""
     body = (
         '<div style="background:#eef1f4;padding:24px 12px;font-family:Segoe UI,Arial,sans-serif">'
         '<div style="max-width:600px;margin:0 auto;background:#ffffff;border:1px solid #d6dce2;border-radius:10px;overflow:hidden">'
@@ -1160,7 +1247,7 @@ def build_mail(kind, machine_name, details, panel_url, params=None):
         '<div style="padding:14px 24px;font-size:12px;color:#5a6875;border-top:1px solid #e5e9ed;background:#fafbfc">'
         '%s</div></div></div>'
         % (color, e(title), e(machine_name), now, bold_sentence, table, tip_html, button, e(footer, quote=False)))
-    return text("mail.subject", {"machine": machine_name, "title": title}), "\n".join(lines), body
+    return text("mail.subject", {"machine": machine_name, "title": title}, lang), "\n".join(lines), body
 
 
 def notification_settings():
@@ -1220,7 +1307,8 @@ def notify(db, account_id, machine_id, machine_name, kind, details=(), job_id=0,
     if settings is None:
         notification_failed_log(machine_id, account_id, kind, "not_configured", db)
         return
-    title, plain, body = build_mail(kind, machine_name, list(details), settings.get("panel_url"), params)
+    title, plain, body = build_mail(kind, machine_name, list(details), settings.get("panel_url"), params,
+                                    account_language(db, account_id))
     message = {"owner": notification_owner(account_id), "channel_ids": channel_ids, "title": title, "text": plain,
                "html": body, "reference": "%s:%s" % (machine_id, kind), "callback_url": settings.get("callback_url")}
 
@@ -1267,7 +1355,7 @@ def close_problem(db, account_id, machine_id, machine_name, kind, job_id, job_te
     db.flush()
     seconds = (datetime.now() - datetime.fromisoformat(problem.opened_at)).total_seconds()
     notify(db, account_id, machine_id, machine_name, kind + "_ok",
-           list(details) + [("mail.row.duration", format_duration(seconds), False)], job_id)
+           list(details) + [("mail.row.duration", {"duration": seconds}, False)], job_id)
     add_event(db, account_id, machine_id, "resolved", job_text, {"problem": kind, "seconds": int(seconds)})
 
 
@@ -1302,13 +1390,11 @@ def check_status(db, machine_id, status):
         if job_id not in target_types:
             continue
         key = job["source"] + " -> " + job["target"]   # olay akışında ve mailde görünen yazı
-        # Hedef türünün adı: dil dosyasından (target.<tür>.label)
-        target_type = target_types[job_id]
-        target_label = TEXTS.get("target.%s.label" % target_type, "")
+        # Hedefin yanında türünün adı ve hatanın sebebi: bildirimin dilinde yazılır (localize)
         job_rows = [("mail.row.source", job["source"], True),
-                    ("mail.row.target", job["target"] + (" (%s)" % target_label if target_label else ""), True)]
-        # Hata servisten kod + değer olarak gelir: mail için cümleye çevrilir, panele kod olarak gider
-        reason = [("mail.row.reason", turkish_error(error_text(job["last_error"])), False)] if job.get("last_error") else []
+                    ("mail.row.target", {"target": job["target"], "type": target_types[job_id]}, True)]
+        # Hata servisten kod + değer olarak gelir: bildirimde cümleye çevrilir, panele kod olarak gider
+        reason = [("mail.row.reason", {"error": job["last_error"]}, False)] if job.get("last_error") else []
         error = {"error": job["last_error"]} if job.get("last_error") else {}
         result = job.get("last_result")
         state = job.get("state")
@@ -1335,8 +1421,8 @@ def check_status(db, machine_id, status):
         # A: tüm denemelerden sonra hatalı dosya kaldı
         if result and result["failed"] > 0 and state not in ("running", "waiting_retry"):
             open_problem(db, account_id, machine_id, name, "job_failed", job_id, key,
-                         job_rows + [("mail.row.result", text("problem.job_failed.detail",
-                                                              {"files": result["files"], "failed": result["failed"]}), False)]
+                         job_rows + [("mail.row.result", {"text": "problem.job_failed.detail", "params": {
+                                         "files": result["files"], "failed": result["failed"]}}, False)]
                          + reason, dict(error, files=result["files"], failed=result["failed"]))
         elif result and result["failed"] == 0:
             close_problem(db, account_id, machine_id, name, "job_failed", job_id, key, job_rows)
@@ -1411,8 +1497,8 @@ def check_offline():
                 due, source, target = min(missed)   # zamanı ilk geçen iş
                 open_problem(db, machine.account_id, machine.id, machine.name, "offline", 0, "", [
                     ("mail.row.source", source, True), ("mail.row.target", target, True),
-                    ("mail.row.due", due.strftime(TEXTS["mail.date_format"]), False),
-                    ("mail.row.last_seen", last_seen.strftime(TEXTS["mail.date_format"]), False)],
+                    ("mail.row.due", {"date": due}, False),
+                    ("mail.row.last_seen", {"date": last_seen}, False)],
                     {"due": due.isoformat(timespec="minutes"), "last_seen": last_seen.isoformat(timespec="minutes")})
 
 
@@ -1474,7 +1560,18 @@ def get_account(account_id: int = Depends(require_login)):
             TrustedDevice.account_id == account_id, TrustedDevice.expires_at > now))
         return {"username": account.username, "company": account.company, "email": account.email,
                 "email_verified": bool(account.email_verified_at), "created_at": account.created_at,
-                "sessions": sessions, "trusted_devices": devices}
+                "sessions": sessions, "trusted_devices": devices, "language": account_language(db, account_id)}
+
+
+@app.put("/account/language")
+def set_language(body: dict = Body(), account_id: int = Depends(require_login)):
+    # Panel: Body {"language": "tr"} -> panelin ve bu hesaba giden e-postaların dili
+    code = body.get("language")
+    if code not in languages():
+        raise HTTPException(400, "invalid_language")
+    with Session() as db, db.begin():
+        db.get(Account, account_id).language = code
+    return {"language": code}
 
 
 @app.put("/account/password")

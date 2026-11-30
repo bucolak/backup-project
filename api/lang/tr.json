@@ -1,4 +1,5 @@
 {
+  "language.name": "Türkçe",
   "app.html_lang": "tr",
   "app.title": "Yedekleme paneli",
   "app.name": "İsim",
@@ -592,5 +593,7 @@
   "settings.sessions_count": "{sessions} açık oturum, {devices} hatırlanan tarayıcı",
   "settings.sessions_desc": "Kullanılmayan oturum 7 gün sonra kendiliğinden kapanır. Tanımadığın bir giriş olduysa hepsini kapat ve şifreni değiştir.",
   "settings.logout_all": "Bütün cihazlardan çıkış yap",
-  "settings.logout_all_confirm": "Bu tarayıcı dahil bütün oturumlar kapanacak ve hatırlanan tarayıcılar unutulacak. Devam edilsin mi?"
+  "settings.logout_all_confirm": "Bu tarayıcı dahil bütün oturumlar kapanacak ve hatırlanan tarayıcılar unutulacak. Devam edilsin mi?",
+  "settings.language": "Dil",
+  "settings.language_hint": "Panel ve sana giden e-postalar bu dilde olur."
 }

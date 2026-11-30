@@ -61,6 +61,7 @@ class Account(Base):
     company: Mapped[str | None] = mapped_column(Text)
     email: Mapped[str | None] = mapped_column(Text)
     email_verified_at: Mapped[str | None] = mapped_column(Text)
+    language: Mapped[str | None] = mapped_column(Text)   # panelin ve e-postaların dili (boşsa varsayılan dil)
 
 
 class LoginSession(Base):

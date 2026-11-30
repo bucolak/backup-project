@@ -1138,7 +1138,7 @@ $("code-view").addEventListener("submit", (e) => {
   postJson("/auth/verify", { code: $("code-input").value, remember: $("code-remember").checked })
     .then(({ response, data }) => {
       if (!response.ok) return authError("code-error", response, data);
-      showApp(codeAfterSignup ? "machines" : undefined);
+      enterApp(codeAfterSignup ? "machines" : undefined);
     })
     .catch((error) => unreachable("code-error", error));
 });
@@ -1226,8 +1226,19 @@ function loadAccount() {
     $("account-created").textContent = account.created_at ? dateText(account.created_at) : "—";
     $("account-verified").hidden = !account.email_verified;
     $("account-sessions").textContent = t("settings.sessions_count", { sessions: account.sessions, devices: account.trusted_devices });
+    // Dil seçici: API'deki dil dosyaları, her biri kendi dilindeki adıyla
+    $("account-language").innerHTML = LANGUAGES.map((l) => `<option value="${esc(l.code)}">${esc(l.name)}</option>`).join("");
+    $("account-language").value = account.language;
   }).catch(() => {});
 }
+
+// Dil değişince hesaba kaydedilir ve panel o dille yeniden açılır
+$("account-language").addEventListener("change", () => {
+  fetch(API_URL + "/account/language", {
+    method: "PUT", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ language: $("account-language").value })
+  }).finally(() => location.reload());
+});
 
 // Bütün cihazlardan çıkış: bu tarayıcı da çıkış yapar
 $("logout-all").addEventListener("click", () => {
@@ -1247,7 +1258,7 @@ $("login-view").addEventListener("submit", (e) => {
         return;
       }
       if (!response.ok) return authError("login-error", response, data);
-      if (data.next === "done") showApp();
+      if (data.next === "done") enterApp();
       else showCode(data.next === "verify" ? "verify" : "login", data.email, false);
     })
     .catch((error) => unreachable("login-error", error));
@@ -1259,22 +1270,36 @@ $("logout-btn").addEventListener("click", () => {
 
 setInterval(() => { if (loggedIn) loadStatus(); }, 3000);   // durum 3 saniyede bir yenilenir
 
-// Açılışta: önce dil dosyası alınır, yazılar yerleştirilir; sonra giriş yapılmışsa panel, yapılmamışsa giriş ekranı
+// Açılışta: önce giriş yapılmış mı ve hangi dil (hesabın dili; giriş yoksa varsayılan dil) sorulur,
+// o dilin yazıları alınıp yerleştirilir; sonra giriş yapılmışsa panel, yapılmamışsa giriş ekranı
+let LANGUAGE = null;   // yazıları yüklü dil
+let LANGUAGES = [];    // seçici için bütün diller [{code, name}] (API'deki dil dosyaları)
 function start() {
-  applyTexts();
-  renderDays();
-  updateScheduleFields();
-  render();
   fetch(API_URL + "/me")
     .then((response) => response.json())
-    .then((me) => (me.logged_in ? showApp() : showLogin()))
-    .catch(() => showLogin());
+    .catch(() => ({ logged_in: false }))
+    .then((me) => fetch(API_URL + "/lang" + (me.language ? "?code=" + encodeURIComponent(me.language) : ""))
+      .then((response) => response.json())
+      .then((data) => { TEXTS = data.texts; LANGUAGE = data.language; LANGUAGES = data.languages || []; })
+      .catch(() => {})   // dil dosyası alınamazsa ekranda anahtarlar görünür
+      .then(() => {
+        applyTexts();
+        renderDays();
+        updateScheduleFields();
+        render();
+        if (me.logged_in) showApp();
+        else showLogin();
+      }));
 }
-fetch(API_URL + "/lang")
-  .then((response) => response.json())
-  .then((data) => { TEXTS = data.texts; })
-  .catch(() => {})   // dil dosyası alınamazsa ekranda anahtarlar görünür
-  .finally(start);
+start();
+
+// Giriş yapılınca: hesabın dili ekrandaki dilden farklıysa sayfa o dille yeniden açılır
+function enterApp(firstSettings) {
+  fetch(API_URL + "/me").then((response) => response.json()).then((me) => {
+    if (me.language && me.language !== LANGUAGE) location.reload();
+    else showApp(firstSettings);
+  }).catch(() => showApp(firstSettings));
+}
 
 // ---- Genel bakış ----
 // Veriler: makineler (machines), durumlar (statuses, 3 sn'de bir), işler (jobs) ve /overview

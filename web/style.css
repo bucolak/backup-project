@@ -108,6 +108,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
 .sessions { display: flex; align-items: center; gap: 18px; padding: 16px 18px; }
 .sessions > div { flex: 1; }
 .sessions .hint { margin: 4px 0 0; }
+#account-language { max-width: 280px; }
 .login .switch .link-btn { color: var(--accent); font-weight: 600; text-decoration: none; }
 a.btn { text-decoration: none; display: inline-flex; align-items: center; }
 .user b { color: #fff; font-weight: 600; }

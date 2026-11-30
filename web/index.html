@@ -35,7 +35,7 @@
     <h1 id="code-title"></h1>
     <p class="hint" id="code-desc"></p>
   </div>
-  <input type="text" class="code-input mono" id="code-input" inputmode="numeric" autocomplete="one-time-code" maxlength="7" spellcheck="false" aria-label="Kod">
+  <input type="text" class="code-input mono" id="code-input" inputmode="numeric" autocomplete="one-time-code" maxlength="7" spellcheck="false" data-t-aria-label="reset.code">
   <label class="check" id="code-remember-row"><input type="checkbox" id="code-remember" checked> <span data-t="code.remember"></span></label>
   <p class="ok-msg" id="code-info" role="status" hidden></p>
   <p class="error" id="code-error" role="alert" hidden></p>
@@ -424,6 +424,10 @@
               <span data-t="settings.username"></span><b id="account-name"></b>
               <span data-t="signup.email"></span><span><span id="account-email"></span> <span class="tag-ok" id="account-verified" data-t="settings.verified" hidden></span></span>
               <span data-t="settings.created"></span><span id="account-created"></span></div>
+          </section>
+          <section class="box">
+            <div class="box-head"><h2 data-t="settings.language"></h2><span class="hint" data-t="settings.language_hint"></span></div>
+            <div class="sessions"><div class="field"><select id="account-language" data-t-aria-label="settings.language"></select></div></div>
           </section>
           <section class="box">
             <div class="box-head"><h2 data-t="settings.sessions_title"></h2><span class="hint" data-t="settings.sessions_hint"></span></div>
