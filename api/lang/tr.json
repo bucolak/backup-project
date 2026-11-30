@@ -598,5 +598,8 @@
   "settings.language_hint": "Panel ve sana giden e-postalar bu dilde olur.",
   "common.retry_in": "{time} sonra tekrar dene",
   "login.locked": "Çok fazla yanlış deneme yapıldı. Geri sayım bitince tekrar deneyebilirsin.",
-  "common.limited": "Bu bağlantıdan çok fazla deneme yapıldı. Geri sayım bitince tekrar deneyebilirsin."
+  "common.limited": "Bu bağlantıdan çok fazla deneme yapıldı. Geri sayım bitince tekrar deneyebilirsin.",
+  "login.wrong_left": "Kullanıcı adı ya da şifre yanlış. 10 dakikalık beklemeden önce kalan deneme: {n}",
+  "auth.error_code_wrong_left": "Kod yanlış. Bu kod için kalan deneme: {n}",
+  "settings.pw_wrong_left": "Mevcut şifre yanlış. 10 dakikalık beklemeden önce kalan deneme: {n}"
 }

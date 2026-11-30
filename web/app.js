@@ -304,7 +304,10 @@ $("password-form").addEventListener("submit", (e) => {
       $("pw-ok").textContent = t("settings.pw_changed");
       $("pw-ok").hidden = false;
     } else if (data.detail === "wrong_current_password") {
-      fail(t("settings.pw_wrong"));
+      const left = attemptsLeft(response);
+      fail(left ? t("settings.pw_wrong_left", { n: left }) : t("settings.pw_wrong"));
+      $("pw-current").value = "";
+      $("pw-current").focus();
     } else if (response.status === 429) {
       lockFor(response, "pw-error", "pw-submit", "settings.pw_submit", ["pw-current", "pw-new", "pw-new2"], "login.locked");
     } else {
@@ -1049,12 +1052,62 @@ $("list").addEventListener("click", (e) => {
 // ---- Giriş ----
 let loggedIn = false;
 
+// ---- Butona basınca geri bildirim (bütün panelde, tek yerden) ----
+// Bekleme hâli: bir butona basılınca ya da form Enter ile gönderilince, o anda başlayan değiştirme isteği
+// (POST / PUT / DELETE) bitene kadar buton pasif olur ve üzerinde dönen bir işaret görünür.
+// Böylece basıldığı belli olur ve aynı istek iki kez gönderilemez. Arka planda kendiliğinden yapılan
+// yenilemeler (GET) butonlara dokunmaz.
+let pressed = null;       // şu an basılmış buton (basma anındaki işlem bitince temizlenir)
+let pressedAt = 0;        // en son ne zaman bir butona basıldı (hata sarsılması için)
+function press(button) {
+  if (!button) return;
+  pressed = button;
+  pressedAt = Date.now();
+  setTimeout(() => { if (pressed === button) pressed = null; }, 0);
+}
+document.addEventListener("click", (e) => press(e.target.closest("button")), true);
+document.addEventListener("submit", (e) => press(e.submitter || e.target.querySelector('button[type="submit"]')), true);
+
+function setBusy(button, on) {
+  button.busyCount = (button.busyCount || 0) + (on ? 1 : -1);
+  const busy = button.busyCount > 0;
+  button.classList.toggle("busy", busy);
+  button.setAttribute("aria-busy", String(busy));
+  // Bittiğinde açılır; ama bu arada bir kısıtlama düğmeyi kilitlediyse (geri sayım) kilitli kalır
+  button.disabled = busy || !!locks[button.id];
+}
+
+// Hata sarsılması: bir hata kutusu (kırmızı/gri uyarı) butona basıldıktan sonra yeniden yazılırsa kısa bir an
+// sarsılır. Aynı hata ikinci kez gelse bile "denendi, yine olmadı" anlaşılır. Kendiliğinden yenilemelerdeki
+// hatalar (örn. API'ye ulaşılamıyor) sarsılmaz.
+function watchErrors() {
+  document.querySelectorAll('.error, [role="alert"]').forEach((el) => {
+    new MutationObserver(() => {
+      if (el.hidden || Date.now() - pressedAt > 15000) return;
+      el.classList.remove("shake");
+      void el.offsetWidth;   // animasyon baştan başlasın
+      el.classList.add("shake");
+    }).observe(el, { childList: true, characterData: true, subtree: true, attributes: true, attributeFilter: ["hidden"] });
+  });
+}
+watchErrors();
+
 // API "giriş gerekli" (401) derse giriş ekranına dön (örn. API yeniden başladıysa oturum düşer)
 const apiFetch = window.fetch.bind(window);
-window.fetch = (url, options) => apiFetch(url, options).then((response) => {
-  if (response.status === 401 && !String(url).endsWith("/login")) showLogin();
-  return response;
-});
+window.fetch = (url, options) => {
+  const method = ((options && options.method) || "GET").toUpperCase();
+  const button = method !== "GET" ? pressed : null;
+  if (button) setBusy(button, true);
+  return apiFetch(url, options)
+    .then((response) => {
+      if (response.status === 401 && !String(url).endsWith("/login")) showLogin();
+      return response;
+    })
+    .finally(() => { if (button) setBusy(button, false); });
+};
+
+// Yanlış denemelerde API'nin söylediği kalan hak (X-Attempts-Left); yoksa null
+const attemptsLeft = (response) => response.headers.get("X-Attempts-Left");
 
 // Giriş öncesi ekranlar: giriş, kayıt, e-posta kodu, şifremi unuttum, yeni şifre. Aynı anda biri görünür.
 const AUTH_VIEWS = ["login-view", "signup-view", "code-view", "forgot-view", "reset-view"];
@@ -1078,7 +1131,9 @@ $("to-login").addEventListener("click", () => showLogin());
 // API'nin hata koduna göre ekrandaki yazı (dil dosyasında auth.error_<kod>, yoksa genel yazılar)
 function authError(id, response, data) {
   const key = "auth.error_" + (data && data.detail);
-  $(id).textContent = key in TEXTS ? t(key)
+  const left = attemptsLeft(response);
+  $(id).textContent = data && data.detail === "code_wrong" && left ? t("auth.error_code_wrong_left", { n: left })
+    : key in TEXTS ? t(key)
     : response.status === 429 ? t("common.too_many_attempts")
     : t("login.failed", { status: response.status });
   $(id).hidden = false;
@@ -1087,7 +1142,7 @@ function unreachable(id, error) {
   $(id).textContent = t("login.unreachable", { error: error.message });
   $(id).hidden = false;
 }
-function postJson(path, body) {
+function authPost(path, body) {
   return fetch(API_URL + path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
     .then((response) => response.json().catch(() => ({})).then((data) => ({ response, data })));
 }
@@ -1152,7 +1207,7 @@ function startResendCountdown(buttonId, seconds = 60) {
   resendTimer = setInterval(tick, 1000);
 }
 function resend(buttonId, infoId, errorId) {
-  postJson("/auth/resend", {}).then(({ response, data }) => {
+  authPost("/auth/resend", {}).then(({ response, data }) => {
     if (response.status === 429) return startResendCountdown(buttonId, retryAfter(response));   // daha erken: geri say
     if (!response.ok) return authError(errorId, response, data);
     $(errorId).hidden = true;
@@ -1185,10 +1240,11 @@ function showCode(mode, email, afterSignup) {
 $("code-view").addEventListener("submit", (e) => {
   e.preventDefault();
   if ($("code-submit").disabled) return;   // kilitliyken (Enter ile de) gönderilmez
-  postJson("/auth/verify", { code: $("code-input").value, remember: $("code-remember").checked })
+  authPost("/auth/verify", { code: $("code-input").value, remember: $("code-remember").checked })
     .then(({ response, data }) => {
       if (!response.ok) {
         if (codeDead(data)) setCodeLocked("code-view", true);
+        else if (data.detail === "code_wrong") { $("code-input").value = ""; $("code-input").focus(); }
         return authError("code-error", response, data);
       }
       enterApp(codeAfterSignup ? "machines" : undefined);
@@ -1202,7 +1258,7 @@ $("code-change").addEventListener("click", () => {
   $("new-email").focus();
 });
 $("change-email-save").addEventListener("click", () => {
-  postJson("/auth/change-email", { email: $("new-email").value.trim() }).then(({ response, data }) => {
+  authPost("/auth/change-email", { email: $("new-email").value.trim() }).then(({ response, data }) => {
     if (response.status === 429) {   // son koddan bu yana 60 saniye geçmedi
       return lockFor(response, "code-error", "change-email-save", "code.change_email_save", [], "auth.error_resend_wait");
     }
@@ -1220,7 +1276,7 @@ $("signup-view").addEventListener("submit", (e) => {
                  email: $("signup-email").value.trim(), password: $("signup-pass").value };
   if (!body.company || !body.username || !body.email || !body.password) return fail("auth.error_signup_fields_required");
   if (body.password !== $("signup-pass2").value) return fail("signup.error_mismatch");
-  postJson("/signup", body).then(({ response, data }) => {
+  authPost("/signup", body).then(({ response, data }) => {
     if (response.status === 429) return lockFor(response, "signup-error", "signup-submit", "signup.submit");
     if (!response.ok) return authError("signup-error", response, data);
     $("signup-view").reset();
@@ -1235,7 +1291,7 @@ $("reset-back").addEventListener("click", () => showLogin());
 $("forgot-view").addEventListener("submit", (e) => {
   e.preventDefault();
   if ($("forgot-submit").disabled) return;
-  postJson("/auth/forgot", { login: $("forgot-login").value.trim() }).then(({ response, data }) => {
+  authPost("/auth/forgot", { login: $("forgot-login").value.trim() }).then(({ response, data }) => {
     if (response.status === 429) return lockFor(response, "forgot-error", "forgot-submit", "forgot.submit", ["forgot-login"]);
     if (!response.ok) return authError("forgot-error", response, data);
     $("forgot-view").reset();
@@ -1253,9 +1309,10 @@ $("reset-view").addEventListener("submit", (e) => {
     $("reset-error").hidden = false;
     return;
   }
-  postJson("/auth/reset", { code: $("reset-code").value, password: $("reset-pass").value }).then(({ response, data }) => {
+  authPost("/auth/reset", { code: $("reset-code").value, password: $("reset-pass").value }).then(({ response, data }) => {
     if (!response.ok) {
       if (codeDead(data)) setCodeLocked("reset-view", true);
+      else if (data.detail === "code_wrong") { $("reset-code").value = ""; $("reset-code").focus(); }
       return authError("reset-error", response, data);
     }
     $("reset-view").reset();
@@ -1299,6 +1356,7 @@ function loadAccount() {
 
 // Dil değişince hesaba kaydedilir ve panel o dille yeniden açılır
 $("account-language").addEventListener("change", () => {
+  $("account-language").disabled = true;   // kaydedilip sayfa yeniden açılana kadar
   fetch(API_URL + "/account/language", {
     method: "PUT", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ language: $("account-language").value })
@@ -1327,12 +1385,15 @@ $("login-view").addEventListener("submit", (e) => {
   if ($("login-submit").disabled) return;   // geri sayım sürerken Enter ile de gönderilmez
   if ($("login-submit").disabled) return;   // geri sayım sürerken Enter ile de gönderilmez
   // Şifre doğruysa: tarayıcı hatırlanıyorsa panel, değilse e-posta kodu ekranı
-  postJson("/login", { username: $("login-user").value, password: $("login-pass").value })
+  authPost("/login", { username: $("login-user").value, password: $("login-pass").value })
     .then(({ response, data }) => {
       $("login-pass").value = "";
       if (response.status === 401) {
-        $("login-error").textContent = t("login.wrong");
+        // Yanlış şifre: kalan deneme hakkı yazılır, şifre kutusu boşalır ve yeniden seçilir
+        const left = attemptsLeft(response);
+        $("login-error").textContent = left ? t("login.wrong_left", { n: left }) : t("login.wrong");
         $("login-error").hidden = false;
+        $("login-pass").focus();
         return;
       }
       if (response.status === 429) {

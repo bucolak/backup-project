@@ -325,13 +325,13 @@ def check_code(pending, purposes, code):
         if not hmac.compare_digest(row.code_hash, code_hash(pending, code)):
             row.attempts += 1
             # 5. yanlışta hemen "çok fazla deneme": kod bundan sonra kullanılamaz, panel yeni kod isteyene kadar kilitlenir
-            wrong = "code_too_many" if row.attempts >= CODE_MAX_ATTEMPTS else "code_wrong"
+            left = CODE_MAX_ATTEMPTS - row.attempts
         else:
             db.delete(row)
-            wrong = None
+            left = None
         result = (row.purpose, row.account_id, bool(row.remember))
-    if wrong:   # deneme sayısı kaydedildikten sonra hata
-        raise HTTPException(400, wrong)
+    if left is not None:   # deneme sayısı kaydedildikten sonra hata
+        raise wrong("code_wrong", left) if left > 0 else HTTPException(400, "code_too_many")
     return result
 
 
@@ -417,6 +417,11 @@ def blocked(until, now, code="too_many_attempts"):
     return HTTPException(429, code, headers={"Retry-After": str(seconds)})
 
 
+def wrong(code, left, status=400):
+    # Yanlış deneme: kalan deneme hakkı X-Attempts-Left başlığında (panel "kalan deneme: 3" yazar)
+    return HTTPException(status, code, headers={"X-Attempts-Left": str(max(0, left))})
+
+
 def hourly_limit(kind, request):
     # Saatte en fazla 5: aşıldıysa 429. Sayılması gerekiyorsa count() çağrılır.
     key = (kind, request.client.host if request.client else "")
@@ -447,7 +452,7 @@ def login(request: Request, response: Response, body: dict = Body()):
             LOGIN_FAILS[key] = []
             raise blocked(LOGIN_BLOCKED[key], now)
         LOGIN_FAILS[key] = fails
-        raise HTTPException(401, "wrong_credentials")
+        raise wrong("wrong_credentials", LOGIN_MAX_FAILS - len(fails), 401)
     LOGIN_FAILS.pop(key, None)   # doğru şifre: o IP'nin o hesap için yanlış deneme sayacı sıfırlanır
     with Session() as db, db.begin():
         if not account.email_verified_at:
@@ -1621,7 +1626,7 @@ def change_password(body: dict = Body(), session: Optional[str] = Cookie(None)):
                 PASSWORD_FAILS[account_id] = []
                 raise blocked(PASSWORD_BLOCKED[account_id], now)
             PASSWORD_FAILS[account_id] = fails
-            raise HTTPException(400, "wrong_current_password")
+            raise wrong("wrong_current_password", LOGIN_MAX_FAILS - len(fails))
         PASSWORD_FAILS.pop(account_id, None)   # mevcut şifre doğru: sayaç sıfırlanır
         if len(new) < PASSWORD_MIN_LENGTH:
             raise HTTPException(400, "new_password_too_short")

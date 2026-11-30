@@ -96,6 +96,20 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
 #signup-view { max-width: 440px; margin-top: 8vh; }
 .login .two { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .login .switch { text-align: center; color: var(--muted); }
+/* Bekleme hâli: istek giderken butonun üzerinde dönen işaret (app.js "busy" sınıfını ekler) */
+.busy::after { content: ""; display: inline-block; width: 12px; height: 12px; margin-left: 8px; vertical-align: -2px;
+  border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin .7s linear infinite; }
+.btn.busy:disabled { opacity: .75; cursor: progress; }
+@keyframes spin { to { transform: rotate(360deg); } }
+/* Hata sarsılması: aynı hata tekrar gelince de fark edilsin */
+.shake { animation: shake .35s ease-in-out; }
+@keyframes shake { 0%, 100% { transform: translateX(0); } 20% { transform: translateX(-6px); } 40% { transform: translateX(6px); }
+  60% { transform: translateX(-4px); } 80% { transform: translateX(4px); } }
+@media (prefers-reduced-motion: reduce) {
+  .busy::after { animation: none; border-right-color: currentColor; }
+  .shake { animation: flash .6s ease-out; }
+}
+@keyframes flash { from { filter: brightness(.85); } to { filter: none; } }
 /* Pasif düğme ve kutular: kısıtlama varken (geri sayım, kod geçersiz) belirgin şekilde soluk */
 .btn:disabled, .btn:disabled:hover { opacity: .5; cursor: not-allowed; box-shadow: none; }
 input:disabled, select:disabled { opacity: .55; cursor: not-allowed; background: var(--surface-2, #eef1f6); }
