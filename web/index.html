@@ -23,7 +23,7 @@
   </div>
   <p class="ok-msg" id="login-info" role="status" hidden></p>
   <p class="error" id="login-error" role="alert" hidden></p>
-  <button class="btn primary" type="submit" data-t="login.submit"></button>
+  <button class="btn primary" type="submit" id="login-submit" data-t="login.submit"></button>
   <p class="switch"><button class="link-btn" type="button" id="to-forgot" data-t="forgot.title"></button></p>
   <p class="switch"><span data-t="signup.no_account"></span> <button class="link-btn" type="button" id="to-signup" data-t="signup.title"></button></p>
 </form>
@@ -89,7 +89,7 @@
   </div>
   <p class="hint" data-t="signup.password_hint"></p>
   <p class="error" id="reset-error" role="alert" hidden></p>
-  <button class="btn primary" type="submit" data-t="reset.submit"></button>
+  <button class="btn primary" type="submit" id="reset-submit" data-t="reset.submit"></button>
   <div class="code-links">
     <span><span data-t="code.not_received"></span> <button class="link-btn" type="button" id="reset-resend"></button></span>
     <button class="link-btn" type="button" id="reset-back" data-t="forgot.back"></button>
@@ -455,7 +455,7 @@
             <p class="hint" data-t="settings.pw_hint"></p>
             <p class="error" id="pw-error" role="alert" hidden></p>
             <p class="ok-msg" id="pw-ok" role="status" hidden></p>
-            <div class="actions"><button class="btn primary" type="submit" data-t="settings.pw_submit"></button></div>
+            <div class="actions"><button class="btn primary" type="submit" id="pw-submit" data-t="settings.pw_submit"></button></div>
           </form>
         </div>
       </div>

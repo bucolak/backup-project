@@ -568,5 +568,7 @@
   "settings.logout_all": "Log out everywhere",
   "settings.logout_all_confirm": "All sessions, including this browser, will be closed and remembered browsers will be forgotten. Continue?",
   "settings.language": "Language",
-  "settings.language_hint": "The panel and the emails to you use this language."
+  "settings.language_hint": "The panel and the emails to you use this language.",
+  "common.retry_in": "Try again in {time}",
+  "login.locked": "Too many failed attempts. You can try again when the countdown ends."
 }

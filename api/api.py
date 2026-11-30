@@ -399,6 +399,12 @@ HOURLY_MAX = 5
 HOURLY = {}            # ("signup" / "forgot", IP) -> zamanlar
 
 
+def blocked(until, now):
+    # Engelli: 429 ve kaç saniye kaldığı (Retry-After başlığında; panel geri sayar)
+    seconds = max(1, int((until - now).total_seconds() + 0.999))
+    return HTTPException(429, "too_many_attempts", headers={"Retry-After": str(seconds)})
+
+
 def hourly_limit(kind, request):
     # Saatte en fazla 5: aşıldıysa 429. Sayılması gerekiyorsa count() çağrılır.
     key = (kind, request.client.host if request.client else "")
@@ -419,13 +425,15 @@ def login(request: Request, response: Response, body: dict = Body()):
     key = (request.client.host if request.client else "", username)
     now = datetime.now()
     if LOGIN_BLOCKED.get(key, now) > now:
-        raise HTTPException(429, "too_many_attempts")
+        raise blocked(LOGIN_BLOCKED[key], now)
     account = check_password(username, body.get("password", ""))
     if account is None:
         fails = [t for t in LOGIN_FAILS.get(key, []) if now - t < LOGIN_FAIL_WINDOW] + [now]
         if len(fails) >= LOGIN_MAX_FAILS:
+            # 5. yanlış deneme: engel hemen başlar (panel geri saymaya bu cevapla başlar)
             LOGIN_BLOCKED[key] = now + LOGIN_BLOCK
-            fails = []
+            LOGIN_FAILS[key] = []
+            raise blocked(LOGIN_BLOCKED[key], now)
         LOGIN_FAILS[key] = fails
         raise HTTPException(401, "wrong_credentials")
     LOGIN_FAILS.pop(key, None)   # doğru şifre: o IP'nin o hesap için yanlış deneme sayacı sıfırlanır
@@ -1581,7 +1589,7 @@ def change_password(body: dict = Body(), session: Optional[str] = Cookie(None)):
     account_id = require_login(session)
     now = datetime.now()
     if PASSWORD_BLOCKED.get(account_id, now) > now:
-        raise HTTPException(429, "too_many_attempts")
+        raise blocked(PASSWORD_BLOCKED[account_id], now)
     current, new = body.get("current"), body.get("new")
     if not isinstance(current, str) or not isinstance(new, str):
         raise HTTPException(400, "password_not_text")
@@ -1591,7 +1599,8 @@ def change_password(body: dict = Body(), session: Optional[str] = Cookie(None)):
             fails = [t for t in PASSWORD_FAILS.get(account_id, []) if now - t < LOGIN_FAIL_WINDOW] + [now]
             if len(fails) >= LOGIN_MAX_FAILS:
                 PASSWORD_BLOCKED[account_id] = now + LOGIN_BLOCK
-                fails = []
+                PASSWORD_FAILS[account_id] = []
+                raise blocked(PASSWORD_BLOCKED[account_id], now)
             PASSWORD_FAILS[account_id] = fails
             raise HTTPException(400, "wrong_current_password")
         PASSWORD_FAILS.pop(account_id, None)   # mevcut şifre doğru: sayaç sıfırlanır
