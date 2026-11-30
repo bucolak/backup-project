@@ -4,7 +4,8 @@ Bildirim API'sinden ayrı bir programdır. Çalıştırma: python worker.py
 
 5 saniyede bir:
   1. Zamanı gelmiş pending kayıtları eskiden yeniye (FIFO) alır.
-     Kanalı channels.json'dan bulur, türünün nesnesini registry'den alır ve send'i çağırır.
+     Kanalı channels.json'dan bulur (kanal olmadan gönderimde tür ve adres kaydın kendisinde),
+     türünün nesnesini registry'den alır ve send'i çağırır.
        başarılı                          -> sent
        geçici hata, tekrar hakkı var     -> 30 sn / 1 dk / 5 dk sonra tekrar
        kalıcı hata ya da tekrarlar bitti -> failed
@@ -54,7 +55,10 @@ def process_messages(registry):
     messages = sorted(queue_store.due_messages(), key=lambda m: m["created_at"])   # FIFO
     used = set()   # bu turda kullanılan türlerin nesneleri (sonunda bağlantıları kapatılır)
     for message in messages:
-        channel = channel_store.get_channel(message["channel_id"])
+        if message.get("address"):
+            channel = {"type": message["type"], "address": message["address"]}   # kanal olmadan gönderim
+        else:
+            channel = channel_store.get_channel(message.get("channel_id"))
         if channel is None:
             finish(message, "failed", "channel_not_found")
             continue

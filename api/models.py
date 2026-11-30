@@ -48,7 +48,8 @@ Json = JSON(none_as_null=True)
 class Account(Base):
     # Panel hesapları (bir hesap = bir şirket): kayıt sayfasından ya da create_account.py ile açılır.
     # Şifrenin kendisi saklanmaz, rastgele salt ile PBKDF2 hash'i saklanır.
-    # email: şimdilik sadece kaydedilir (ileride "şifremi unuttum" için)
+    # email: doğrulama, yeni tarayıcıda giriş ve şifre sıfırlama kodları buraya gider (hesaplar arasında tek)
+    # email_verified_at: e-posta doğrulandığı an (boşsa doğrulanmamış: panele girilemez, 24 saatte silinir)
     __tablename__ = "accounts"
     __table_args__ = {"sqlite_autoincrement": True}
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -59,6 +60,44 @@ class Account(Base):
     created_at: Mapped[str | None] = mapped_column(Text)
     company: Mapped[str | None] = mapped_column(Text)
     email: Mapped[str | None] = mapped_column(Text)
+    email_verified_at: Mapped[str | None] = mapped_column(Text)
+
+
+class LoginSession(Base):
+    # Panel oturumları. Tarayıcıdaki çerezde rastgele anahtarın kendisi, burada sadece SHA-256 hash'i durur
+    # (veritabanı ele geçse bile oturum çalınamaz). 7 gün kullanılmayan oturum kapanır.
+    __tablename__ = "sessions"
+    token_hash: Mapped[str] = mapped_column(Text, primary_key=True)
+    account_id: Mapped[int] = mapped_column(Integer, ForeignKey("accounts.id", ondelete="CASCADE"))
+    created_at: Mapped[str | None] = mapped_column(Text)
+    last_seen: Mapped[str] = mapped_column(Text)
+
+
+class TrustedDevice(Base):
+    # Hatırlanan tarayıcılar: girişte e-posta kodu girilip "30 gün hatırla" seçildiyse 30 gün kod sorulmaz.
+    # Çerezdeki anahtarın sadece hash'i durur.
+    __tablename__ = "trusted_devices"
+    token_hash: Mapped[str] = mapped_column(Text, primary_key=True)
+    account_id: Mapped[int] = mapped_column(Integer, ForeignKey("accounts.id", ondelete="CASCADE"))
+    created_at: Mapped[str | None] = mapped_column(Text)
+    expires_at: Mapped[str] = mapped_column(Text)
+    device: Mapped[str | None] = mapped_column(Text)   # "Chrome · Windows" gibi
+
+
+class AuthCode(Base):
+    # E-postaya giden 6 haneli kodlar. purpose: verify (e-posta doğrulama), login (yeni tarayıcı), reset (şifre sıfırlama)
+    # Tarayıcıya "pending" çereziyle rastgele bir bilet (ticket) verilir; burada biletin hash'i ve
+    # kodun bilete bağlı hash'i durur. 15 dakika geçerli, en fazla 5 yanlış deneme, tek kullanımlık.
+    # account_id boş olabilir: şifre sıfırlamada hesap yoksa da aynı şey olur (kimse hesap var mı öğrenemesin).
+    __tablename__ = "auth_codes"
+    ticket_hash: Mapped[str] = mapped_column(Text, primary_key=True)
+    account_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("accounts.id", ondelete="CASCADE"))
+    purpose: Mapped[str] = mapped_column(Text)
+    code_hash: Mapped[str] = mapped_column(Text)
+    attempts: Mapped[int] = mapped_column(Integer, server_default="0")
+    sent_at: Mapped[str] = mapped_column(Text)
+    expires_at: Mapped[str] = mapped_column(Text)
+    remember: Mapped[int] = mapped_column(Integer, server_default="0")
 
 
 class Machine(Base):

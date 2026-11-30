@@ -21,9 +21,79 @@
     <label for="login-pass" data-t="login.password"></label>
     <input type="password" id="login-pass" autocomplete="current-password">
   </div>
+  <p class="ok-msg" id="login-info" role="status" hidden></p>
   <p class="error" id="login-error" role="alert" hidden></p>
   <button class="btn primary" type="submit" data-t="login.submit"></button>
+  <p class="switch"><button class="link-btn" type="button" id="to-forgot" data-t="forgot.title"></button></p>
   <p class="switch"><span data-t="signup.no_account"></span> <button class="link-btn" type="button" id="to-signup" data-t="signup.title"></button></p>
+</form>
+
+<!-- E-posta kodu: kayıtta doğrulama (verify) ya da tanınmayan tarayıcıdan giriş (login) -->
+<form class="box login" id="code-view" hidden novalidate>
+  <div class="login-brand"><svg width="22" height="22" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3a7 7 0 1 1-6.6 4.7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/><path d="M2 3.5v4.5h4.5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg><span data-t="app.name"></span></div>
+  <div>
+    <h1 id="code-title"></h1>
+    <p class="hint" id="code-desc"></p>
+  </div>
+  <input type="text" class="code-input mono" id="code-input" inputmode="numeric" autocomplete="one-time-code" maxlength="7" spellcheck="false" aria-label="Kod">
+  <label class="check" id="code-remember-row"><input type="checkbox" id="code-remember" checked> <span data-t="code.remember"></span></label>
+  <p class="ok-msg" id="code-info" role="status" hidden></p>
+  <p class="error" id="code-error" role="alert" hidden></p>
+  <button class="btn primary" type="submit" id="code-submit"></button>
+  <div class="code-links">
+    <span><span data-t="code.not_received"></span> <button class="link-btn" type="button" id="code-resend"></button></span>
+    <button class="link-btn" type="button" id="code-change" data-t="code.change_email"></button>
+  </div>
+  <div class="change-email" id="change-email-box" hidden>
+    <div class="field"><label for="new-email" data-t="code.new_email"></label><input type="email" id="new-email" autocomplete="email" spellcheck="false"></div>
+    <button class="btn" type="button" id="change-email-save" data-t="code.change_email_save"></button>
+  </div>
+  <p class="switch"><button class="link-btn" type="button" id="code-back" data-t="forgot.back"></button></p>
+</form>
+
+<!-- Şifremi unuttum: kullanıcı adı ya da e-posta -> kod -> yeni şifre -->
+<form class="box login" id="forgot-view" hidden novalidate>
+  <div class="login-brand"><svg width="22" height="22" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3a7 7 0 1 1-6.6 4.7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/><path d="M2 3.5v4.5h4.5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg><span data-t="app.name"></span></div>
+  <div>
+    <h1 data-t="forgot.title"></h1>
+    <p class="hint" data-t="forgot.desc"></p>
+  </div>
+  <div class="field">
+    <label for="forgot-login" data-t="forgot.login"></label>
+    <input type="text" id="forgot-login" autocomplete="username" spellcheck="false">
+  </div>
+  <p class="error" id="forgot-error" role="alert" hidden></p>
+  <button class="btn primary" type="submit" data-t="forgot.submit"></button>
+  <p class="switch"><button class="link-btn" type="button" id="forgot-back" data-t="forgot.back"></button></p>
+</form>
+
+<form class="box login" id="reset-view" hidden novalidate>
+  <div class="login-brand"><svg width="22" height="22" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3a7 7 0 1 1-6.6 4.7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/><path d="M2 3.5v4.5h4.5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg><span data-t="app.name"></span></div>
+  <div>
+    <h1 data-t="reset.title"></h1>
+    <p class="hint" data-t="reset.desc"></p>
+  </div>
+  <div class="field">
+    <label for="reset-code" data-t="reset.code"></label>
+    <input type="text" class="mono" id="reset-code" inputmode="numeric" autocomplete="one-time-code" maxlength="7" spellcheck="false">
+  </div>
+  <div class="two">
+    <div class="field">
+      <label for="reset-pass" data-t="settings.pw_new"></label>
+      <input type="password" id="reset-pass" autocomplete="new-password">
+    </div>
+    <div class="field">
+      <label for="reset-pass2" data-t="settings.pw_new2"></label>
+      <input type="password" id="reset-pass2" autocomplete="new-password">
+    </div>
+  </div>
+  <p class="hint" data-t="signup.password_hint"></p>
+  <p class="error" id="reset-error" role="alert" hidden></p>
+  <button class="btn primary" type="submit" data-t="reset.submit"></button>
+  <div class="code-links">
+    <span><span data-t="code.not_received"></span> <button class="link-btn" type="button" id="reset-resend"></button></span>
+    <button class="link-btn" type="button" id="reset-back" data-t="forgot.back"></button>
+  </div>
 </form>
 
 <form class="box login" id="signup-view" hidden novalidate>
@@ -352,8 +422,15 @@
             <div class="box-head"><h2 data-t="settings.account_title"></h2></div>
             <div class="kv"><span data-t="signup.company"></span><b id="account-company"></b>
               <span data-t="settings.username"></span><b id="account-name"></b>
-              <span data-t="signup.email"></span><span id="account-email"></span>
+              <span data-t="signup.email"></span><span><span id="account-email"></span> <span class="tag-ok" id="account-verified" data-t="settings.verified" hidden></span></span>
               <span data-t="settings.created"></span><span id="account-created"></span></div>
+          </section>
+          <section class="box">
+            <div class="box-head"><h2 data-t="settings.sessions_title"></h2><span class="hint" data-t="settings.sessions_hint"></span></div>
+            <div class="sessions">
+              <div><b id="account-sessions"></b><p class="hint" data-t="settings.sessions_desc"></p></div>
+              <button class="btn" type="button" id="logout-all" data-t="settings.logout_all"></button>
+            </div>
           </section>
           <form class="box pair-form" id="password-form" novalidate>
             <h2 data-t="settings.pw_title"></h2>

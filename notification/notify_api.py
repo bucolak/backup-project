@@ -11,6 +11,7 @@ Endpoint'ler:
     PUT    /channels/{id}?owner=...   kanalın türünü ve adresini değiştir (adres yine kontrol edilir)
     DELETE /channels/{id}?owner=...   kanalı sil
     POST   /messages                  bildirim gönder: her kanal için kuyruğa bir kayıt, cevap 202
+                                      (channel_ids yerine "to": {type, address} ile kanal olmadan tek adrese)
 
 Her istekte X-Api-Key header'ı olmalı ve settings.json'daki security.api_key ile aynı olmalı; değilse 401.
 
@@ -66,9 +67,17 @@ class ChannelUpdate(BaseModel):
     name: Optional[str] = None     # gönderilmezse ad olduğu gibi kalır
 
 
+class Target(BaseModel):
+    type: str
+    address: str
+
+
 class MessageIn(BaseModel):
+    # Bildirim ya sahibin kayıtlı kanallarına (channel_ids) ya da kanal olmadan doğrudan bir adrese (to) gider.
+    # "to" tek seferlik gönderimler için: örneğin e-posta doğrulama kodu (adres kanal olarak kaydedilmez).
     owner: str
-    channel_ids: List[str]
+    channel_ids: List[str] = []
+    to: Optional[Target] = None
     title: str
     text: str
     html: Optional[str] = None
@@ -130,11 +139,18 @@ def delete_channel(id: str, owner: str):
 
 @app.post("/messages", status_code=202)
 def add_message(message: MessageIn):
-    # Sahiplik kontrolü: bütün kanallar bu sahibin olmalı
-    own = {c["id"] for c in channel_store.list_channels(message.owner)}
-    if not message.channel_ids or not set(message.channel_ids) <= own:
-        raise HTTPException(400, "invalid_channel")
-    ids = queue_store.add_messages(message.channel_ids, message.title, message.text, message.html,
+    if message.to is not None:
+        if message.channel_ids:
+            raise HTTPException(400, "invalid_target")   # ikisi birden olmaz
+        check_address(message.to.type, message.to.address)
+        targets = [{"type": message.to.type, "address": message.to.address}]
+    else:
+        # Sahiplik kontrolü: bütün kanallar bu sahibin olmalı
+        own = {c["id"] for c in channel_store.list_channels(message.owner)}
+        if not message.channel_ids or not set(message.channel_ids) <= own:
+            raise HTTPException(400, "invalid_channel")
+        targets = [{"channel_id": channel_id} for channel_id in message.channel_ids]
+    ids = queue_store.add_messages(targets, message.title, message.text, message.html,
                                    message.reference, message.callback_url)
     return {"ids": ids}
 

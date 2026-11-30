@@ -96,6 +96,18 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
 #signup-view { max-width: 440px; margin-top: 8vh; }
 .login .two { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .login .switch { text-align: center; color: var(--muted); }
+.login .code-input { font-size: 24px; letter-spacing: 10px; text-align: center; padding: 10px; }
+.login .check { display: flex; align-items: center; gap: 8px; }
+.login .check input { width: 18px; height: 18px; accent-color: var(--accent); }
+.login .code-links { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; color: var(--muted); }
+.login .code-links .link-btn, .login .change-email .link-btn { color: var(--accent); text-decoration: none; }
+.login .code-links .link-btn:disabled { color: var(--muted); cursor: default; }
+.login .change-email { display: flex; gap: 10px; align-items: flex-end; }
+.login .change-email .field { flex: 1; }
+.tag-ok { background: var(--ok-soft, #e1f2e8); color: var(--ok, #1f7a4d); border-radius: 20px; padding: 1px 8px; font-size: 12px; font-weight: 700; }
+.sessions { display: flex; align-items: center; gap: 18px; padding: 16px 18px; }
+.sessions > div { flex: 1; }
+.sessions .hint { margin: 4px 0 0; }
 .login .switch .link-btn { color: var(--accent); font-weight: 600; text-decoration: none; }
 a.btn { text-decoration: none; display: inline-flex; align-items: center; }
 .user b { color: #fff; font-weight: 600; }

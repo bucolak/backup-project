@@ -278,7 +278,7 @@ function showSettings(name) {
   });
   if (name === "machines") { loadMachines(); loadEnroll(); }
   if (name === "channels") initChannels();
-  if (name === "account") $("pw-ok").hidden = $("pw-error").hidden = true;
+  if (name === "account") { $("pw-ok").hidden = $("pw-error").hidden = true; loadAccount(); }
 }
 SETTINGS.forEach((s) => $("sub-" + s).addEventListener("click", () => showSettings(s)));
 
@@ -1055,60 +1055,154 @@ window.fetch = (url, options) => apiFetch(url, options).then((response) => {
   return response;
 });
 
-function showLogin() {
+// Giriş öncesi ekranlar: giriş, kayıt, e-posta kodu, şifremi unuttum, yeni şifre. Aynı anda biri görünür.
+const AUTH_VIEWS = ["login-view", "signup-view", "code-view", "forgot-view", "reset-view"];
+function showAuth(id, focus) {
   loggedIn = false;
   $("app").hidden = true;
-  $("signup-view").hidden = true;
-  $("login-view").hidden = false;
-  $("login-user").focus();
+  AUTH_VIEWS.forEach((view) => { $(view).hidden = view !== id; });
+  document.querySelectorAll(".login .error").forEach((el) => { el.hidden = true; });
+  if (focus) $(focus).focus();
 }
 
-function showSignup() {
-  $("login-view").hidden = true;
-  $("signup-view").hidden = false;
-  $("signup-error").hidden = true;
-  $("signup-company").focus();
+function showLogin(info) {
+  showAuth("login-view", "login-user");
+  $("login-info").textContent = info || "";
+  $("login-info").hidden = !info;
 }
+function showSignup() { showAuth("signup-view", "signup-company"); }
 $("to-signup").addEventListener("click", showSignup);
-$("to-login").addEventListener("click", showLogin);
+$("to-login").addEventListener("click", () => showLogin());
 
-// Kayıt: hesap açılınca giriş yapılmış olur, ilk iş makine eklemek: Ayarlar > Makineler açılır
+// API'nin hata koduna göre ekrandaki yazı (dil dosyasında auth.error_<kod>, yoksa genel yazılar)
+function authError(id, response, data) {
+  const key = "auth.error_" + (data && data.detail);
+  $(id).textContent = key in TEXTS ? t(key)
+    : response.status === 429 ? t("common.too_many_attempts")
+    : t("login.failed", { status: response.status });
+  $(id).hidden = false;
+}
+function unreachable(id, error) {
+  $(id).textContent = t("login.unreachable", { error: error.message });
+  $(id).hidden = false;
+}
+function postJson(path, body) {
+  return fetch(API_URL + path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
+    .then((response) => response.json().catch(() => ({})).then((data) => ({ response, data })));
+}
+
+// "Tekrar gönder" düğmesi: kod gönderildikten 60 saniye sonra açılır, o zamana kadar geri sayar
+let resendTimer = null;
+function startResendCountdown(buttonId) {
+  clearInterval(resendTimer);
+  let left = 60;
+  const tick = () => {
+    $(buttonId).disabled = left > 0;
+    $(buttonId).textContent = left > 0 ? t("code.resend_wait", { n: left }) : t("code.resend");
+    left -= 1;
+    if (left < -1) clearInterval(resendTimer);
+  };
+  tick();
+  resendTimer = setInterval(tick, 1000);
+}
+function resend(buttonId, infoId, errorId) {
+  postJson("/auth/resend", {}).then(({ response, data }) => {
+    if (!response.ok) return authError(errorId, response, data);
+    $(errorId).hidden = true;
+    if (infoId) { $(infoId).textContent = t("code.resent"); $(infoId).hidden = false; }
+    startResendCountdown(buttonId);
+  }).catch((error) => unreachable(errorId, error));
+}
+
+// E-posta kodu ekranı. mode: "verify" (e-posta doğrulama) ya da "login" (tanınmayan tarayıcı)
+// afterSignup: kayıttan geliyorsa doğrulanınca Ayarlar > Makineler açılır
+let codeMode = "login";
+let codeAfterSignup = false;
+function showCode(mode, email, afterSignup) {
+  codeMode = mode;
+  codeAfterSignup = !!afterSignup;
+  showAuth("code-view", "code-input");
+  $("code-input").value = "";
+  $("code-info").hidden = true;
+  $("change-email-box").hidden = true;
+  $("code-title").textContent = t("code." + mode + "_title");
+  $("code-desc").textContent = t("code." + mode + "_desc", { email });
+  $("code-submit").textContent = t("code." + mode + "_submit");
+  $("code-remember-row").hidden = mode !== "login";
+  $("code-change").hidden = mode !== "verify" || !afterSignup;   // adres sadece kayıttan hemen sonra değiştirilebilir
+  startResendCountdown("code-resend");
+}
+
+$("code-view").addEventListener("submit", (e) => {
+  e.preventDefault();
+  postJson("/auth/verify", { code: $("code-input").value, remember: $("code-remember").checked })
+    .then(({ response, data }) => {
+      if (!response.ok) return authError("code-error", response, data);
+      showApp(codeAfterSignup ? "machines" : undefined);
+    })
+    .catch((error) => unreachable("code-error", error));
+});
+$("code-resend").addEventListener("click", () => resend("code-resend", "code-info", "code-error"));
+$("code-back").addEventListener("click", () => showLogin());
+$("code-change").addEventListener("click", () => {
+  $("change-email-box").hidden = false;
+  $("new-email").focus();
+});
+$("change-email-save").addEventListener("click", () => {
+  postJson("/auth/change-email", { email: $("new-email").value.trim() }).then(({ response, data }) => {
+    if (!response.ok) return authError("code-error", response, data);
+    showCode("verify", data.email, true);
+  }).catch((error) => unreachable("code-error", error));
+});
+
+// Kayıt: hesap açılır, e-postaya doğrulama kodu gider
 $("signup-view").addEventListener("submit", (e) => {
   e.preventDefault();
-  const fail = (key, params) => { $("signup-error").textContent = t(key, params); $("signup-error").hidden = false; };
+  const fail = (key) => { $("signup-error").textContent = t(key); $("signup-error").hidden = false; };
   const body = { company: $("signup-company").value.trim(), username: $("signup-user").value.trim(),
                  email: $("signup-email").value.trim(), password: $("signup-pass").value };
-  if (!body.company || !body.username || !body.email || !body.password) return fail("signup.error_signup_fields_required");
+  if (!body.company || !body.username || !body.email || !body.password) return fail("auth.error_signup_fields_required");
   if (body.password !== $("signup-pass2").value) return fail("signup.error_mismatch");
-  fetch(API_URL + "/signup", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
-    .then((response) => {
-      if (response.ok) {
-        $("signup-view").reset();
-        $("signup-view").hidden = true;
-        showApp("machines");
-        return;
-      }
-      return response.json().catch(() => ({})).then((data) => {
-        const key = "signup.error_" + data.detail;
-        fail(response.status === 429 ? "common.too_many_attempts" : key in TEXTS ? key : "error.http", { status: response.status });
-      });
-    })
-    .catch((error) => fail("login.unreachable", { error: error.message }));
+  postJson("/signup", body).then(({ response, data }) => {
+    if (!response.ok) return authError("signup-error", response, data);
+    $("signup-view").reset();
+    showCode("verify", data.email, true);
+  }).catch((error) => unreachable("signup-error", error));
+});
+
+// Şifremi unuttum -> kod -> yeni şifre
+$("to-forgot").addEventListener("click", () => showAuth("forgot-view", "forgot-login"));
+$("forgot-back").addEventListener("click", () => showLogin());
+$("reset-back").addEventListener("click", () => showLogin());
+$("forgot-view").addEventListener("submit", (e) => {
+  e.preventDefault();
+  postJson("/auth/forgot", { login: $("forgot-login").value.trim() }).then(({ response, data }) => {
+    if (!response.ok) return authError("forgot-error", response, data);
+    $("forgot-view").reset();
+    showAuth("reset-view", "reset-code");
+    startResendCountdown("reset-resend");
+  }).catch((error) => unreachable("forgot-error", error));
+});
+$("reset-resend").addEventListener("click", () => resend("reset-resend", null, "reset-error"));
+$("reset-view").addEventListener("submit", (e) => {
+  e.preventDefault();
+  if ($("reset-pass").value !== $("reset-pass2").value) {
+    $("reset-error").textContent = t("signup.error_mismatch");
+    $("reset-error").hidden = false;
+    return;
+  }
+  postJson("/auth/reset", { code: $("reset-code").value, password: $("reset-pass").value }).then(({ response, data }) => {
+    if (!response.ok) return authError("reset-error", response, data);
+    $("reset-view").reset();
+    showLogin(t("reset.done"));
+  }).catch((error) => unreachable("reset-error", error));
 });
 
 function showApp(firstSettings) {
   loggedIn = true;
-  $("login-view").hidden = true;
-  $("signup-view").hidden = true;
+  AUTH_VIEWS.forEach((view) => { $(view).hidden = true; });
   $("app").hidden = false;
-  apiJson("/account").then((account) => {
-    $("user-company").textContent = account.company || "";
-    $("user-name").textContent = account.username;
-    $("account-company").textContent = account.company || "—";
-    $("account-name").textContent = account.username;
-    $("account-email").textContent = account.email || "—";
-    $("account-created").textContent = account.created_at ? dateText(account.created_at) : "—";
-  }).catch(() => {});
+  loadAccount();
   loadMachines();
   loadTargets();
   loadChannels();
@@ -1122,31 +1216,41 @@ function showApp(firstSettings) {
   }
 }
 
+function loadAccount() {
+  apiJson("/account").then((account) => {
+    $("user-company").textContent = account.company || "";
+    $("user-name").textContent = account.username;
+    $("account-company").textContent = account.company || "—";
+    $("account-name").textContent = account.username;
+    $("account-email").textContent = account.email || "—";
+    $("account-created").textContent = account.created_at ? dateText(account.created_at) : "—";
+    $("account-verified").hidden = !account.email_verified;
+    $("account-sessions").textContent = t("settings.sessions_count", { sessions: account.sessions, devices: account.trusted_devices });
+  }).catch(() => {});
+}
+
+// Bütün cihazlardan çıkış: bu tarayıcı da çıkış yapar
+$("logout-all").addEventListener("click", () => {
+  if (!confirm(t("settings.logout_all_confirm"))) return;
+  fetch(API_URL + "/account/logout-all", { method: "POST" }).finally(() => location.reload());
+});
+
 $("login-view").addEventListener("submit", (e) => {
   e.preventDefault();
-  fetch(API_URL + "/login", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ username: $("login-user").value, password: $("login-pass").value })
-  })
-    .then((response) => {
+  // Şifre doğruysa: tarayıcı hatırlanıyorsa panel, değilse e-posta kodu ekranı
+  postJson("/login", { username: $("login-user").value, password: $("login-pass").value })
+    .then(({ response, data }) => {
       $("login-pass").value = "";
-      if (response.ok) {
-        $("login-error").hidden = true;
-        showApp();
+      if (response.status === 401) {
+        $("login-error").textContent = t("login.wrong");
+        $("login-error").hidden = false;
         return;
       }
-      $("login-error").textContent = response.status === 401
-        ? t("login.wrong")
-        : response.status === 429
-        ? t("common.too_many_attempts")
-        : t("login.failed", { status: response.status });
-      $("login-error").hidden = false;
+      if (!response.ok) return authError("login-error", response, data);
+      if (data.next === "done") showApp();
+      else showCode(data.next === "verify" ? "verify" : "login", data.email, false);
     })
-    .catch((error) => {
-      $("login-error").textContent = t("login.unreachable", { error: error.message });
-      $("login-error").hidden = false;
-    });
+    .catch((error) => unreachable("login-error", error));
 });
 
 $("logout-btn").addEventListener("click", () => {

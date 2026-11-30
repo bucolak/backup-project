@@ -1,7 +1,7 @@
 """Kuyruk: queue.json'u okuyup yazan fonksiyonlar.
 
 Bir kayıt (her kanal için ayrı):
-    id, reference, channel_id, title, text, html, callback_url,
+    id, reference, channel_id (ya da kanal olmadan gönderimde: type + address), title, text, html, callback_url,
     status ("pending" / "sent" / "failed"), attempts, next_attempt_at, error, created_at, sent_at,
     callback_status (None / "pending" / "done" / "failed"), callback_attempts, callback_next_at
 """
@@ -32,13 +32,14 @@ def write(messages):
         json.dump(messages, f, ensure_ascii=False, indent=2)
 
 
-def add_messages(channel_ids, title, text, html, reference, callback_url):
-    """Her kanal için bir kayıt ekler (pending). Kayıtların id'lerini döndürür."""
+def add_messages(targets, title, text, html, reference, callback_url):
+    """Her hedef için bir kayıt ekler (pending). Kayıtların id'lerini döndürür.
+    Hedef: {"channel_id": ...} ya da kanal olmadan {"type": ..., "address": ...}"""
     created = now()
     new = [{
         "id": uuid.uuid4().hex,
         "reference": reference,
-        "channel_id": channel_id,
+        **target,
         "title": title,
         "text": text,
         "html": html,
@@ -52,7 +53,7 @@ def add_messages(channel_ids, title, text, html, reference, callback_url):
         "callback_status": None,
         "callback_attempts": 0,
         "callback_next_at": None
-    } for channel_id in channel_ids]
+    } for target in targets]
     with locked(QUEUE_PATH):
         messages = read()
         messages.extend(new)

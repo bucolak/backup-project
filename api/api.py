@@ -19,13 +19,13 @@ import requests
 from fastapi import Body, Cookie, Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import Text, cast, delete, exists, or_, select, update
+from sqlalchemy import Text, cast, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from starlette.background import BackgroundTask
 
 # Veritabanı bağlantısı ve tablolar models.py'de (SQLAlchemy)
-from models import (Account, EnrollCode, Event, Job, JobChannel, JobHealth, Log, Machine, MachineStatus, Problem,
-                    RestoreRequest, Run, Session)
+from models import (Account, AuthCode, EnrollCode, Event, Job, JobChannel, JobHealth, Log, LoginSession, Machine,
+                    MachineStatus, Problem, RestoreRequest, Run, Session, TrustedDevice)
 
 LOG_RETENTION_DAYS = 30   # API'de kaç günlük log tutulacak
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "web")   # panel: index.html, style.css, app.js, fonts/
@@ -147,91 +147,256 @@ def windows_setup():
 app.mount("/assets", StaticFiles(directory=WEB_DIR), name="assets")
 
 
-# ---------------- Giriş (login) ----------------
-# Giriş yapılınca rastgele bir oturum anahtarı üretilir ve tarayıcıya çerez olarak verilir.
-# Oturumlar hafızada tutulur: API yeniden başlarsa tekrar giriş yapmak gerekir.
-SESSIONS = {}   # oturum anahtarı -> giriş yapan hesabın id'si
+# ---------------- Giriş, kayıt ve oturumlar ----------------
+# Oturum: giriş yapılınca rastgele bir anahtar tarayıcıya "session" çereziyle verilir. Veritabanında (sessions)
+# anahtarın kendisi değil SHA-256 hash'i durur. 7 gün kullanılmayan oturum kapanır.
+# E-posta kodları: kayıtta e-posta doğrulama (verify), tanınmayan tarayıcıdan girişte (login) ve şifre
+# sıfırlamada (reset) e-postaya 6 haneli kod gider. Kodun hangi tarayıcıya ait olduğu "pending" çerezindeki
+# biletten (ticket) bilinir; kodun hash'i bilete bağlıdır (bilet olmadan veritabanındaki hash'ten kod bulunamaz).
+# Hatırlanan tarayıcı: girişte "30 gün hatırla" seçildiyse "device" çereziyle 30 gün kod sorulmaz.
+SESSION_IDLE = timedelta(days=7)          # bu kadar kullanılmayan oturum kapanır
+SESSION_TOUCH = timedelta(minutes=5)      # son kullanım zamanı en fazla 5 dakikada bir yazılır (her istekte değil)
+DEVICE_LIFETIME = timedelta(days=30)      # hatırlanan tarayıcı
+CODE_LIFETIME = timedelta(minutes=15)     # e-posta kodu
+CODE_MAX_ATTEMPTS = 5                     # bir kod için en fazla yanlış deneme
+CODE_RESEND_AFTER = 60                    # "tekrar gönder" en erken kaç saniye sonra
+UNVERIFIED_LIFETIME = timedelta(hours=24) # e-postası doğrulanmayan hesap bu süreden sonra silinir
+PENDING_COOKIE_SECONDS = 3600
+# httponly: sayfadaki JavaScript çerezi okuyamaz; secure: sadece HTTPS'te gönderilir;
+# samesite=strict: başka bir siteden gelen isteklere çerez eklenmez
+COOKIE = {"httponly": True, "secure": True, "samesite": "strict"}
+EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def utc_text(moment):
+    return moment.isoformat(timespec="seconds")
+
+
+def token_hash(token):
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def password_hash(password, salt_hex, iterations):
+    return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt_hex), iterations).hex()
+
+
+def new_password_fields(password):
+    # Yeni şifre için rastgele salt + hash
+    salt = secrets.token_bytes(16).hex()
+    return {"salt": salt, "iterations": PASSWORD_ITERATIONS, "hash": password_hash(password, salt, PASSWORD_ITERATIONS)}
 
 
 def require_login(session: Optional[str] = Cookie(None)):
     # Panelin kullandığı adresler: geçerli oturum çerezi yoksa 401. Varsa hesabın id'si döner.
-    if session not in SESSIONS:
+    if not session:
         raise HTTPException(401, "login_required")
-    return SESSIONS[session]
+    now = now_utc()
+    with Session() as db, db.begin():
+        row = db.get(LoginSession, token_hash(session))
+        if row is None or datetime.fromisoformat(row.last_seen) < now - SESSION_IDLE:
+            raise HTTPException(401, "login_required")
+        if datetime.fromisoformat(row.last_seen) < now - SESSION_TOUCH:
+            row.last_seen = utc_text(now)
+        return row.account_id
+
+
+def start_session(db, response, account_id):
+    # Yeni oturum: anahtar tarayıcıya çerezle, hash'i veritabanına
+    token = secrets.token_urlsafe(32)
+    now = utc_text(now_utc())
+    db.add(LoginSession(token_hash=token_hash(token), account_id=account_id, created_at=now, last_seen=now))
+    response.set_cookie("session", token, **COOKIE)
+
+
+def device_text(user_agent):
+    # Tarayıcının kendini tanıttığı yazıdan (User-Agent) "Chrome · Windows" gibi kısa bir ad
+    agent = user_agent or ""
+    browser = next((name for key, name in (("Edg/", "Edge"), ("OPR/", "Opera"), ("Firefox/", "Firefox"),
+                                           ("Chrome/", "Chrome"), ("Safari/", "Safari")) if key in agent), None)
+    system = next((name for key, name in (("Windows", "Windows"), ("Android", "Android"), ("iPhone", "iOS"),
+                                          ("iPad", "iOS"), ("Mac OS", "macOS"), ("Linux", "Linux")) if key in agent), None)
+    return " · ".join(part for part in (browser, system) if part) or TEXTS.get("auth.unknown_device", "?")
+
+
+def masked_email(email):
+    # buket@balaban.com.tr -> b•••••@balaban.com.tr
+    name, _, domain = (email or "").partition("@")
+    return name[:1] + "•••••@" + domain
+
+
+def code_hash(ticket, code):
+    return hashlib.sha256((ticket + ":" + code).encode("utf-8")).hexdigest()
+
+
+def issue_code(db, request, response, purpose, account_id, remember=False):
+    # Yeni bilet + kod. Bu tarayıcının önceki bileti (varsa) silinir. Kodun kendisini döndürür (e-postaya yazılır).
+    old = request.cookies.get("pending")
+    if old:
+        db.execute(delete(AuthCode).where(AuthCode.ticket_hash == token_hash(old)))
+    ticket = secrets.token_urlsafe(32)
+    code = "%06d" % secrets.randbelow(1_000_000)
+    now = now_utc()
+    db.add(AuthCode(ticket_hash=token_hash(ticket), account_id=account_id, purpose=purpose, code_hash=code_hash(ticket, code),
+                    attempts=0, sent_at=utc_text(now), expires_at=utc_text(now + CODE_LIFETIME), remember=int(remember)))
+    response.set_cookie("pending", ticket, max_age=PENDING_COOKIE_SECONDS, **COOKIE)
+    return code
+
+
+def pending_code(db, pending, purposes):
+    # Bu tarayıcının bekleyen kodu (bilet çerezinden); yoksa ya da süresi dolduysa 400 code_expired
+    row = db.get(AuthCode, token_hash(pending)) if pending else None
+    if row is None or row.purpose not in purposes or datetime.fromisoformat(row.expires_at) <= now_utc():
+        raise HTTPException(400, "code_expired")
+    return row
+
+
+def check_code(pending, purposes, code):
+    # Kodu kontrol eder. Doğruysa kod silinir ve (purpose, account_id, remember) döner.
+    # Yanlışsa deneme sayılır (code_wrong); 5 yanlıştan sonra kod geçersiz (code_too_many: yeni kod gerekir).
+    code = "".join(ch for ch in str(code or "") if ch.isdigit())
+    with Session() as db, db.begin():
+        row = pending_code(db, pending, purposes)
+        if row.attempts >= CODE_MAX_ATTEMPTS:
+            raise HTTPException(400, "code_too_many")
+        if not hmac.compare_digest(row.code_hash, code_hash(pending, code)):
+            row.attempts += 1
+            wrong = True
+        else:
+            db.delete(row)
+            wrong = False
+        result = (row.purpose, row.account_id, bool(row.remember))
+    if wrong:   # deneme sayısı kaydedildikten sonra hata
+        raise HTTPException(400, "code_wrong")
+    return result
+
+
+def send_auth_email(email, kind, code, params=None):
+    # Kod e-postası bildirim sistemi üzerinden, kanal olmadan doğrudan adrese gider (sistemin e-posta hesabından).
+    # kind: verify / login / reset. Bildirim sistemine ulaşılamazsa 503 email_unavailable.
+    settings = notification_settings()
+    if settings is None:
+        raise HTTPException(503, "email_unavailable")
+    values = dict(params or {}, code=code)
+    title = text("auth.mail.%s.subject" % kind, values)
+    intro = text("auth.mail.%s.intro" % kind, values)
+    note = text("auth.mail.%s.note" % kind, values)
+    plain = "\n".join([intro, "", code[:3] + " " + code[3:], "", note, "", text("mail.footer")])
+    e = html.escape
+    body = (
+        '<div style="background:#eef1f4;padding:24px 12px;font-family:Segoe UI,Arial,sans-serif">'
+        '<div style="max-width:520px;margin:0 auto;background:#ffffff;border:1px solid #d6dce2;border-radius:10px;'
+        'padding:24px;color:#16202a;font-size:15px;line-height:1.55">%s'
+        '<div style="font-family:Consolas,monospace;font-size:32px;letter-spacing:8px;margin:16px 0">%s %s</div>'
+        '<div style="font-size:13px;color:#5a6875">%s</div></div></div>'
+        % (e(intro).replace("\n", "<br>"), code[:3], code[3:], e(note).replace("\n", "<br>")))
+    message = {"owner": "backup-system", "to": {"type": "email", "address": email}, "title": title,
+               "text": plain, "html": body}
+    try:
+        response = notification_request(settings, "POST", "/messages", json=message)
+    except requests.RequestException:
+        log.warning("Kod e-postası gönderilemedi: bildirim sistemine ulaşılamadı")
+        raise HTTPException(503, "email_unavailable")
+    if response.status_code != 202:
+        log.warning("Kod e-postası gönderilemedi: %s %s", response.status_code, response.text[:200])
+        raise HTTPException(503, "email_unavailable")
+
+
+def trusted_device(db, device, account_id):
+    # Bu tarayıcı bu hesap için hatırlanıyor mu?
+    if not device:
+        return False
+    row = db.get(TrustedDevice, token_hash(device))
+    return row is not None and row.account_id == account_id and datetime.fromisoformat(row.expires_at) > now_utc()
+
+
+def remember_device(db, request, response, account_id):
+    token = secrets.token_urlsafe(32)
+    now = now_utc()
+    db.add(TrustedDevice(token_hash=token_hash(token), account_id=account_id, created_at=utc_text(now),
+                         expires_at=utc_text(now + DEVICE_LIFETIME), device=device_text(request.headers.get("user-agent"))))
+    response.set_cookie("device", token, max_age=int(DEVICE_LIFETIME.total_seconds()), **COOKIE)
 
 
 def check_password(username, password):
     # accounts tablosundaki hash ile karşılaştır (şifrenin kendisi hiçbir yerde saklanmaz).
-    # Doğruysa hesabın id'si, değilse None döner.
+    # Doğruysa hesap, değilse None döner.
     with Session() as db:
         account = db.scalar(select(Account).where(Account.username == username))
     if account is None:
         # Kullanıcı adı yoksa da aynı hesaplama yapılır: cevap süresinden kullanıcı adının var olup olmadığı anlaşılmasın
         hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes(16), PASSWORD_ITERATIONS)
         return None
-    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(account.salt), account.iterations).hex()
-    return account.id if hmac.compare_digest(digest, account.hash) else None
+    digest = password_hash(password, account.salt, account.iterations)
+    return account if hmac.compare_digest(digest, account.hash) else None
 
 
-# Giriş deneme sınırı: aynı IP'den aynı kullanıcı adına 10 dakikada 5 yanlış deneme -> o IP o hesap için 10 dakika bekler
+# Deneme sınırları (hafızada; süreleri kısa olduğu için API yeniden başlayınca sıfırlanmaları sorun değil):
+# - giriş: aynı IP'den aynı kullanıcı adına 10 dakikada 5 yanlış -> 10 dakika bekler
+# - şifre değiştirmede mevcut şifre: hesaba göre aynı sınır
+# - kayıt: aynı IP'den saatte en fazla 5 hesap
+# - şifremi unuttum: aynı IP'den saatte en fazla 5 istek
 LOGIN_MAX_FAILS = 5
 LOGIN_FAIL_WINDOW = timedelta(minutes=10)
 LOGIN_BLOCK = timedelta(minutes=10)
-LOGIN_FAILS = {}     # (IP, kullanıcı adı) -> yanlış denemelerin zamanları (hafızada)
-LOGIN_BLOCKED = {}   # (IP, kullanıcı adı) -> engelin biteceği zaman (hafızada)
-# Şifre değiştirmede mevcut şifre için de aynı sınır, hesaba göre sayılır
-PASSWORD_FAILS = {}    # hesap id'si -> yanlış mevcut şifre denemelerinin zamanları (hafızada)
-PASSWORD_BLOCKED = {}  # hesap id'si -> engelin biteceği zaman (hafızada)
+LOGIN_FAILS = {}       # (IP, kullanıcı adı) -> yanlış denemelerin zamanları
+LOGIN_BLOCKED = {}     # (IP, kullanıcı adı) -> engelin biteceği zaman
+PASSWORD_FAILS = {}    # hesap id'si -> yanlış mevcut şifre denemelerinin zamanları
+PASSWORD_BLOCKED = {}  # hesap id'si -> engelin biteceği zaman
+HOURLY_MAX = 5
+HOURLY = {}            # ("signup" / "forgot", IP) -> zamanlar
+
+
+def hourly_limit(kind, request):
+    # Saatte en fazla 5: aşıldıysa 429. Sayılması gerekiyorsa count() çağrılır.
+    key = (kind, request.client.host if request.client else "")
+    now = datetime.now()
+    recent = [t for t in HOURLY.get(key, []) if now - t < timedelta(hours=1)]
+    if len(recent) >= HOURLY_MAX:
+        raise HTTPException(429, "too_many_attempts")
+    return lambda: HOURLY.__setitem__(key, recent + [now])
 
 
 @app.post("/login")
 def login(request: Request, response: Response, body: dict = Body()):
-    with Session() as db:
-        has_account = db.scalar(select(exists().select_from(Account)))
-    if not has_account:
-        raise HTTPException(401, "wrong_credentials")   # henüz hiç hesap yok: kayıt sayfasından açılır
+    # Body {"username", "password"}. Cevap {"next"}:
+    #   "done": giriş yapıldı (tarayıcı hatırlanıyor)
+    #   "login_code": tanınmayan tarayıcı, e-postaya kod gitti ("email": gizlenmiş adres)
+    #   "verify": e-posta henüz doğrulanmamış, doğrulama kodu gitti
     username = body.get("username", "")
     key = (request.client.host if request.client else "", username)
     now = datetime.now()
     if LOGIN_BLOCKED.get(key, now) > now:
         raise HTTPException(429, "too_many_attempts")
-    account_id = check_password(username, body.get("password", ""))
-    if account_id is None:
+    account = check_password(username, body.get("password", ""))
+    if account is None:
         fails = [t for t in LOGIN_FAILS.get(key, []) if now - t < LOGIN_FAIL_WINDOW] + [now]
         if len(fails) >= LOGIN_MAX_FAILS:
             LOGIN_BLOCKED[key] = now + LOGIN_BLOCK
             fails = []
         LOGIN_FAILS[key] = fails
         raise HTTPException(401, "wrong_credentials")
-    LOGIN_FAILS.pop(key, None)   # doğru giriş: o IP'nin o hesap için yanlış deneme sayacı sıfırlanır
-    start_session(response, account_id)
-    return {"ok": True}
-
-
-def start_session(response, account_id):
-    # Yeni oturum: rastgele anahtar tarayıcıya çerez olarak verilir.
-    # httponly: sayfadaki JavaScript çerezi okuyamaz; secure: sadece HTTPS'te gönderilir;
-    # samesite=strict: başka bir siteden gelen isteklere çerez eklenmez
-    token = secrets.token_urlsafe(32)
-    SESSIONS[token] = account_id
-    response.set_cookie("session", token, httponly=True, secure=True, samesite="strict")
-
-
-# Kayıt sınırı: aynı IP'den saatte en fazla 5 hesap açılabilir
-SIGNUP_MAX = 5
-SIGNUP_WINDOW = timedelta(hours=1)
-SIGNUPS = {}   # IP -> açılan hesapların zamanları (hafızada)
-EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+    LOGIN_FAILS.pop(key, None)   # doğru şifre: o IP'nin o hesap için yanlış deneme sayacı sıfırlanır
+    with Session() as db, db.begin():
+        if not account.email_verified_at:
+            code = issue_code(db, request, response, "verify", account.id)
+            kind, step = "verify", "verify"
+        elif trusted_device(db, request.cookies.get("device"), account.id):
+            start_session(db, response, account.id)
+            return {"next": "done"}
+        else:
+            code = issue_code(db, request, response, "login", account.id)
+            kind, step = "login", "login_code"
+        send_auth_email(account.email, kind, code, {
+            "username": account.username, "device": device_text(request.headers.get("user-agent")),
+            "time": datetime.now().strftime(TEXTS["mail.date_format"])})
+    return {"next": step, "email": masked_email(account.email)}
 
 
 @app.post("/signup")
 def signup(request: Request, response: Response, body: dict = Body()):
-    # Kayıt sayfası: Body {"company", "username", "email", "password"} -> hesap açılır ve giriş yapılmış olur
-    ip = request.client.host if request.client else ""
-    now = datetime.now()
-    recent = [t for t in SIGNUPS.get(ip, []) if now - t < SIGNUP_WINDOW]
-    if len(recent) >= SIGNUP_MAX:
-        raise HTTPException(429, "too_many_attempts")
+    # Kayıt sayfası: Body {"company", "username", "email", "password"} -> hesap açılır (doğrulanmamış)
+    # ve e-postaya doğrulama kodu gider. Kod girilince giriş yapılmış olur.
+    count = hourly_limit("signup", request)
     values = {key: body.get(key) for key in ("company", "username", "email", "password")}
     if not all(isinstance(value, str) and value.strip() for value in values.values()):
         raise HTTPException(400, "signup_fields_required")
@@ -240,31 +405,163 @@ def signup(request: Request, response: Response, body: dict = Body()):
         raise HTTPException(400, "signup_email_invalid")
     if len(values["password"]) < PASSWORD_MIN_LENGTH:
         raise HTTPException(400, "new_password_too_short")
-    salt = secrets.token_bytes(16)
-    digest = hashlib.pbkdf2_hmac("sha256", values["password"].encode("utf-8"), salt, PASSWORD_ITERATIONS).hex()
-    account = Account(username=username, salt=salt.hex(), iterations=PASSWORD_ITERATIONS, hash=digest,
-                      created_at=now.isoformat(timespec="seconds"), company=company, email=email)
+    remove_unverified()   # 24 saati geçen doğrulanmamış hesaplar: kullanıcı adları ve e-postaları boşa çıksın
     try:
         with Session() as db, db.begin():
+            if db.scalar(select(Account.id).where(func.lower(Account.email) == email.lower())):
+                raise HTTPException(409, "email_taken")
+            account = Account(username=username, created_at=datetime.now().isoformat(timespec="seconds"),
+                              company=company, email=email, **new_password_fields(values["password"]))
             db.add(account)
+            db.flush()
+            code = issue_code(db, request, response, "verify", account.id)
+            send_auth_email(email, "verify", code)
     except IntegrityError:
         raise HTTPException(409, "username_taken")
-    SIGNUPS[ip] = recent + [now]
-    start_session(response, account.id)
-    return {"ok": True}
+    count()
+    return {"next": "verify", "email": email}
+
+
+@app.post("/auth/verify")
+def verify_code(request: Request, response: Response, body: dict = Body(), pending: Optional[str] = Cookie(None)):
+    # E-posta kodu: Body {"code"} (+ girişte {"remember": true}). Kayıt doğrulamasında ve yeni tarayıcıdan
+    # girişte kullanılır. Doğruysa oturum açılır; girişte istenirse tarayıcı 30 gün hatırlanır.
+    purpose, account_id, _ = check_code(pending, ("verify", "login"), body.get("code"))
+    with Session() as db, db.begin():
+        account = db.get(Account, account_id)
+        if account is None:
+            raise HTTPException(400, "code_expired")
+        if purpose == "verify":
+            account.email_verified_at = datetime.now().isoformat(timespec="seconds")
+        elif body.get("remember"):
+            remember_device(db, request, response, account_id)
+        start_session(db, response, account_id)
+    response.delete_cookie("pending", **COOKIE)
+    return {"ok": True, "verified": purpose == "verify"}
+
+
+@app.post("/auth/resend")
+def resend_code(request: Request, pending: Optional[str] = Cookie(None)):
+    # Bu tarayıcının bekleyen kodunu yeniden gönder (aynı bilet, yeni kod). En erken 60 saniyede bir.
+    with Session() as db, db.begin():
+        row = pending_code(db, pending, ("verify", "login", "reset"))
+        waited = (now_utc() - datetime.fromisoformat(row.sent_at)).total_seconds()
+        if waited < CODE_RESEND_AFTER:
+            raise HTTPException(429, "resend_wait")
+        code = "%06d" % secrets.randbelow(1_000_000)
+        now = now_utc()
+        row.code_hash, row.attempts = code_hash(pending, code), 0
+        row.sent_at, row.expires_at = utc_text(now), utc_text(now + CODE_LIFETIME)
+        account = db.get(Account, row.account_id) if row.account_id else None
+        if account is not None:   # şifre sıfırlamada hesap yoksa kod gönderilmez, cevap yine aynı
+            send_auth_email(account.email, row.purpose, code, {
+                "username": account.username, "device": device_text(request.headers.get("user-agent")),
+                "time": datetime.now().strftime(TEXTS["mail.date_format"])})
+    return {"sent": True}
+
+
+@app.post("/auth/change-email")
+def change_email(request: Request, response: Response, body: dict = Body(), pending: Optional[str] = Cookie(None)):
+    # Kayıt doğrulamasında "Adresi değiştir": Body {"email"} -> adres değişir, yeni adrese yeni kod gider
+    email = str(body.get("email") or "").strip()
+    if not EMAIL_PATTERN.match(email):
+        raise HTTPException(400, "signup_email_invalid")
+    with Session() as db, db.begin():
+        row = pending_code(db, pending, ("verify",))
+        account = db.get(Account, row.account_id)
+        if db.scalar(select(Account.id).where(func.lower(Account.email) == email.lower(), Account.id != account.id)):
+            raise HTTPException(409, "email_taken")
+        account.email = email
+        code = issue_code(db, request, response, "verify", account.id)
+        send_auth_email(email, "verify", code)
+    return {"next": "verify", "email": email}
+
+
+@app.post("/auth/forgot")
+def forgot_password(request: Request, response: Response, body: dict = Body()):
+    # Şifremi unuttum: Body {"login"} (kullanıcı adı ya da e-posta). Hesap olsa da olmasa da aynı cevap:
+    # böylece kimse hangi kullanıcı adlarının ya da e-postaların kayıtlı olduğunu öğrenemez.
+    count = hourly_limit("forgot", request)
+    login_text = str(body.get("login") or "").strip()
+    if not login_text:
+        raise HTTPException(400, "signup_fields_required")
+    with Session() as db, db.begin():
+        account = db.scalar(select(Account).where(or_(Account.username == login_text,
+                                                      func.lower(Account.email) == login_text.lower())))
+        if account is not None and not account.email_verified_at:
+            account = None   # doğrulanmamış adrese sıfırlama kodu gönderilmez
+        code = issue_code(db, request, response, "reset", account.id if account else None)
+        if account is not None:
+            send_auth_email(account.email, "reset", code)
+    count()
+    return {"next": "reset"}
+
+
+@app.post("/auth/reset")
+def reset_password(response: Response, body: dict = Body(), pending: Optional[str] = Cookie(None)):
+    # Şifre sıfırlama: Body {"code", "password"}. Şifre değişir; bütün oturumlar kapanır ve hatırlanan
+    # tarayıcılar unutulur. Giriş yapılmaz: yeni şifreyle giriş yapılır.
+    password = body.get("password")
+    if not isinstance(password, str) or len(password) < PASSWORD_MIN_LENGTH:
+        raise HTTPException(400, "new_password_too_short")
+    _, account_id, _ = check_code(pending, ("reset",), body.get("code"))
+    if account_id is None:
+        raise HTTPException(400, "code_wrong")   # hesap yoktu: kod da yoktu
+    with Session() as db, db.begin():
+        account = db.get(Account, account_id)
+        for name, value in new_password_fields(password).items():
+            setattr(account, name, value)
+        db.execute(delete(LoginSession).where(LoginSession.account_id == account_id))
+        db.execute(delete(TrustedDevice).where(TrustedDevice.account_id == account_id))
+    response.delete_cookie("pending", **COOKIE)
+    return {"changed": True}
 
 
 @app.post("/logout")
 def logout(response: Response, session: Optional[str] = Cookie(None)):
-    SESSIONS.pop(session, None)
-    response.delete_cookie("session", httponly=True, secure=True, samesite="strict")
+    if session:
+        with Session() as db, db.begin():
+            db.execute(delete(LoginSession).where(LoginSession.token_hash == token_hash(session)))
+    response.delete_cookie("session", **COOKIE)
+    return {"ok": True}
+
+
+@app.post("/account/logout-all")
+def logout_all(response: Response, account_id: int = Depends(require_login)):
+    # Hesap: bütün cihazlardan çıkış. Bu tarayıcı dahil bütün oturumlar kapanır, hatırlanan tarayıcılar unutulur.
+    with Session() as db, db.begin():
+        db.execute(delete(LoginSession).where(LoginSession.account_id == account_id))
+        db.execute(delete(TrustedDevice).where(TrustedDevice.account_id == account_id))
+    response.delete_cookie("session", **COOKIE)
+    response.delete_cookie("device", **COOKIE)
     return {"ok": True}
 
 
 @app.get("/me")
 def me(session: Optional[str] = Cookie(None)):
     # Panel açılınca: giriş yapılmış mı?
-    return {"logged_in": session in SESSIONS}
+    try:
+        require_login(session)
+        return {"logged_in": True}
+    except HTTPException:
+        return {"logged_in": False}
+
+
+def remove_unverified():
+    # 24 saat içinde e-postası doğrulanmayan hesaplar silinir (kodları da CASCADE ile)
+    cutoff = (datetime.now() - UNVERIFIED_LIFETIME).isoformat(timespec="seconds")
+    with Session() as db, db.begin():
+        db.execute(delete(Account).where(Account.email_verified_at.is_(None), Account.created_at < cutoff))
+
+
+def remove_expired():
+    # Süresi dolan oturumlar, hatırlanan tarayıcılar ve kodlar (dakikada bir, ulaşılamıyor kontrolüyle birlikte)
+    now = now_utc()
+    with Session() as db, db.begin():
+        db.execute(delete(LoginSession).where(LoginSession.last_seen < utc_text(now - SESSION_IDLE)))
+        db.execute(delete(TrustedDevice).where(TrustedDevice.expires_at < utc_text(now)))
+        db.execute(delete(AuthCode).where(AuthCode.expires_at < utc_text(now - timedelta(hours=1))))
+    remove_unverified()
 
 
 # ---------------- Makineler ----------------
@@ -1126,6 +1423,10 @@ def offline_loop():
             check_offline()
         except Exception:
             log.exception("Ulaşılamıyor kontrolü başarısız")
+        try:
+            remove_expired()
+        except Exception:
+            log.exception("Süresi dolan oturumlar silinemedi")
 
 
 # ---------------- Genel bakış ----------------
@@ -1166,8 +1467,14 @@ def get_account(account_id: int = Depends(require_login)):
     # Panel: hesabın bilgileri
     with Session() as db:
         account = db.get(Account, account_id)
+        now = utc_text(now_utc())
+        sessions = db.scalar(select(func.count()).select_from(LoginSession).where(
+            LoginSession.account_id == account_id, LoginSession.last_seen >= utc_text(now_utc() - SESSION_IDLE)))
+        devices = db.scalar(select(func.count()).select_from(TrustedDevice).where(
+            TrustedDevice.account_id == account_id, TrustedDevice.expires_at > now))
         return {"username": account.username, "company": account.company, "email": account.email,
-                "created_at": account.created_at}
+                "email_verified": bool(account.email_verified_at), "created_at": account.created_at,
+                "sessions": sessions, "trusted_devices": devices}
 
 
 @app.put("/account/password")
@@ -1183,8 +1490,7 @@ def change_password(body: dict = Body(), session: Optional[str] = Cookie(None)):
         raise HTTPException(400, "password_not_text")
     with Session() as db, db.begin():
         account = db.get(Account, account_id)
-        digest = hashlib.pbkdf2_hmac("sha256", current.encode("utf-8"), bytes.fromhex(account.salt), account.iterations).hex()
-        if not hmac.compare_digest(digest, account.hash):
+        if not hmac.compare_digest(password_hash(current, account.salt, account.iterations), account.hash):
             fails = [t for t in PASSWORD_FAILS.get(account_id, []) if now - t < LOGIN_FAIL_WINDOW] + [now]
             if len(fails) >= LOGIN_MAX_FAILS:
                 PASSWORD_BLOCKED[account_id] = now + LOGIN_BLOCK
@@ -1194,12 +1500,11 @@ def change_password(body: dict = Body(), session: Optional[str] = Cookie(None)):
         PASSWORD_FAILS.pop(account_id, None)   # mevcut şifre doğru: sayaç sıfırlanır
         if len(new) < PASSWORD_MIN_LENGTH:
             raise HTTPException(400, "new_password_too_short")
-        new_salt = secrets.token_bytes(16)
-        account.salt = new_salt.hex()
-        account.iterations = PASSWORD_ITERATIONS
-        account.hash = hashlib.pbkdf2_hmac("sha256", new.encode("utf-8"), new_salt, PASSWORD_ITERATIONS).hex()
-    for token in [t for t, owner in SESSIONS.items() if owner == account_id and t != session]:
-        del SESSIONS[token]
+        for name, value in new_password_fields(new).items():
+            setattr(account, name, value)
+        # Bu hesabın diğer oturumları kapanır (bu oturum açık kalır)
+        db.execute(delete(LoginSession).where(LoginSession.account_id == account_id,
+                                              LoginSession.token_hash != token_hash(session)))
     return {"changed": True}
 
 
