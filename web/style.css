@@ -96,6 +96,9 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
 #signup-view { max-width: 440px; margin-top: 8vh; }
 .login .two { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .login .switch { text-align: center; color: var(--muted); }
+/* Pasif düğme ve kutular: kısıtlama varken (geri sayım, kod geçersiz) belirgin şekilde soluk */
+.btn:disabled, .btn:disabled:hover { opacity: .5; cursor: not-allowed; box-shadow: none; }
+input:disabled, select:disabled { opacity: .55; cursor: not-allowed; background: var(--surface-2, #eef1f6); }
 .login .code-input { font-size: 24px; letter-spacing: 10px; text-align: center; padding: 10px; }
 .login .check { display: flex; align-items: center; gap: 8px; }
 .login .check input { width: 18px; height: 18px; accent-color: var(--accent); }

@@ -285,6 +285,7 @@ SETTINGS.forEach((s) => $("sub-" + s).addEventListener("click", () => showSettin
 // ---- Ayarlar ----
 $("password-form").addEventListener("submit", (e) => {
   e.preventDefault();
+  if ($("pw-submit").disabled) return;   // geri sayım sürerken Enter ile de gönderilmez
   $("pw-error").hidden = true;
   $("pw-ok").hidden = true;
   const current = $("pw-current").value;
@@ -305,8 +306,7 @@ $("password-form").addEventListener("submit", (e) => {
     } else if (data.detail === "wrong_current_password") {
       fail(t("settings.pw_wrong"));
     } else if (response.status === 429) {
-      fail(t("login.locked"));
-      lockButton("pw-submit", retryAfter(response), "settings.pw_submit");
+      lockFor(response, "pw-error", "pw-submit", "settings.pw_submit", ["pw-current", "pw-new", "pw-new2"], "login.locked");
     } else {
       fail(t("settings.pw_failed", { status: response.status }));
     }
@@ -1094,32 +1094,54 @@ function postJson(path, body) {
 
 // Çok fazla yanlış denemede düğme kilitlenir ve üzerinde kalan süre geri sayılır ("9:47 sonra tekrar dene").
 // Süre API'den gelir (429 cevabının Retry-After başlığı). Süre dolunca düğme eski yazısıyla açılır.
-const locks = {};   // düğme id'si -> geri sayım
-function lockButton(id, seconds, labelKey) {
+// fields: kilit süresince düğmeyle birlikte kapanan kutular (örn. şifre kutusu)
+const locks = {};   // düğme id'si -> {geri sayım, kutular}
+function lockButton(id, seconds, labelKey, fields = []) {
   unlockButton(id, labelKey);
   const end = Date.now() + seconds * 1000;
   const tick = () => {
     const left = Math.ceil((end - Date.now()) / 1000);
     if (left <= 0) return unlockButton(id, labelKey);
     $(id).disabled = true;
+    fields.forEach((field) => { $(field).disabled = true; });
     $(id).textContent = t("common.retry_in", { time: Math.floor(left / 60) + ":" + pad(left % 60) });
   };
+  locks[id] = { timer: setInterval(tick, 1000), fields };
   tick();
-  locks[id] = setInterval(tick, 1000);
 }
 function unlockButton(id, labelKey) {
-  clearInterval(locks[id]);
-  delete locks[id];
+  const lock = locks[id];
+  if (lock) {
+    clearInterval(lock.timer);
+    lock.fields.forEach((field) => { $(field).disabled = false; });
+    delete locks[id];
+  }
   $(id).disabled = false;
   $(id).textContent = t(labelKey);
 }
+// 429 (kısıtlama) cevabı: hata yazısı + düğmeyi kalan süre kadar kilitle
+function lockFor(response, errorId, buttonId, labelKey, fields, messageKey) {
+  $(errorId).textContent = t(messageKey || "common.limited");
+  $(errorId).hidden = false;
+  lockButton(buttonId, retryAfter(response), labelKey, fields);
+}
 const retryAfter = (response) => Number(response.headers.get("Retry-After")) || 600;
+
+// Kod ekranlarının kilidi: kod 5 kez yanlış girildi ya da süresi doldu -> yeni kod istenene kadar
+// kod kutusu ve gönder düğmesi kapalı (Enter ile de gönderilemez)
+const CODE_FORMS = { "code-view": ["code-input", "code-submit"], "reset-view": ["reset-code", "reset-submit"] };
+function setCodeLocked(formId, locked) {
+  const [input, button] = CODE_FORMS[formId];
+  $(input).disabled = $(button).disabled = locked;
+  if (locked) $(input).value = "";
+}
+const codeDead = (data) => data.detail === "code_too_many" || data.detail === "code_expired";
 
 // "Tekrar gönder" düğmesi: kod gönderildikten 60 saniye sonra açılır, o zamana kadar geri sayar
 let resendTimer = null;
-function startResendCountdown(buttonId) {
+function startResendCountdown(buttonId, seconds = 60) {
   clearInterval(resendTimer);
-  let left = 60;
+  let left = seconds;
   const tick = () => {
     $(buttonId).disabled = left > 0;
     $(buttonId).textContent = left > 0 ? t("code.resend_wait", { n: left }) : t("code.resend");
@@ -1131,9 +1153,10 @@ function startResendCountdown(buttonId) {
 }
 function resend(buttonId, infoId, errorId) {
   postJson("/auth/resend", {}).then(({ response, data }) => {
+    if (response.status === 429) return startResendCountdown(buttonId, retryAfter(response));   // daha erken: geri say
     if (!response.ok) return authError(errorId, response, data);
     $(errorId).hidden = true;
-    $("code-submit").disabled = $("reset-submit").disabled = false;   // yeni kod geldi: tekrar denenebilir
+    Object.keys(CODE_FORMS).forEach((formId) => setCodeLocked(formId, false));   // yeni kod geldi: tekrar denenebilir
     if (infoId) { $(infoId).textContent = t("code.resent"); $(infoId).hidden = false; }
     startResendCountdown(buttonId);
   }).catch((error) => unreachable(errorId, error));
@@ -1154,18 +1177,18 @@ function showCode(mode, email, afterSignup) {
   $("code-desc").textContent = t("code." + mode + "_desc", { email });
   $("code-submit").textContent = t("code." + mode + "_submit");
   $("code-remember-row").hidden = mode !== "login";
-  $("code-submit").disabled = false;
+  setCodeLocked("code-view", false);
   $("code-change").hidden = mode !== "verify" || !afterSignup;   // adres sadece kayıttan hemen sonra değiştirilebilir
   startResendCountdown("code-resend");
 }
 
 $("code-view").addEventListener("submit", (e) => {
   e.preventDefault();
+  if ($("code-submit").disabled) return;   // kilitliyken (Enter ile de) gönderilmez
   postJson("/auth/verify", { code: $("code-input").value, remember: $("code-remember").checked })
     .then(({ response, data }) => {
       if (!response.ok) {
-        // Kod 5 kez yanlış girildi ya da süresi doldu: yeni kod istenene kadar "Doğrula" kapalı
-        if (data.detail === "code_too_many" || data.detail === "code_expired") $("code-submit").disabled = true;
+        if (codeDead(data)) setCodeLocked("code-view", true);
         return authError("code-error", response, data);
       }
       enterApp(codeAfterSignup ? "machines" : undefined);
@@ -1180,6 +1203,9 @@ $("code-change").addEventListener("click", () => {
 });
 $("change-email-save").addEventListener("click", () => {
   postJson("/auth/change-email", { email: $("new-email").value.trim() }).then(({ response, data }) => {
+    if (response.status === 429) {   // son koddan bu yana 60 saniye geçmedi
+      return lockFor(response, "code-error", "change-email-save", "code.change_email_save", [], "auth.error_resend_wait");
+    }
     if (!response.ok) return authError("code-error", response, data);
     showCode("verify", data.email, true);
   }).catch((error) => unreachable("code-error", error));
@@ -1188,12 +1214,14 @@ $("change-email-save").addEventListener("click", () => {
 // Kayıt: hesap açılır, e-postaya doğrulama kodu gider
 $("signup-view").addEventListener("submit", (e) => {
   e.preventDefault();
+  if ($("signup-submit").disabled) return;
   const fail = (key) => { $("signup-error").textContent = t(key); $("signup-error").hidden = false; };
   const body = { company: $("signup-company").value.trim(), username: $("signup-user").value.trim(),
                  email: $("signup-email").value.trim(), password: $("signup-pass").value };
   if (!body.company || !body.username || !body.email || !body.password) return fail("auth.error_signup_fields_required");
   if (body.password !== $("signup-pass2").value) return fail("signup.error_mismatch");
   postJson("/signup", body).then(({ response, data }) => {
+    if (response.status === 429) return lockFor(response, "signup-error", "signup-submit", "signup.submit");
     if (!response.ok) return authError("signup-error", response, data);
     $("signup-view").reset();
     showCode("verify", data.email, true);
@@ -1206,17 +1234,20 @@ $("forgot-back").addEventListener("click", () => showLogin());
 $("reset-back").addEventListener("click", () => showLogin());
 $("forgot-view").addEventListener("submit", (e) => {
   e.preventDefault();
+  if ($("forgot-submit").disabled) return;
   postJson("/auth/forgot", { login: $("forgot-login").value.trim() }).then(({ response, data }) => {
+    if (response.status === 429) return lockFor(response, "forgot-error", "forgot-submit", "forgot.submit", ["forgot-login"]);
     if (!response.ok) return authError("forgot-error", response, data);
     $("forgot-view").reset();
+    setCodeLocked("reset-view", false);
     showAuth("reset-view", "reset-code");
-    $("reset-submit").disabled = false;
     startResendCountdown("reset-resend");
   }).catch((error) => unreachable("forgot-error", error));
 });
 $("reset-resend").addEventListener("click", () => resend("reset-resend", null, "reset-error"));
 $("reset-view").addEventListener("submit", (e) => {
   e.preventDefault();
+  if ($("reset-submit").disabled) return;
   if ($("reset-pass").value !== $("reset-pass2").value) {
     $("reset-error").textContent = t("signup.error_mismatch");
     $("reset-error").hidden = false;
@@ -1224,7 +1255,7 @@ $("reset-view").addEventListener("submit", (e) => {
   }
   postJson("/auth/reset", { code: $("reset-code").value, password: $("reset-pass").value }).then(({ response, data }) => {
     if (!response.ok) {
-      if (data.detail === "code_too_many" || data.detail === "code_expired") $("reset-submit").disabled = true;
+      if (codeDead(data)) setCodeLocked("reset-view", true);
       return authError("reset-error", response, data);
     }
     $("reset-view").reset();
@@ -1293,6 +1324,8 @@ $("login-user").addEventListener("input", () => {
 
 $("login-view").addEventListener("submit", (e) => {
   e.preventDefault();
+  if ($("login-submit").disabled) return;   // geri sayım sürerken Enter ile de gönderilmez
+  if ($("login-submit").disabled) return;   // geri sayım sürerken Enter ile de gönderilmez
   // Şifre doğruysa: tarayıcı hatırlanıyorsa panel, değilse e-posta kodu ekranı
   postJson("/login", { username: $("login-user").value, password: $("login-pass").value })
     .then(({ response, data }) => {
@@ -1303,12 +1336,9 @@ $("login-view").addEventListener("submit", (e) => {
         return;
       }
       if (response.status === 429) {
-        // Bu kullanıcı adı bu tarayıcıdan bir süre denenemez: düğme kilitlenir, süre geri sayılır
-        $("login-error").textContent = t("login.locked");
-        $("login-error").hidden = false;
+        // Bu kullanıcı adı bu tarayıcıdan bir süre denenemez: düğme ve şifre kutusu kilitlenir, süre geri sayılır
         lockedUser = $("login-user").value;
-        lockButton("login-submit", retryAfter(response), "login.submit");
-        return;
+        return lockFor(response, "login-error", "login-submit", "login.submit", ["login-pass"], "login.locked");
       }
       if (!response.ok) return authError("login-error", response, data);
       if (data.next === "done") enterApp();

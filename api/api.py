@@ -141,6 +141,17 @@ async def lifespan(app):
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 
+@app.middleware("http")
+async def panel_no_cache(request: Request, call_next):
+    # Panelin dosyaları (sayfa, app.js, style.css): tarayıcı her açılışta değişip değişmediğini sorsun.
+    # Değişmediyse sunucu sadece "aynı" der (304), dosya tekrar inmez; değiştiyse yenisi gelir.
+    # Böylece güncellemeden sonra eski app.js önbellekten açılmaz (Ctrl+F5 gerekmez).
+    response = await call_next(request)
+    if request.url.path == "/" or request.url.path.startswith("/assets/"):
+        response.headers["Cache-Control"] = "no-cache"
+    return response
+
+
 @app.get("/")
 def web():
     # Tarayıcıda API'nin adresi açılınca arayüzü gönder
@@ -313,13 +324,14 @@ def check_code(pending, purposes, code):
             raise HTTPException(400, "code_too_many")
         if not hmac.compare_digest(row.code_hash, code_hash(pending, code)):
             row.attempts += 1
-            wrong = True
+            # 5. yanlışta hemen "çok fazla deneme": kod bundan sonra kullanılamaz, panel yeni kod isteyene kadar kilitlenir
+            wrong = "code_too_many" if row.attempts >= CODE_MAX_ATTEMPTS else "code_wrong"
         else:
             db.delete(row)
-            wrong = False
+            wrong = None
         result = (row.purpose, row.account_id, bool(row.remember))
     if wrong:   # deneme sayısı kaydedildikten sonra hata
-        raise HTTPException(400, "code_wrong")
+        raise HTTPException(400, wrong)
     return result
 
 
@@ -399,10 +411,10 @@ HOURLY_MAX = 5
 HOURLY = {}            # ("signup" / "forgot", IP) -> zamanlar
 
 
-def blocked(until, now):
-    # Engelli: 429 ve kaç saniye kaldığı (Retry-After başlığında; panel geri sayar)
+def blocked(until, now, code="too_many_attempts"):
+    # Engelli: 429 ve kaç saniye kaldığı (Retry-After başlığında; panel düğmeyi kilitleyip geri sayar)
     seconds = max(1, int((until - now).total_seconds() + 0.999))
-    return HTTPException(429, "too_many_attempts", headers={"Retry-After": str(seconds)})
+    return HTTPException(429, code, headers={"Retry-After": str(seconds)})
 
 
 def hourly_limit(kind, request):
@@ -411,7 +423,7 @@ def hourly_limit(kind, request):
     now = datetime.now()
     recent = [t for t in HOURLY.get(key, []) if now - t < timedelta(hours=1)]
     if len(recent) >= HOURLY_MAX:
-        raise HTTPException(429, "too_many_attempts")
+        raise blocked(recent[0] + timedelta(hours=1), now)   # en eski deneme 1 saati doldurunca açılır
     return lambda: HOURLY.__setitem__(key, recent + [now])
 
 
@@ -506,14 +518,20 @@ def verify_code(request: Request, response: Response, body: dict = Body(), pendi
     return {"ok": True, "verified": purpose == "verify"}
 
 
+def wait_for_resend(row):
+    # Son koddan bu yana 60 saniye geçmediyse 429 resend_wait (kalan süreyle)
+    now = now_utc()
+    allowed = datetime.fromisoformat(row.sent_at) + timedelta(seconds=CODE_RESEND_AFTER)
+    if now < allowed:
+        raise blocked(allowed, now, "resend_wait")
+
+
 @app.post("/auth/resend")
 def resend_code(request: Request, pending: Optional[str] = Cookie(None)):
     # Bu tarayıcının bekleyen kodunu yeniden gönder (aynı bilet, yeni kod). En erken 60 saniyede bir.
     with Session() as db, db.begin():
         row = pending_code(db, pending, ("verify", "login", "reset"))
-        waited = (now_utc() - datetime.fromisoformat(row.sent_at)).total_seconds()
-        if waited < CODE_RESEND_AFTER:
-            raise HTTPException(429, "resend_wait")
+        wait_for_resend(row)
         code = "%06d" % secrets.randbelow(1_000_000)
         now = now_utc()
         row.code_hash, row.attempts = code_hash(pending, code), 0
@@ -533,6 +551,7 @@ def change_email(request: Request, response: Response, body: dict = Body(), pend
         raise HTTPException(400, "signup_email_invalid")
     with Session() as db, db.begin():
         row = pending_code(db, pending, ("verify",))
+        wait_for_resend(row)   # adres değiştirmek de yeni kod göndermek: aynı 60 saniye kuralı
         account = db.get(Account, row.account_id)
         if db.scalar(select(Account.id).where(func.lower(Account.email) == email.lower(), Account.id != account.id)):
             raise HTTPException(409, "email_taken")
@@ -657,7 +676,7 @@ def valid_enroll_code(db, request, code):
     ip = request.client.host if request.client else ""
     now = now_utc()
     if ENROLL_BLOCKED.get(ip, now) > now:
-        raise HTTPException(429, "too_many_attempts")
+        raise blocked(ENROLL_BLOCKED[ip], now)
     code = str(code or "").upper().replace("-", "").replace(" ", "")
     enroll = db.get(EnrollCode, code)
     if enroll is None or datetime.fromisoformat(enroll.expires_at) <= now:

@@ -570,5 +570,6 @@
   "settings.language": "Language",
   "settings.language_hint": "The panel and the emails to you use this language.",
   "common.retry_in": "Try again in {time}",
-  "login.locked": "Too many failed attempts. You can try again when the countdown ends."
+  "login.locked": "Too many failed attempts. You can try again when the countdown ends.",
+  "common.limited": "Too many attempts from this connection. You can try again when the countdown ends."
 }

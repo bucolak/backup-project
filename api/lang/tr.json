@@ -597,5 +597,6 @@
   "settings.language": "Dil",
   "settings.language_hint": "Panel ve sana giden e-postalar bu dilde olur.",
   "common.retry_in": "{time} sonra tekrar dene",
-  "login.locked": "Çok fazla yanlış deneme yapıldı. Geri sayım bitince tekrar deneyebilirsin."
+  "login.locked": "Çok fazla yanlış deneme yapıldı. Geri sayım bitince tekrar deneyebilirsin.",
+  "common.limited": "Bu bağlantıdan çok fazla deneme yapıldı. Geri sayım bitince tekrar deneyebilirsin."
 }
