@@ -42,7 +42,6 @@
   --fg: #1c2535; --muted: #5f6b7e;
   --accent: #1d5fa8; --accent-fg: #ffffff; --accent-soft: #e2ecf8;
   --err: #4b5563; --err-soft: #e9ebee;
-  --alarm: #c0392b; --alarm-soft: #fdecea;   /* dikkat çekmesi gereken tek yer: kaldırması 24 saattir bekleyen makine */
   --font-body: "Instrument Sans", "Segoe UI", system-ui, sans-serif;
   --font-mono: "IBM Plex Mono", "Cascadia Mono", Consolas, monospace;
 }
@@ -51,7 +50,7 @@
     --band: #0e141e; --band-line: #2b3547;
     --bg: #121821; --surface: #1a2230; --surface-2: #222b3a; --line: #2b3547;
     --fg: #e6eaf1; --muted: #9aa6b8; --accent: #7fa6d6; --accent-fg: #0f1724; --accent-soft: #1f2e44;
-    --err: #c3cad4; --err-soft: #2a313c; --alarm: #f08a7e; --alarm-soft: #3a2224; color-scheme: dark;
+    --err: #c3cad4; --err-soft: #2a313c; color-scheme: dark;
   }
 }
 
@@ -199,7 +198,7 @@ fieldset { border: 0; padding: 0; margin: 0; display: flex; flex-direction: colu
 .section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 .section-head h2 { font-size: 15px; font-weight: 600; }
 .list { display: flex; flex-direction: column; }
-.job { display: grid; grid-template-columns: minmax(0, 1fr) auto auto auto auto auto auto; gap: 8px 12px; align-items: center; padding: 16px 18px; }
+.job { display: grid; grid-template-columns: minmax(0, 1fr) auto auto auto auto auto; gap: 8px 12px; align-items: center; padding: 16px 18px; }
 .job + .job { border-top: 1px solid var(--line); }
 .route { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .route span { overflow-wrap: anywhere; }
@@ -345,34 +344,6 @@ input[type="search"] { font: inherit; color: var(--fg); background: var(--surfac
 .tbl tr:last-child td { border-bottom: 0; }
 .tbl td.acts { text-align: right; white-space: nowrap; }
 .tbl td.acts > * + * { margin-left: 6px; }
-.tbl td.date { white-space: nowrap; }
-.tbl td .sub { font-size: 12px; color: var(--muted); margin-top: 3px; }
-.tbl tr.faded td { color: var(--muted); }
-/* Kaldırması 24 saattir bekleyen makine: kırmızı çerçeve */
-.tbl tr.alarm td { background: var(--alarm-soft); border-top: 2px solid var(--alarm); border-bottom: 2px solid var(--alarm); }
-.tbl tr.alarm td:first-child { border-left: 2px solid var(--alarm); }
-.tbl tr.alarm td:last-child { border-right: 2px solid var(--alarm); }
-.tbl tr.alarm .sub { color: var(--alarm); font-weight: 600; }
-.chip.warn { background: var(--accent-soft); color: var(--accent); }
-/* Makineler: kaldırma kodu kutusu ve "Removed machines" (açılıp kapanır) */
-#removal-new .hint { margin: 10px 0; }
-#removal-new .cmd { display: flex; gap: 10px; }
-#removal-new .cmd code { flex: 1; background: var(--surface); border: 1px solid var(--line); border-radius: 7px; padding: 8px 10px; font-size: 12.5px; }
-#removed-details > summary { cursor: pointer; list-style: none; }
-#removed-details > summary::-webkit-details-marker { display: none; }
-#removed-details > summary h2::before { content: "▸ "; color: var(--muted); }
-#removed-details[open] > summary h2::before { content: "▾ "; }
-#removed-details:not([open]) > summary { border-bottom: 0; }
-#removed-details > summary .hint { flex: 1; }
-/* Onay / soru penceresi (ask) */
-#ask { width: min(440px, calc(100vw - 32px)); padding: 22px 24px 20px; border: 1px solid var(--line); border-radius: 12px;
-  background: var(--surface); color: var(--fg); box-shadow: 0 16px 48px rgba(0, 0, 0, .22); }
-#ask::backdrop { background: rgba(15, 23, 42, .35); }
-#ask h2 { font-size: 17px; margin: 0 0 8px; overflow-wrap: anywhere; }
-#ask-text p { margin: 0 0 8px; color: var(--muted); font-size: 14px; line-height: 1.5; }
-#ask-field { display: block; margin-top: 6px; font-size: 13px; color: var(--muted); }
-#ask-field input { display: block; width: 100%; margin-top: 6px; }
-.ask-buttons { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
 .kv { display: grid; grid-template-columns: 180px minmax(0, 1fr); gap: 8px; padding: 14px 18px; }
 .kv span { color: var(--muted); }
 .field.grow { flex: 1; min-width: 240px; }

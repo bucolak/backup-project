@@ -104,44 +104,26 @@ class AuthCode(Base):
 class Machine(Base):
     # Makineler: servis kurulum koduyla (enroll_codes) kaydolur, bir kimlik (id) ve gizli anahtar alır.
     # Gizli anahtarın kendisi saklanmaz, sadece SHA-256 hash'i saklanır.
-    # account_id: makinenin bağlı olduğu hesap.
-    # state: active (çalışıyor) -> removal_pending (panelden kaldır dendi, makinenin haber vermesi bekleniyor)
-    #        -> removed (servis makineden kaldırıldı; panelde "Removed machines" altında) -> deleted (panelden de
-    #        silindi; görünmez ama satırı durur: logları ve olayları makinenin adıyla görünmeye devam etsin)
-    # removed_via: nereden kaldırıldı (panel / tray / apps / command); removed_by: panelden kaldıran kullanıcı
-    # removal_warned_at: kaldırma 24 saattir bekliyor diye hesabın e-postasına uyarı gittiği zaman (bir kere gider)
-    # system, version: makinenin işletim sistemi ve servisin sürümü (kurulumda servis gönderir)
-    # Aynı hesapta çalışan (active / removal_pending) iki makine aynı adı alamaz: kaldırılmış makinenin adı
-    # yeni makineye verilebilir. Bu kural veritabanında değil kodda (api.py, name_taken).
+    # account_id: makinenin bağlı olduğu hesap (hesaptan çıkarılınca boş).
+    # Aynı hesapta iki makine aynı adı alamaz; farklı hesaplar aynı adı kullanabilir.
     __tablename__ = "machines"
+    __table_args__ = (UniqueConstraint("account_id", "name"),)
     id: Mapped[str] = mapped_column(Text, primary_key=True)
     secret_hash: Mapped[str] = mapped_column(Text)
     name: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[str | None] = mapped_column(Text)
     account_id: Mapped[int | None] = mapped_column(Integer)
-    state: Mapped[str] = mapped_column(Text, server_default="active")
-    removal_requested_at: Mapped[str | None] = mapped_column(Text)
-    removal_warned_at: Mapped[str | None] = mapped_column(Text)
-    removed_at: Mapped[str | None] = mapped_column(Text)
-    removed_via: Mapped[str | None] = mapped_column(Text)
-    removed_by: Mapped[str | None] = mapped_column(Text)
-    system: Mapped[str | None] = mapped_column(Text)
-    version: Mapped[str | None] = mapped_column(Text)
 
 
 class EnrollCode(Base):
-    # Kurulum ve kaldırma kodları. Tek kullanımlık, 24 saat (expires_at: UTC zamanı).
-    # purpose: setup (yeni makine kurmak için; name: makinenin adı, boşsa bilgisayarın adı)
-    #          remove (bir makineyi kaldırmak için; machine_id: sadece o makineyi kaldırır)
-    # İki tür aynı biçimde ama birbirinin yerine geçmez: kurulumda kaldırma kodu, kaldırmada kurulum kodu reddedilir.
+    # Kurulum kodları: panelde makine başına bir kod oluşturulur, kurulumda girilir. Tek kullanımlık:
+    # makine kaydolunca silinir. expires_at: UTC zamanı (24 saat). name: makinenin adı (boşsa bilgisayarın adı)
     __tablename__ = "enroll_codes"
     code: Mapped[str] = mapped_column(Text, primary_key=True)
     account_id: Mapped[int] = mapped_column(Integer)
     name: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[str | None] = mapped_column(Text)
     expires_at: Mapped[str] = mapped_column(Text)
-    purpose: Mapped[str] = mapped_column(Text, server_default="setup")
-    machine_id: Mapped[str | None] = mapped_column(Text)
 
 
 class Job(Base):

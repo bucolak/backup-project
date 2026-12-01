@@ -13,7 +13,6 @@ import stat
 import sys
 import tempfile
 import threading
-import subprocess
 import time
 import urllib.error
 import urllib.request
@@ -36,7 +35,6 @@ else:
     BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 TARGETS_DIR = os.path.join(BASE_DIR, "targets")   # her hedef türü burada kendi klasöründe: local/, pcloud/, gdrive/ ...
-VERSION = "1.0.0"   # servisin sürümü (kurulumda sunucuya gider; panelde, e-postada ve tepsideki About'ta görünür)
 MACHINE_PATH = os.path.join(BASE_DIR, "machine.json")   # API'nin verdiği kimlik: id + gizli anahtar
 ENROLL_PATH = os.path.join(BASE_DIR, "enroll.json")   # kurulumun yazdığı kurulum kodu: {"code"}; kayıttan sonra silinir
 
@@ -171,7 +169,7 @@ class DailyJsonHandler(logging.Handler):
         super().close()
 
 
-_logger = logging.getLogger("SuperBackup")
+_logger = logging.getLogger("BackupService")
 _logger.setLevel(logging.INFO)
 _logger.propagate = False
 
@@ -327,8 +325,7 @@ def register_machine():
 
     request = urllib.request.Request(
         API_URL + "/machines/enroll",
-        data=json.dumps({"code": code, "hostname": socket.gethostname(), "system": system_name(),
-                         "version": VERSION}).encode("utf-8"),
+        data=json.dumps({"code": code, "hostname": socket.gethostname()}).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST"
     )
@@ -368,16 +365,6 @@ def sync_from_api():
     try:
         with urllib.request.urlopen(request, timeout=5, context=API_SSL) as response:
             api_jobs = json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as error:
-        if not api_error:
-            if error.code == 401:
-                # Sunucu bu kimliği tanımıyor (makine silinmiş ya da sunucunun veritabanı sıfırlanmış):
-                # panelden yeni kurulum kodu alıp kurulum yeniden çalıştırılmalı. O zamana kadar mevcut işlerle devam.
-                log.error("log.machine_unknown")
-            else:
-                log.error("log.api_unreachable", error=error_info(error))
-            api_error = True
-        return
     except (OSError, ValueError) as error:
         if not api_error:
             log.error("log.api_unreachable", error=error_info(error))
@@ -1160,9 +1147,7 @@ def restore_loop():
 
 
 def report_status(data):
-    """Durumu API'ye gönderir; panel buradan okur.
-    Cevapta "remove": true varsa panelden kaldır denmiştir: servis kendini kaldırır."""
-    global last_contact
+    """Durumu API'ye gönderir; panel buradan okur."""
     if machine is None:
         return
     request = urllib.request.Request(
@@ -1172,190 +1157,10 @@ def report_status(data):
         method="POST"
     )
     try:
-        with urllib.request.urlopen(request, timeout=3, context=API_SSL) as response:
-            answer = json.loads(response.read().decode("utf-8") or "{}")
-    except (OSError, ValueError):
-        return   # API'ye ulaşılamıyorsa bu zaten sync_from_api() tarafından loglanıyor
-    last_contact = now_text()
-    if answer.get("remove"):
-        report_logs()   # kaldırılmadan önceki son loglar da panele gitsin
-        remove_from_panel()
-
-
-# ---------------- Kaldırma ve tepsi ikonu ----------------
-# Servis makineden üç yolla kaldırılır, sonuç aynı: Inno Setup'ın kaldırıcısı (unins000.exe) servisi durdurur,
-# Windows'tan kaydını siler, tepsi ikonunu kapatır ve C:\Program Files\SuperBackup klasörünü tamamen siler.
-# - Panelden (çöp kutusu): durum gönderilirken cevapta "remove": true gelir -> remove_from_panel()
-# - Tepsi ikonu › Remove: tepsi programı kodu bu servise yollar (named pipe) -> remove_with_code(kod, "tray")
-# - Ayarlar › Uygulamalar › Uninstall: kaldırıcı kodu kendisi sorar ve sunucuya kendisi sorar (setup betiğinde)
-# Önce sunucuya haber verilir (loga, olaylara ve hesabın e-postasına düşer), sonra kaldırıcı çalışır.
-# Servis SYSTEM hesabıyla çalıştığı için tepsiden kaldırmada yönetici izni sorulmaz: yetki kaldırma kodunun kendisi.
-PIPE_NAME = r"\\.\pipe\superbackup"   # tepsi programı servise buradan sorar (About bilgileri, Remove)
-removing = False                      # kaldırma başladı mı? (iki kere başlamasın)
-last_contact = None                   # sunucuyla en son ne zaman konuşuldu (About penceresinde görünür)
-info_cache = {"at": 0, "data": None}  # sunucudan alınan makine bilgisi (ad, hesap, kurulma zamanı); 60 saniye saklanır
-
-
-def api_call(path, body=None, timeout=10):
-    """Servisin kimliğiyle API'ye istek (body varsa POST, yoksa GET); (durum kodu, cevap, başlıklar) döndürür.
-    Ağ hatasında OSError fırlatır."""
-    data = json.dumps(body).encode("utf-8") if body is not None else None
-    request = urllib.request.Request(API_URL + path, data=data, headers=machine_headers(),
-                                     method="POST" if body is not None else "GET")
-    try:
-        with urllib.request.urlopen(request, timeout=timeout, context=API_SSL) as response:
-            return response.status, json.loads(response.read().decode("utf-8") or "{}"), response.headers
-    except urllib.error.HTTPError as error:
-        try:
-            answer = json.loads(error.read().decode("utf-8") or "{}")
-        except ValueError:
-            answer = {}
-        return error.code, answer, error.headers
-
-
-def start_uninstall(delay=0):
-    """Inno Setup'ın kaldırıcısını sessizce başlatır (/REMOVED: sunucu zaten onayladı, kod sorma).
-    Kaldırıcı bu servisi durdurur; ayrı bir süreç olarak çalışsın diye servisten bağımsız başlatılır."""
-    global removing
-    removing = True
-    try:
-        # Kaldırıcı bu dosyayı görünce kod sormaz (sunucu zaten onayladı). Program Files'a sadece SYSTEM ve
-        # yöneticiler yazabildiği için başkası bu dosyayı koyup kodsuz kaldıramaz.
-        with open(os.path.join(BASE_DIR, "removed.flag"), "w", encoding="utf-8") as f:
-            f.write(now_text())
-    except OSError:
-        pass
-    uninstallers = sorted(f for f in os.listdir(BASE_DIR) if f.lower().startswith("unins") and f.lower().endswith(".exe"))
-    if not uninstallers:
-        log.error("log.uninstaller_missing")
-        return
-    command = [os.path.join(BASE_DIR, uninstallers[-1]), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/REMOVED"]
-
-    def run():
-        time.sleep(delay)
-        flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
-        try:
-            subprocess.Popen(command, creationflags=flags | subprocess.CREATE_BREAKAWAY_FROM_JOB, close_fds=True)
-        except OSError:
-            subprocess.Popen(command, creationflags=flags, close_fds=True)
-
-    threading.Thread(target=run, daemon=True).start()
-
-
-def remove_from_panel():
-    """Panelden kaldır dendi: sunucuya haber ver, sonra kendini kaldır.
-    Sunucuya ulaşılamazsa bir sonraki durumda tekrar denenir."""
-    if removing:
-        return
-    try:
-        status, _, _ = api_call("/machine/remove", {"via": "panel"})
-    except (OSError, ValueError):
-        return
-    if status == 200:
-        log.info("log.removing_self")
-        start_uninstall()
-
-
-def remove_with_code(code, via, uninstall=True):
-    """Tepsiden Remove: kod bu makinenin kaldırma koduysa sunucuya haber verir ve kaldırmayı başlatır.
-    via "apps": Ayarlar › Uygulamalar › Uninstall'dan açılan pencere; kaldırıcı zaten çalışıyor (uninstall=False).
-    Tepsiye cevap: {"ok": true} ya da {"error": "unreachable" | "blocked" | "invalid_code" | "setup_code" |
-    "other_machine_code" | "rejected", "left": kalan deneme, "retry_after": saniye}.
-    Makine artık hiçbir hesaba bağlı değilse (sunucu tanımıyor) kod gerekmeden kaldırılır."""
-    if removing:
-        return {"ok": True}
-    finish = (lambda: start_uninstall(2)) if uninstall else (lambda: None)
-    if machine is None:
-        finish()
-        return {"ok": True, "unlinked": True}
-    try:
-        status, answer, headers = api_call("/machine/remove/check", {"code": code})
-        if status == 401:
-            finish()
-            return {"ok": True, "unlinked": True}
-        if status == 429:
-            return {"error": "blocked", "retry_after": int(headers.get("Retry-After") or 600)}
-        if status != 200:
-            left = headers.get("X-Attempts-Left")
-            return {"error": answer.get("detail") or "invalid_code", "left": int(left) if left else None}
-        status, _, _ = api_call("/machine/remove", {"code": code, "via": via})
-    except (OSError, ValueError):
-        return {"error": "unreachable"}
-    if status != 200:
-        return {"error": "rejected"}
-    finish()   # tepsi cevabı alıp "kaldırıldı" yazabilsin diye 2 saniye sonra
-    return {"ok": True}
-
-
-def about():
-    """Tepsideki About penceresinin bilgileri."""
-    if machine is not None and time.time() - info_cache["at"] > 60:
-        try:
-            status, answer, _ = api_call("/machine/info", timeout=5)
-            if status == 200:
-                info_cache["data"] = answer
-                info_cache["at"] = time.time()
-        except (OSError, ValueError):
+        with urllib.request.urlopen(request, timeout=3, context=API_SSL):
             pass
-    info = info_cache["data"] or {}
-    return {"version": VERSION, "service": "removing" if removing else "running", "server": API_URL,
-            "account": info.get("account"), "name": info.get("name") or socket.gethostname(),
-            "installed": info.get("created_at"), "linked": machine is not None,
-            "last_contact": last_contact}
-
-
-def pipe_server():
-    """Ayrı thread: tepsi programının isteklerini dinler. Her istek tek bir JSON: {"cmd": "about"} ya da
-    {"cmd": "remove", "code": "...", "via": "tray" | "apps"}. Bilgisayara giriş yapmış her kullanıcı bağlanabilir."""
-    import win32file
-    import win32pipe
-    import win32security
-    security = win32security.SECURITY_ATTRIBUTES()
-    # SY: SYSTEM, BA: yöneticiler (tam yetki); AU: giriş yapmış kullanıcılar (okuma + yazma)
-    security.SECURITY_DESCRIPTOR = win32security.ConvertStringSecurityDescriptorToSecurityDescriptor(
-        "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)", win32security.SDDL_REVISION_1)
-    while not stopping.is_set():
-        try:
-            pipe = win32pipe.CreateNamedPipe(
-                PIPE_NAME, win32pipe.PIPE_ACCESS_DUPLEX,
-                win32pipe.PIPE_TYPE_MESSAGE | win32pipe.PIPE_READMODE_MESSAGE | win32pipe.PIPE_WAIT,
-                win32pipe.PIPE_UNLIMITED_INSTANCES, 65536, 65536, 0, security)
-        except Exception:
-            log.exception("log.pipe_failed")
-            time.sleep(5)
-            continue
-        try:
-            win32pipe.ConnectNamedPipe(pipe, None)
-            _, data = win32file.ReadFile(pipe, 65536)
-            request = json.loads(data.decode("utf-8"))
-            if request.get("cmd") == "remove":
-                apps = request.get("via") == "apps"   # Uygulamalar listesi: kaldırıcı zaten çalışıyor
-                answer = remove_with_code(str(request.get("code") or ""), "apps" if apps else "tray", uninstall=not apps)
-            else:
-                answer = about()
-            win32file.WriteFile(pipe, json.dumps(answer).encode("utf-8"))
-            win32file.FlushFileBuffers(pipe)
-        except Exception:
-            pass   # tepsi bağlantıyı yarıda kesti: bir sonrakini bekle
-        finally:
-            try:
-                win32pipe.DisconnectNamedPipe(pipe)
-            except Exception:
-                pass
-            win32file.CloseHandle(pipe)
-
-
-def system_name():
-    """İşletim sisteminin adı (kurulumda sunucuya gider, e-postada görünür): örn. "Windows 11 Pro" """
-    try:
-        import winreg
-        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion") as key:
-            name = winreg.QueryValueEx(key, "ProductName")[0]
-            build = int(winreg.QueryValueEx(key, "CurrentBuildNumber")[0])
-        # Windows 11 kayıt defterinde hâlâ "Windows 10" yazar; 22000 ve sonrası Windows 11
-        return name.replace("Windows 10", "Windows 11") if build >= 22000 else name
     except (OSError, ValueError):
-        return platform.platform()
+        pass   # API'ye ulaşılamıyorsa bu zaten sync_from_api() tarafından loglanıyor
 
 
 def load_history():
@@ -1388,11 +1193,9 @@ def write_history():
 
 
 class BackupService(win32serviceutil.ServiceFramework):
-    # Windows'ta Hizmetler (services.msc) ekranında görünen ad ve açıklama
-    _svc_name_ = "superbackup-service"
-    _svc_display_name_ = "SuperBackup Service"
-    _svc_description_ = ("Backs up folders on this computer to the destinations set in the company's SuperBackup "
-                         "panel. To remove it, use the SuperBackup tray icon (Remove) with a removal code.")
+    _svc_name_ = "BackupService"
+    _svc_display_name_ = "Yedekleme Servisi"
+    _svc_description_ = "Yedekleme projesinin servisi"
 
     def __init__(self, args):
         super().__init__(args)
@@ -1412,7 +1215,6 @@ class BackupService(win32serviceutil.ServiceFramework):
         load_history()
         pool = ThreadPoolExecutor(WORKERS)
         threading.Thread(target=restore_loop, daemon=True).start()   # geri yükleme istekleri
-        threading.Thread(target=pipe_server, daemon=True).start()    # tepsi ikonunun istekleri (About, Remove)
 
         try:
             while True:

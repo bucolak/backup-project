@@ -23,12 +23,10 @@ from types import SimpleNamespace
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import signal
-import subprocess
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 TARGETS_DIR = os.path.join(BASE_DIR, "targets")   # her hedef türü burada kendi klasöründe: local/, pcloud/, gdrive/ ...
-VERSION = "1.0.0"   # servisin sürümü (kurulumda sunucuya gider; panelde ve e-postada görünür)
 MACHINE_PATH = os.path.join(BASE_DIR, "machine.json")   # API'nin verdiği kimlik: id + gizli anahtar
 ENROLL_PATH = os.path.join(BASE_DIR, "enroll.json")   # kurulumun yazdığı kurulum kodu: {"code"}; kayıttan sonra silinir
 
@@ -163,7 +161,7 @@ class DailyJsonHandler(logging.Handler):
         super().close()
 
 
-_logger = logging.getLogger("SuperBackup")
+_logger = logging.getLogger("BackupService")
 _logger.setLevel(logging.INFO)
 _logger.propagate = False
 
@@ -319,8 +317,7 @@ def register_machine():
 
     request = urllib.request.Request(
         API_URL + "/machines/enroll",
-        data=json.dumps({"code": code, "hostname": socket.gethostname(), "system": system_name(),
-                         "version": VERSION}).encode("utf-8"),
+        data=json.dumps({"code": code, "hostname": socket.gethostname()}).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST"
     )
@@ -360,16 +357,6 @@ def sync_from_api():
     try:
         with urllib.request.urlopen(request, timeout=5, context=API_SSL) as response:
             api_jobs = json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as error:
-        if not api_error:
-            if error.code == 401:
-                # Sunucu bu kimliği tanımıyor (makine silinmiş ya da sunucunun veritabanı sıfırlanmış):
-                # panelden yeni kurulum kodu alıp kurulum yeniden çalıştırılmalı. O zamana kadar mevcut işlerle devam.
-                log.error("log.machine_unknown")
-            else:
-                log.error("log.api_unreachable", error=error_info(error))
-            api_error = True
-        return
     except (OSError, ValueError) as error:
         if not api_error:
             log.error("log.api_unreachable", error=error_info(error))
@@ -1152,8 +1139,7 @@ def restore_loop():
 
 
 def report_status(data):
-    """Durumu API'ye gönderir; panel buradan okur.
-    Cevapta "remove": true varsa panelden kaldır denmiştir: servis kendini kaldırır."""
+    """Durumu API'ye gönderir; panel buradan okur."""
     if machine is None:
         return
     request = urllib.request.Request(
@@ -1163,151 +1149,10 @@ def report_status(data):
         method="POST"
     )
     try:
-        with urllib.request.urlopen(request, timeout=3, context=API_SSL) as response:
-            answer = json.loads(response.read().decode("utf-8") or "{}")
+        with urllib.request.urlopen(request, timeout=3, context=API_SSL):
+            pass
     except (OSError, ValueError):
-        return   # API'ye ulaşılamıyorsa bu zaten sync_from_api() tarafından loglanıyor
-    if answer.get("remove"):
-        report_logs()   # kaldırılmadan önceki son loglar da panele gitsin
-        remove_from_panel()
-
-
-# ---------------- Kaldırma ----------------
-# Servis makineden üç yolla kaldırılır, sonuç aynı: servis durur, systemd kaydı, /opt/superbackup klasörü ve
-# superbackup-service komutu silinir; makinede hiçbir şey kalmaz. Buluttaki yedeklere dokunulmaz.
-# - Panelden (çöp kutusu): durum gönderilirken cevapta "remove": true gelir -> remove_from_panel()
-# - Komutla: sudo superbackup-service remove KOD (panelden alınan kaldırma kodu) -> command_remove()
-# Önce sunucuya haber verilir (loga, olaylara ve hesabın e-postasına düşer), sonra dosyalar silinir.
-SERVICE_NAME = "superbackup-service"
-UNIT_PATH = "/etc/systemd/system/%s.service" % SERVICE_NAME
-COMMAND_PATH = "/usr/local/bin/%s" % SERVICE_NAME
-removing = False   # kaldırma başladı mı? (iki kere başlamasın)
-
-
-def uninstall_script():
-    """Makineden her şeyi silen kabuk komutları (servisi durdur, systemd kaydını, klasörü ve komutu sil)."""
-    return ("systemctl stop {svc}; systemctl disable {svc}; rm -f {unit}; systemctl daemon-reload; "
-            "systemctl reset-failed {svc}; rm -rf {dir}; rm -f {cmd}").format(
-        svc=SERVICE_NAME, unit=UNIT_PATH, dir=BASE_DIR, cmd=COMMAND_PATH)
-
-
-def api_call(path, body, timeout=10):
-    """Servisin kimliğiyle API'ye POST; (durum kodu, cevap) döndürür. Ağ hatasında OSError fırlatır."""
-    request = urllib.request.Request(API_URL + path, data=json.dumps(body).encode("utf-8"),
-                                     headers=machine_headers(), method="POST")
-    try:
-        with urllib.request.urlopen(request, timeout=timeout, context=API_SSL) as response:
-            return response.status, json.loads(response.read().decode("utf-8") or "{}"), response.headers
-    except urllib.error.HTTPError as error:
-        try:
-            answer = json.loads(error.read().decode("utf-8") or "{}")
-        except ValueError:
-            answer = {}
-        return error.code, answer, error.headers
-
-
-def remove_from_panel():
-    """Panelden kaldır dendi: sunucuya haber ver, sonra kendini kaldır.
-    Servisin kendisi systemd'nin içinde çalıştığı için silme işi ayrı bir geçici systemd birimine (systemd-run)
-    verilir: o birim servisi durdurur ve dosyaları siler. Sunucuya ulaşılamazsa bir sonraki durumda tekrar denenir."""
-    global removing
-    if removing:
-        return
-    try:
-        status, _, _ = api_call("/machine/remove", {"via": "panel"})
-    except (OSError, ValueError):
-        return
-    if status != 200:
-        return
-    removing = True
-    log.info("log.removing_self")
-    subprocess.Popen(["systemd-run", "--quiet", "--collect", "--unit=%s-uninstall" % SERVICE_NAME,
-                      "/bin/sh", "-c", uninstall_script()])
-
-
-def command_remove(code):
-    """sudo superbackup-service remove KOD: kod sunucuda kontrol edilir; bu makinenin kaldırma koduysa
-    sunucuya haber verilir ve her şey silinir. Makine artık hiçbir hesaba bağlı değilse (kaldırılmış, panelden
-    silinmiş ya da sunucu sıfırlanmış) kod gerekmeden silinir."""
-    global machine
-    if os.geteuid() != 0:
-        return fail("Run it as root: sudo %s remove CODE" % SERVICE_NAME)
-    try:
-        with open(MACHINE_PATH, encoding="utf-8") as f:
-            machine = json.load(f)
-    except (OSError, ValueError):
-        machine = None
-
-    if machine is not None:
-        if not code:
-            return fail("A removal code is needed. Get one in the panel: Settings > Machines > Get removal code.")
-        print("Checking removal code... ", end="", flush=True)
-        try:
-            status, answer, headers = api_call("/machine/remove/check", {"code": code})
-        except (OSError, ValueError) as error:
-            print("failed")
-            return fail("Cannot reach the server (%s). Nothing was removed." % error)
-        if status == 401:
-            print("this machine is not linked to an account anymore")
-            machine = None
-        elif status == 429:
-            print("too many wrong codes")
-            minutes = max(1, int(headers.get("Retry-After", "600")) // 60)
-            return fail("Try again in %d minutes. Nothing was removed." % minutes)
-        elif status != 200:
-            print("wrong code")
-            detail = answer.get("detail")
-            reason = {"setup_code": "This is a setup code. Get a removal code for this machine in the panel.",
-                      "other_machine_code": "This removal code belongs to another machine."}.get(
-                detail, "The code is wrong or has expired. Get a new removal code in the panel.")
-            left = headers.get("X-Attempts-Left")
-            return fail(reason + (" Attempts left: %s." % left if left else "") + " Nothing was removed.")
-        else:
-            print("ok (%s)" % answer.get("name", ""))
-            try:
-                status, _, _ = api_call("/machine/remove", {"code": code, "via": "command"})
-            except (OSError, ValueError) as error:
-                return fail("Cannot reach the server (%s). Nothing was removed." % error)
-            if status != 200:
-                return fail("The server did not accept the removal (%d). Nothing was removed." % status)
-    else:
-        print("This machine is not linked to an account.")
-
-    print("Stopping the service and deleting %s ... " % BASE_DIR, end="", flush=True)
-    subprocess.run(["/bin/sh", "-c", uninstall_script()], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    print("done")
-    if machine is not None:
-        print("SuperBackup was removed. The panel and the account e-mail were notified.")
-    else:
-        print("SuperBackup was removed.")
-    return 0
-
-
-def fail(message):
-    print("Error: " + message, file=sys.stderr)
-    return 1
-
-
-def command(args):
-    """superbackup-service komutu (install.sh /usr/local/bin'e koyar): şimdilik sadece "remove KOD"."""
-    if len(args) >= 1 and args[0] == "remove":
-        return command_remove(args[1] if len(args) > 1 else "")
-    print("Usage: sudo %s remove CODE" % SERVICE_NAME)
-    print("Removes SuperBackup from this machine. Get the removal code in the panel: "
-          "Settings > Machines > Get removal code.")
-    return 0 if args[:1] in (["help"], ["--help"], ["-h"]) else 1
-
-
-def system_name():
-    """İşletim sisteminin adı (kurulumda sunucuya gider, e-postada görünür): örn. "Ubuntu 24.04.1 LTS" """
-    try:
-        with open("/etc/os-release", encoding="utf-8") as f:
-            for line in f:
-                if line.startswith("PRETTY_NAME="):
-                    return line.split("=", 1)[1].strip().strip('"')
-    except OSError:
-        pass
-    return platform.platform()
+        pass   # API'ye ulaşılamıyorsa bu zaten sync_from_api() tarafından loglanıyor
 
 
 def load_history():
@@ -1484,9 +1329,6 @@ def run():
 
 
 if __name__ == "__main__":
-    # "service.py command ..." : superbackup-service komutu (örn. remove KOD). Argümansız: servisin kendisi (systemd)
-    if sys.argv[1:2] == ["command"]:
-        sys.exit(command(sys.argv[2:]))
     signal.signal(signal.SIGTERM, handle_stop)
     signal.signal(signal.SIGINT, handle_stop)
     run()
