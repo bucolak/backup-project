@@ -1,9 +1,6 @@
-import os
-import sys
+from datetime import datetime, timedelta
 
-from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
-from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
 
@@ -12,15 +9,6 @@ FOLDER_MIME = "application/vnd.google-apps.folder"
 
 
 # Hatalar cümle değil kod + değer taşır (servis bunları API'ye böyle gönderir; cümleyi dil dosyası kurar)
-class TokenError(RuntimeError):
-    """Token yok ya da geçersiz: servis klasöründe bir kere 'python targets/gdrive/drive_storage.py' çalıştırılmalı."""
-    code = "target.gdrive.token_invalid"
-
-    def __init__(self):
-        super().__init__(self.code)
-        self.params = {}
-
-
 class InvalidPathError(ValueError):
     code = "target.gdrive.invalid_path"
 
@@ -29,25 +17,20 @@ class InvalidPathError(ValueError):
         self.params = {"path": path}
 
 
-def get_credentials(token_file="token.json", credentials_file="credentials.json", interactive=False):
-    creds = None
-    if os.path.exists(token_file):
-        creds = Credentials.from_authorized_user_file(token_file, SCOPES)
+def make_credentials(get_token):
+    """Drive'ın erişimi: sunucudan gelen 1 saatlik anahtar (diske yazılmaz).
+    get_token(fresh) -> {"access_token", "expires_in"}; süresi dolunca Google kütüphanesi yenisini buradan ister."""
+    def expiry(token):
+        # Google kütüphanesi saat dilimi olmayan UTC zamanı bekler
+        return datetime.utcnow() + timedelta(seconds=int(token.get("expires_in", 3600)))
 
-    if not creds or not creds.valid:
-        if creds and creds.expired and creds.refresh_token:
-            creds.refresh(Request())
-        elif interactive:
-            # Sadece elle çalıştırılınca (python targets/gdrive/drive_storage.py): tarayıcıda Google hesabıyla izin verilir
-            flow = InstalledAppFlow.from_client_secrets_file(credentials_file, SCOPES)
-            creds = flow.run_local_server(port=0)
-        else:
-            # Servis tarayıcı açamaz: token yoksa ya da geçersizse hata ver
-            raise TokenError()
-        with open(token_file, "w", encoding="utf-8") as f:
-            f.write(creds.to_json())
+    def refresh_handler(request, scopes):
+        token = get_token(True)
+        return token["access_token"], expiry(token)
 
-    return creds
+    token = get_token(False)
+    return Credentials(token=token["access_token"], expiry=expiry(token), scopes=SCOPES,
+                       refresh_handler=refresh_handler)
 
 
 def escape(name):
@@ -55,8 +38,8 @@ def escape(name):
 
 
 class DriveStorage:
-    def __init__(self, root_name, token_file="token.json", credentials_file="credentials.json"):
-        self.service = build("drive", "v3", credentials=get_credentials(token_file, credentials_file))
+    def __init__(self, root_name, get_token):
+        self.service = build("drive", "v3", credentials=make_credentials(get_token))
         self.root_id = self.get_or_create_folder(root_name, "root")
 
     def find(self, name, parent_id, mime=None):
@@ -96,12 +79,3 @@ class DriveStorage:
                                                fields="id, md5Checksum").execute()
         body = {"name": file_name, "parents": [parent_id]}
         return self.service.files().create(body=body, media_body=media, fields="id, md5Checksum").execute()
-
-
-if __name__ == "__main__":
-    # Bir kez elle çalıştırılır: tarayıcıda Google hesabıyla izin verilir, token.json servis klasörüne yazılır
-    # (bu dosya servis klasörünün targets/gdrive/ klasöründe; servis token'ı servis klasöründe arar)
-    folder = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
-    get_credentials(os.path.join(folder, "token.json"), os.path.join(folder, "credentials.json"), interactive=True)
-    print("token.json oluşturuldu:", folder)
-    sys.exit(0)

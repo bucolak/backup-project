@@ -1,11 +1,14 @@
 {
   "local": {
-    "local_path": true
+    "local_path": true,
+    "cloud": false
   },
   "pcloud": {
-    "local_path": false
+    "local_path": false,
+    "cloud": true
   },
   "gdrive": {
-    "local_path": false
+    "local_path": false,
+    "cloud": true
   }
 }

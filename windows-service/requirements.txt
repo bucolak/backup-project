@@ -2,8 +2,10 @@ pywin32
 requests
 requests-toolbelt
 google-auth
-google-auth-oauthlib
 google-api-python-client
 pyinstaller
 pystray
 pillow
+nuitka
+ordered-set
+zstandard

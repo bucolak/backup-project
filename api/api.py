@@ -5,11 +5,10 @@ import json
 import logging
 import os
 import re
-import io
 import secrets
-import tarfile
 import threading
 import time
+import urllib.parse
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -17,14 +16,14 @@ from typing import Optional
 
 import requests
 from fastapi import Body, Cookie, Depends, FastAPI, Header, HTTPException, Request, Response
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import Text, cast, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from starlette.background import BackgroundTask
 
 # Veritabanı bağlantısı ve tablolar models.py'de (SQLAlchemy)
-from models import (Account, AuthCode, EnrollCode, Event, Job, JobChannel, JobHealth, Log, LoginSession, Machine,
+from models import (Account, AuthCode, CloudAccount, EnrollCode, Event, Job, JobChannel, JobHealth, Log, LoginSession, Machine,
                     MachineStatus, Problem, RestoreRequest, Run, Session, TrustedDevice)
 
 LOG_RETENTION_DAYS = 30   # API'de kaç günlük log tutulacak
@@ -34,9 +33,10 @@ PASSWORD_ITERATIONS = 600_000   # şifre hash'i kaç tur hesaplanır: tahmin den
 PASSWORD_MIN_LENGTH = 8         # yeni şifre en az kaç karakter olmalı (create_account.py de kullanır)
 LANG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lang")
 ROOT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
-LINUX_SERVICE_DIR = os.path.join(ROOT_DIR, "linux-service")   # Linux kurulumunun indirdiği servis dosyaları
-DOWNLOADS_DIR = os.path.join(ROOT_DIR, "downloads")           # Windows kurulum dosyası (Git'te değil, elle konur)
+LINUX_SERVICE_DIR = os.path.join(ROOT_DIR, "linux-service")   # Linux kurulum betiği (install.sh)
+DOWNLOADS_DIR = os.path.join(ROOT_DIR, "downloads")           # derlenmiş kurulum dosyaları (Git'te değil, elle konur)
 WINDOWS_SETUP = "superbackup-setup.exe"
+LINUX_PACKAGE = "superbackup-linux.tar.gz"
 
 
 # ---------------- Diller ----------------
@@ -180,22 +180,14 @@ def linux_install_script(request: Request):
                              media_type="text/x-shellscript")
 
 
-@app.get("/downloads/linux-service.tar.gz")
+@app.get("/downloads/superbackup-linux.tar.gz")
 def linux_service_files():
-    # Linux servisinin dosyaları (install.sh indirir): service.py, requirements.txt ve targets/ altındaki .py dosyaları.
-    # Makineye özel dosyalar (machine.json, config.json, token'lar, loglar) gönderilmez.
-    buffer = io.BytesIO()
-    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
-        for name in ("service.py", "requirements.txt"):
-            archive.add(os.path.join(LINUX_SERVICE_DIR, name), arcname=name)
-        targets = os.path.join(LINUX_SERVICE_DIR, "targets")
-        for folder, _, files in os.walk(targets):
-            for name in sorted(files):
-                if name.endswith(".py"):
-                    path = os.path.join(folder, name)
-                    archive.add(path, arcname=os.path.relpath(path, LINUX_SERVICE_DIR))
-    return Response(buffer.getvalue(), media_type="application/gzip",
-                    headers={"Content-Disposition": 'attachment; filename="linux-service.tar.gz"'})
+    # Linux servisi (install.sh indirir): derlenmiş program. linux-service\build-linux.bat ile derlenip sunucuda
+    # downloads/ klasörüne konur (Windows kurulum dosyası gibi). Kaynak kod makinelere gönderilmez.
+    path = os.path.join(DOWNLOADS_DIR, LINUX_PACKAGE)
+    if not os.path.exists(path):
+        raise HTTPException(404, "setup_not_available")
+    return FileResponse(path, filename=LINUX_PACKAGE, media_type="application/gzip")
 
 
 @app.get("/downloads/" + WINDOWS_SETUP)
@@ -852,7 +844,8 @@ def machine_dict(m):
     return {"id": m.id, "name": m.name, "created_at": m.created_at, "state": m.state,
             "removal_requested_at": m.removal_requested_at, "removal_warned_at": m.removal_warned_at,
             "removed_at": m.removed_at,
-            "removed_via": m.removed_via, "removed_by": m.removed_by, "system": m.system, "version": m.version}
+            "removed_via": m.removed_via, "removed_by": m.removed_by, "system": m.system, "version": m.version,
+            "service_state": m.service_state, "service_state_at": m.service_state_at}
 
 
 @app.get("/machines")
@@ -896,6 +889,118 @@ def rename_machine(machine_id: str, body: dict = Body(), account_id: int = Depen
     return {"id": machine_id, "name": name}
 
 
+# ---------------- Servisin durumu (İş 2) ----------------
+# Servis haber vererek durur ya da başlar; panel makinenin durumunu buradan bilir:
+# - Running: servis çalışıyor (5 saniyede bir durum gönderiyor)
+# - Stopped: biri servisi durdurdu (Hizmetler, systemctl stop ...). 2 dakika içinde tekrar başlamazsa sorun açılır
+#   ve bildirim gider (güncellemede servis birkaç saniye durur: o yüzden 2 dakika beklenir); başlayınca kapanır.
+# - Shutdown: bilgisayar kapandı (normal; sorun açılmaz)
+# - Unreachable: servis haber vermeden 15 dakikadır susuyor (elektrik kesildi, internet gitti, makine çöktü...)
+# Ayrıca servis şunları bildirir: beklenmedik şekilde sonlandırıldı (öldürüldü / çöktü), dosyaları silindi ya da
+# değiştirildi, zorla kaldırıldı (kaldırma kodu olmadan Windows'tan / systemd'den silindi).
+# Makinenin işlerinde kanal varsa bildirim kanallara, yoksa hesabın e-postasına gider.
+MACHINE_PROBLEMS = ("offline", "stopped", "files_changed")   # makinenin kendisiyle ilgili sorunlar
+STOPPED_NOTIFY_AFTER = timedelta(minutes=2)   # durdurulan servis bu kadar sürede başlamazsa bildirim
+SILENT_AFTER = timedelta(minutes=15)          # haber vermeden bu kadar susan makine "ulaşılamıyor"
+
+
+@app.post("/machine/stopping")
+def service_stopping(body: dict = Body(), machine_id: str = Depends(require_machine)):
+    # Servis durmadan hemen önce: Body {"reason": "stop" | "shutdown"}
+    reason = body.get("reason")
+    if reason not in ("stop", "shutdown"):
+        raise HTTPException(400, "invalid_reason")
+    with Session() as db, db.begin():
+        machine = db.get(Machine, machine_id)
+        machine.service_state = "stopped" if reason == "stop" else "shutdown"
+        machine.service_state_at = datetime.now().isoformat(timespec="seconds")
+        add_event_log(db, machine_id, machine.account_id, "log.service_stopped_" + reason, {"name": machine.name})
+        if reason == "stop":
+            add_event(db, machine.account_id, machine_id, "service_stopped")
+    return {"saved": True}
+
+
+@app.post("/machine/started")
+def service_started(body: dict = Body(), machine_id: str = Depends(require_machine)):
+    # Servis başlarken: Body {"unexpected": true/false, "files_ok": true/false}
+    # unexpected: önceki çalışma düzgün kapanmadan bitti (öldürüldü, çöktü ya da elektrik kesildi)
+    with Session() as db, db.begin():
+        machine = db.get(Machine, machine_id)
+        mark_running(db, machine)
+        # Dosyalarla ilgili sorun servis yeniden başlayınca kapanır (yeniden kurulmuş / onarılmış olabilir)
+        close_problem(db, machine.account_id, machine_id, machine.name, "files_changed", 0, "", [])
+        if body.get("unexpected"):
+            add_event_log(db, machine_id, machine.account_id, "log.service_killed", {"name": machine.name})
+            add_event(db, machine.account_id, machine_id, "service_killed")
+            notify(db, machine.account_id, machine_id, machine.name, "killed", [], to_account=True)
+    return {"saved": True}
+
+
+def mark_running(db, machine):
+    # Servis tekrar haber verdi: durdurulmuşsa "başladı" (sorun açıldıysa kapanır, "düzeldi" bildirimi gider)
+    if machine.service_state == "running":
+        return
+    was_stopped = machine.service_state == "stopped"
+    machine.service_state = "running"
+    machine.service_state_at = datetime.now().isoformat(timespec="seconds")
+    if was_stopped:
+        add_event_log(db, machine.id, machine.account_id, "log.service_started_again", {"name": machine.name})
+        add_event(db, machine.account_id, machine.id, "service_started")
+        close_problem(db, machine.account_id, machine.id, machine.name, "stopped", 0, "", [])
+
+
+@app.post("/machine/files-changed")
+def files_changed(body: dict = Body(), machine_id: str = Depends(require_machine)):
+    # Servis kendi klasöründe silinen ya da değiştirilen dosya gördü: Body {"deleted": [...], "changed": [...]}
+    deleted = [str(p) for p in body.get("deleted") or []][:50]
+    changed = [str(p) for p in body.get("changed") or []][:50]
+    if not deleted and not changed:
+        return {"saved": False}
+    with Session() as db, db.begin():
+        machine = db.get(Machine, machine_id)
+        params = {"deleted": len(deleted), "changed": len(changed)}
+        add_event_log(db, machine_id, machine.account_id, "log.files_changed",
+                      {"name": machine.name, "files": ", ".join(deleted + changed)})
+        rows = [("mail.row.deleted_files", "\n".join(deleted), True)] if deleted else []
+        rows += [("mail.row.changed_files", "\n".join(changed), True)] if changed else []
+        open_problem(db, machine.account_id, machine_id, machine.name, "files_changed", 0, "", rows, params,
+                     to_account=True)
+    return {"saved": True}
+
+
+@app.post("/machine/force-removed")
+def force_removed(machine_id: str = Depends(require_machine)):
+    # Servis Windows'tan / systemd'den kaldırma kodu olmadan silindi (sc delete, servis dosyasını silmek...).
+    # Servis bunu fark edince haber verir ve kendi dosyalarını siler. Sunucuda makine "removed" olur
+    # (nasıl: zorla), kimliği artık kabul edilmez.
+    with Session() as db, db.begin():
+        machine = db.get(Machine, machine_id)
+        finish_removal(db, machine, "forced", None)
+    return {"removed": True}
+
+
+def check_service_states():
+    # Durdurulmuş ve 2 dakikadır başlamamış servis: sorun açılır, bildirim gider.
+    # Haber vermeden 15 dakikadır susan makine: "ulaşılamıyor" sorunu açılır, bildirim gider.
+    # (Durdurulan ya da kapanan makine haber verdiği için ulaşılamıyor sayılmaz.)
+    now = datetime.now()
+    with Session() as db, db.begin():
+        rows = db.execute(select(Machine, MachineStatus).join(MachineStatus, MachineStatus.machine_id == Machine.id)
+                          .where(Machine.account_id.is_not(None), Machine.state.in_(LIVE_STATES))).all()
+        for machine, status in rows:
+            last_seen = datetime.fromisoformat(status.updated_at)
+            if machine.service_state == "stopped":
+                since = datetime.fromisoformat(machine.service_state_at or status.updated_at)
+                if now - since >= STOPPED_NOTIFY_AFTER:
+                    open_problem(db, machine.account_id, machine.id, machine.name, "stopped", 0, "",
+                                 [("mail.row.stopped_at", {"date": since}, False)],
+                                 {"since": since.isoformat(timespec="minutes")}, to_account=True)
+            elif machine.service_state == "running" and now - last_seen >= SILENT_AFTER:
+                open_problem(db, machine.account_id, machine.id, machine.name, "offline", 0, "",
+                             [("mail.row.last_seen", {"date": last_seen}, False)],
+                             {"last_seen": last_seen.isoformat(timespec="minutes")}, to_account=True)
+
+
 # ---------------- Makineyi kaldırmak ----------------
 # Üç yol, sonuç aynı (servis ve bütün dosyaları makineden silinir, makine "removed" olur):
 # - Panelde çöp kutusu: makine "removal_pending" olur. Servis 5 saniyede bir durum gönderirken cevapta
@@ -911,7 +1016,7 @@ REMOVE_FAIL_WINDOW = timedelta(minutes=10)
 REMOVE_BLOCK = timedelta(minutes=10)       # -> 10 dakika kod denenemez
 REMOVE_FAILS = {}                          # makine id'si -> yanlış denemelerin zamanları (hafızada)
 REMOVE_BLOCKED = {}                        # makine id'si -> engelin biteceği zaman (hafızada)
-REMOVED_VIA = ("panel", "tray", "apps", "command")
+REMOVED_VIA = ("panel", "tray", "apps", "command")   # "forced": servis kodsuz silindi (/machine/force-removed)
 
 
 def via_value(via, by=None):
@@ -1034,8 +1139,9 @@ def finish_removal(db, machine, via, by):
         return
     # İşlerin kanallarına bildirim: işler silinmeden önce (hangi kanallara gideceği işlerden bulunuyor)
     rows = [("mail.row.removed_via", {"text": "removed_via." + via, "params": {"user": by or ""}}, False)]
-    notify(db, account_id, machine.id, name, "removed", rows)
-    email_account(db, account_id, machine.id, name, "removed", rows)
+    kind = "force_removed" if via == "forced" else "removed"   # zorla: "kod olmadan silindi" uyarısı
+    notify(db, account_id, machine.id, name, kind, rows)
+    email_account(db, account_id, machine.id, name, kind, rows)
     db.execute(delete(Job).where(Job.machine_id == machine.id))
     db.execute(delete(Problem).where(Problem.machine_id == machine.id))
     db.execute(delete(JobHealth).where(JobHealth.machine_id == machine.id))
@@ -1077,7 +1183,7 @@ def delete_removed_machines(account_id: int = Depends(require_login)):
     return {"deleted": count}
 
 
-def email_account(db, account_id, machine_id, machine_name, kind, details):
+def email_account(db, account_id, machine_id, machine_name, kind, details, params=None):
     # Hesabın e-postasına bildirim (kanal olmadan, doğrudan adrese): makine kuruldu / kaldırıldı.
     # Arka planda gönderilir; gönderilemezse makinenin loglarına yazılır.
     account = db.get(Account, account_id)
@@ -1087,7 +1193,7 @@ def email_account(db, account_id, machine_id, machine_name, kind, details):
     if settings is None:
         notification_failed_log(machine_id, account_id, kind, "not_configured", db)
         return
-    title, plain, body = build_mail(kind, machine_name, list(details), settings.get("panel_url"), None,
+    title, plain, body = build_mail(kind, machine_name, list(details), settings.get("panel_url"), params,
                                     account_language(db, account_id))
     message = {"owner": "backup-system", "to": {"type": "email", "address": account.email}, "title": title,
                "text": plain, "html": body}
@@ -1102,6 +1208,236 @@ def email_account(db, account_id, machine_id, machine_name, kind, details):
             notification_failed_log(machine_id, account_id, kind, "rejected")
 
     threading.Thread(target=worker, daemon=True).start()
+
+
+# ---------------- Bulut hesapları (İş 3) ----------------
+# pCloud ve Google Drive hesapları panelden bir kere bağlanır (Ayarlar › Cloud accounts); işler listeden seçer.
+# Token'lar makinelere hiç gitmez, sunucuda şifreli durur. Servis yedek alacağı zaman token'ı sunucudan ister
+# (/machine/cloud-token/<id>) ve sadece hafızada tutar. Drive'da servise 1 saatlik geçici anahtar verilir.
+# - pCloud: "Connect pCloud" -> pCloud'un giriş sayfası -> izin -> pCloud panele geri döner (/oauth/pcloud/callback)
+# - Drive: "Connect Google Drive" -> panel bir kod gösterir -> kullanıcı google.com/device'ta kodu girer ->
+#   sunucu birkaç saniyede bir Google'a "izin verildi mi?" diye sorar (domain gerekmez)
+# Uygulama bilgileri (client id / secret) api/cloud.json'da, Git'e girmez:
+#   {"pcloud": {"client_id": "...", "client_secret": "..."}, "gdrive": {"client_id": "...", "client_secret": "..."}}
+# Token'ları şifreleyen anahtar api/cloud.key: ilk kullanımda oluşur, Git'e girmez. Silinirse bulut hesapları
+# yeniden bağlanmalı.
+CLOUD_CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cloud.json")
+CLOUD_KEY_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cloud.key")
+CLOUD_TIMEOUT = 15
+CLOUD_CONNECT_LIFETIME = timedelta(minutes=10)   # bağlama işlemi bu sürede bitmeli
+DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file"   # Drive: sadece bu uygulamanın oluşturduğu dosyalar
+PCLOUD_CONNECTS = {}   # state -> (hesap id, son geçerlilik): pCloud'a gidip dönen kullanıcı kim (hafızada)
+DRIVE_CONNECTS = {}    # bağlama id -> {...}: Google'ın verdiği kod ve durum (hafızada)
+DRIVE_ACCESS = {}      # bulut hesabı id -> (1 saatlik anahtar, son geçerlilik): her istekte Google'a gitmesin
+CLOUD_TYPES = [name for name, info in TARGET_TYPES.items() if info.get("cloud")]   # targets.json: "cloud": true
+
+
+def cloud_config():
+    try:
+        with open(CLOUD_CONFIG_PATH, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def cloud_cipher():
+    # Token'ları şifreleyen anahtar (Fernet: AES + bütünlük kontrolü). Yoksa oluşturulur, sadece sahibi okuyabilir.
+    from cryptography.fernet import Fernet
+    if not os.path.exists(CLOUD_KEY_PATH):
+        descriptor = os.open(CLOUD_KEY_PATH, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "wb") as f:
+            f.write(Fernet.generate_key())
+    with open(CLOUD_KEY_PATH, "rb") as f:
+        return Fernet(f.read().strip())
+
+
+def seal(data):
+    return cloud_cipher().encrypt(json.dumps(data).encode("utf-8")).decode("ascii")
+
+
+def unseal(text):
+    return json.loads(cloud_cipher().decrypt(text.encode("ascii")).decode("utf-8"))
+
+
+def save_cloud_account(account_id, kind, name, secret):
+    with Session() as db, db.begin():
+        db.add(CloudAccount(account_id=account_id, kind=kind, name=name, secret=seal(secret),
+                            created_at=datetime.now().isoformat(timespec="seconds")))
+
+
+def panel_base(request):
+    # Panelin adresi (pCloud'un dönüş adresi bununla kurulur): cloud.json'da "panel_url" varsa o
+    return (cloud_config().get("panel_url") or str(request.base_url)).rstrip("/")
+
+
+@app.get("/cloud-accounts")
+def get_cloud_accounts(account_id: int = Depends(require_login)):
+    # Panel: bu hesabın bulut hesapları (token'lar değil) ve hangi türlerin bağlanabildiği (cloud.json'da var mı)
+    config = cloud_config()
+    with Session() as db:
+        rows = db.scalars(select(CloudAccount).where(CloudAccount.account_id == account_id)
+                          .order_by(CloudAccount.kind, CloudAccount.name)).all()
+        used = dict(db.execute(select(Job.cloud_account_id, func.count()).where(
+            Job.cloud_account_id.in_([r.id for r in rows])).group_by(Job.cloud_account_id)).all())
+        return {"accounts": [{"id": r.id, "kind": r.kind, "name": r.name, "created_at": r.created_at,
+                              "jobs": used.get(r.id, 0)} for r in rows],
+                "available": {kind: bool(config.get(kind, {}).get("client_id")) for kind in CLOUD_TYPES}}
+
+
+@app.delete("/cloud-accounts/{cloud_id}")
+def delete_cloud_account(cloud_id: int, account_id: int = Depends(require_login)):
+    # Panel: bulut hesabını kaldır (bir iş kullanıyorsa 409: önce işin hedefi değişmeli)
+    with Session() as db, db.begin():
+        row = db.scalar(select(CloudAccount).where(CloudAccount.id == cloud_id, CloudAccount.account_id == account_id))
+        if row is None:
+            raise HTTPException(404, "cloud_account_not_found")
+        if db.scalar(select(Job.id).where(Job.cloud_account_id == cloud_id)) is not None:
+            raise HTTPException(409, "cloud_account_in_use")
+        db.delete(row)
+    DRIVE_ACCESS.pop(cloud_id, None)
+    return {"deleted": True}
+
+
+# ----- pCloud -----
+@app.post("/cloud-accounts/pcloud/connect")
+def pcloud_connect(request: Request, account_id: int = Depends(require_login)):
+    # Panel: pCloud'un giriş sayfasının adresi (panel kullanıcıyı oraya gönderir)
+    app_info = cloud_config().get("pcloud") or {}
+    if not app_info.get("client_id"):
+        raise HTTPException(409, "cloud_not_configured")
+    state = secrets.token_urlsafe(24)
+    now = now_utc()
+    for key in [k for k, (_, until) in PCLOUD_CONNECTS.items() if until < now]:
+        del PCLOUD_CONNECTS[key]
+    PCLOUD_CONNECTS[state] = (account_id, now + CLOUD_CONNECT_LIFETIME)
+    query = urllib.parse.urlencode({"client_id": app_info["client_id"], "response_type": "code", "state": state,
+                                    "redirect_uri": panel_base(request) + "/oauth/pcloud/callback"})
+    return {"url": "https://my.pcloud.com/oauth2/authorize?" + query}
+
+
+@app.get("/oauth/pcloud/callback")
+def pcloud_callback(request: Request, code: str = "", state: str = "", hostname: str = "api.pcloud.com"):
+    # pCloud izin verildikten sonra kullanıcıyı buraya gönderir (code ile). Token alınır, şifreli saklanır,
+    # kullanıcı panele döner (Ayarlar › Cloud accounts).
+    back = panel_base(request) + "/?cloud="
+    entry = PCLOUD_CONNECTS.pop(state, None)
+    if entry is None or entry[1] < now_utc() or not code:
+        return RedirectResponse(back + "failed")
+    if hostname not in ("api.pcloud.com", "eapi.pcloud.com"):   # pCloud'un ABD ve Avrupa sunucuları
+        return RedirectResponse(back + "failed")
+    app_info = cloud_config().get("pcloud") or {}
+    api_base = "https://" + hostname
+    try:
+        answer = requests.get(api_base + "/oauth2_token", timeout=CLOUD_TIMEOUT, params={
+            "client_id": app_info.get("client_id"), "client_secret": app_info.get("client_secret"), "code": code}).json()
+        if answer.get("result") != 0:
+            return RedirectResponse(back + "failed")
+        token = answer["access_token"]
+        info = requests.get(api_base + "/userinfo", timeout=CLOUD_TIMEOUT,
+                            headers={"Authorization": "Bearer " + token}).json()
+    except (requests.RequestException, ValueError, KeyError):
+        return RedirectResponse(back + "failed")
+    save_cloud_account(entry[0], "pcloud", info.get("email") or "pCloud", {"api": api_base, "access_token": token})
+    return RedirectResponse(back + "connected")
+
+
+# ----- Google Drive (cihaz kodu: domain gerekmez) -----
+@app.post("/cloud-accounts/gdrive/connect")
+def drive_connect(account_id: int = Depends(require_login)):
+    # Panel: Google'dan bir kod al. Kullanıcı google.com/device'ta bu kodu girip izin verir.
+    app_info = cloud_config().get("gdrive") or {}
+    if not app_info.get("client_id"):
+        raise HTTPException(409, "cloud_not_configured")
+    try:
+        answer = requests.post("https://oauth2.googleapis.com/device/code", timeout=CLOUD_TIMEOUT,
+                               data={"client_id": app_info["client_id"], "scope": DRIVE_SCOPE}).json()
+        device_code = answer["device_code"]
+    except (requests.RequestException, ValueError, KeyError):
+        raise HTTPException(502, "cloud_unreachable")
+    connect_id = secrets.token_urlsafe(16)
+    now = now_utc()
+    for key in [k for k, c in DRIVE_CONNECTS.items() if c["until"] < now]:
+        del DRIVE_CONNECTS[key]
+    DRIVE_CONNECTS[connect_id] = {"account_id": account_id, "device_code": device_code,
+                                  "interval": int(answer.get("interval", 5)), "next": now,
+                                  "until": now + timedelta(seconds=int(answer.get("expires_in", 600)))}
+    return {"id": connect_id, "user_code": answer["user_code"],
+            "url": answer.get("verification_url") or answer.get("verification_uri") or "https://www.google.com/device",
+            "expires_in": int(answer.get("expires_in", 600))}
+
+
+@app.get("/cloud-accounts/gdrive/connect/{connect_id}")
+def drive_connect_status(connect_id: str, account_id: int = Depends(require_login)):
+    # Panel birkaç saniyede bir sorar: kullanıcı Google'da izin verdi mi?
+    # Cevap: {"state": "waiting" | "connected" | "denied" | "expired"}
+    entry = DRIVE_CONNECTS.get(connect_id)
+    if entry is None or entry["account_id"] != account_id:
+        return {"state": "expired"}
+    now = now_utc()
+    if entry["until"] < now:
+        DRIVE_CONNECTS.pop(connect_id, None)
+        return {"state": "expired"}
+    if now < entry["next"]:
+        return {"state": "waiting"}   # Google'a çok sık sorulmasın
+    entry["next"] = now + timedelta(seconds=entry["interval"])
+    app_info = cloud_config().get("gdrive") or {}
+    try:
+        answer = requests.post("https://oauth2.googleapis.com/token", timeout=CLOUD_TIMEOUT, data={
+            "client_id": app_info.get("client_id"), "client_secret": app_info.get("client_secret"),
+            "device_code": entry["device_code"], "grant_type": "urn:ietf:params:oauth:grant-type:device_code"}).json()
+    except (requests.RequestException, ValueError):
+        return {"state": "waiting"}
+    error = answer.get("error")
+    if error in ("authorization_pending", "slow_down"):
+        if error == "slow_down":
+            entry["interval"] += 5
+        return {"state": "waiting"}
+    DRIVE_CONNECTS.pop(connect_id, None)
+    if error or not answer.get("refresh_token"):
+        return {"state": "denied" if error == "access_denied" else "expired"}
+    name = "Google Drive"
+    try:
+        about = requests.get("https://www.googleapis.com/drive/v3/about", timeout=CLOUD_TIMEOUT,
+                             params={"fields": "user(emailAddress)"},
+                             headers={"Authorization": "Bearer " + answer["access_token"]}).json()
+        name = about.get("user", {}).get("emailAddress") or name
+    except (requests.RequestException, ValueError):
+        pass
+    save_cloud_account(account_id, "gdrive", name, {"refresh_token": answer["refresh_token"]})
+    return {"state": "connected"}
+
+
+# ----- Servise token -----
+@app.get("/machine/cloud-token/{cloud_id}")
+def machine_cloud_token(cloud_id: int, machine_id: str = Depends(require_machine)):
+    # Servis yedek alırken: bu bulut hesabının anahtarı. Sadece bu makinenin bir işi o hesabı kullanıyorsa verilir.
+    # pCloud: {"kind", "api", "access_token"}; Drive: {"kind", "access_token", "expires_in"} (1 saatlik).
+    # Servis bunu diske yazmaz, hafızada tutar.
+    with Session() as db:
+        if db.scalar(select(Job.id).where(Job.machine_id == machine_id, Job.cloud_account_id == cloud_id)) is None:
+            raise HTTPException(404, "cloud_account_not_found")
+        row = db.get(CloudAccount, cloud_id)
+        if row is None:
+            raise HTTPException(404, "cloud_account_not_found")
+        kind, secret = row.kind, unseal(row.secret)
+    if kind == "pcloud":
+        return {"kind": "pcloud", "api": secret["api"], "access_token": secret["access_token"]}
+    cached = DRIVE_ACCESS.get(cloud_id)
+    if cached and cached[1] > now_utc() + timedelta(minutes=5):
+        return {"kind": "gdrive", "access_token": cached[0],
+                "expires_in": int((cached[1] - now_utc()).total_seconds())}
+    app_info = cloud_config().get("gdrive") or {}
+    try:
+        answer = requests.post("https://oauth2.googleapis.com/token", timeout=CLOUD_TIMEOUT, data={
+            "client_id": app_info.get("client_id"), "client_secret": app_info.get("client_secret"),
+            "refresh_token": secret["refresh_token"], "grant_type": "refresh_token"}).json()
+    except (requests.RequestException, ValueError):
+        raise HTTPException(502, "cloud_unreachable")
+    if "access_token" not in answer:
+        raise HTTPException(409, "cloud_token_invalid")   # izin geri alınmış: hesap panelden yeniden bağlanmalı
+    expires = now_utc() + timedelta(seconds=int(answer.get("expires_in", 3600)))
+    DRIVE_ACCESS[cloud_id] = (answer["access_token"], expires)
+    return {"kind": "gdrive", "access_token": answer["access_token"], "expires_in": int(answer.get("expires_in", 3600))}
 
 
 @app.get("/targets")
@@ -1139,9 +1475,10 @@ def own_machines(account_id):
 
 def job_dict(job):
     # İş -> panele ve servise giden biçim
+    # cloud_account_id: hedef bulutsa hangi bulut hesabına (servis token'ı bununla ister)
     return {"id": job.id, "machine_id": job.machine_id, "source": job.source, "target_type": job.target_type,
             "target": job.target, "schedule": job.schedule, "mode": job.mode, "compression": job.compression,
-            "backup_type": job.backup_type}
+            "backup_type": job.backup_type, "cloud_account_id": job.cloud_account_id}
 
 
 def check_job_body(db, job, account_id):
@@ -1151,6 +1488,11 @@ def check_job_body(db, job, account_id):
         raise HTTPException(400, "job_machine_not_in_account")
     if not job.get("target_type"):
         raise HTTPException(400, "job_target_type_missing")
+    # Hedef bulutsa (pCloud, Drive) bu hesabın o türde bir bulut hesabı seçilmiş olmalı
+    if job["target_type"] in CLOUD_TYPES and db.scalar(select(CloudAccount.id).where(
+            CloudAccount.id == job.get("cloud_account_id"), CloudAccount.account_id == account_id,
+            CloudAccount.kind == job["target_type"])) is None:
+        raise HTTPException(400, "job_cloud_account_missing")
 
 
 def own_job(db, job_id, account_id):
@@ -1171,6 +1513,7 @@ def fill_job(job, body):
     job.mode = body.get("mode", "copy")
     job.compression = body.get("compression", "none")
     job.backup_type = body.get("backup_type", "full")
+    job.cloud_account_id = body.get("cloud_account_id") if body["target_type"] in CLOUD_TYPES else None
 
 
 def write_job_channels(db, job_id, body):
@@ -1236,11 +1579,15 @@ def save_status(status: dict = Body(), machine_id: str = Depends(require_machine
 
 @app.get("/status")
 def get_status(account_id: int = Depends(require_login)):
-    # Panel: bu hesabın makinelerinin son durumu
+    # Panel: bu hesabın makinelerinin son durumu.
+    # service_state: servisin kendi bildirdiği durum (running / stopped / shutdown) ve ne zamandan beri
     with Session() as db:
-        rows = db.scalars(select(MachineStatus).where(MachineStatus.machine_id.in_(own_machines(account_id)))
-                          .order_by(MachineStatus.machine_id))
-        return [{"machine_id": row.machine_id, "updated_at": row.updated_at, "status": row.status} for row in rows]
+        rows = db.execute(select(MachineStatus, Machine.service_state, Machine.service_state_at)
+                          .join(Machine, Machine.id == MachineStatus.machine_id)
+                          .where(MachineStatus.machine_id.in_(own_machines(account_id)))
+                          .order_by(MachineStatus.machine_id)).all()
+        return [{"machine_id": row.machine_id, "updated_at": row.updated_at, "status": row.status,
+                 "service_state": state, "service_state_at": state_at} for row, state, state_at in rows]
 
 
 @app.post("/logs")
@@ -1422,9 +1769,7 @@ def restore_error(request_id: int, body: dict = Body(), machine_id: str = Depend
 # Mesajın yazıları dil dosyasından: mail.* (başlıklar: problem.<tür>.title / .resolved, event.machine_removed)
 NOTIFICATION_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "notification.json")
 NOTIFICATION_TIMEOUT = 10                # bildirim API'sinin cevabı en fazla kaç saniye beklenir
-OFFLINE_AFTER = timedelta(minutes=10)    # işin zamanından bu kadar sonra hâlâ haber yoksa "ulaşılamıyor"
-OFFLINE_CHECK_SECONDS = 60               # zamanı geçen işler kaç saniyede bir kontrol edilir
-DAYS = ["pzt", "sal", "car", "per", "cum", "cmt", "paz"]   # servisteki gün adlarıyla aynı
+OFFLINE_CHECK_SECONDS = 60               # servislerin durumu kaç saniyede bir kontrol edilir (durduruldu, ulaşılamıyor)
 NO_SUCCESS_DAYS = 3                      # bir iş bu kadar gündür hiç başarılı olmadıysa (seyrek işlerde aralığın 2 katı)
 log = logging.getLogger("uvicorn.error")         # API'nin kendi log'u (api-service.err.log)
 
@@ -1497,6 +1842,10 @@ def mail_title_code(kind):
         return "event.machine_removed"
     if kind == "removal_waiting":
         return "event.removal_waiting"
+    if kind == "killed":
+        return "event.service_killed"
+    if kind == "force_removed":
+        return "event.force_removed"
     if kind.endswith("_ok"):
         return "problem.%s.resolved" % kind[:-3]
     return "problem.%s.title" % kind
@@ -1597,12 +1946,15 @@ def job_channel_ids(db, machine_id, job_id):
                            .where(Job.machine_id == machine_id)))
 
 
-def notify(db, account_id, machine_id, machine_name, kind, details=(), job_id=0, params=None):
-    # Bildirim sistemine mesaj: işin (job_id) ya da makinenin bütün işlerinin kanallarına. Kanal yoksa gönderilmez.
+def notify(db, account_id, machine_id, machine_name, kind, details=(), job_id=0, params=None, to_account=False):
+    # Bildirim sistemine mesaj: işin (job_id) ya da makinenin bütün işlerinin kanallarına. Kanal yoksa gönderilmez;
+    # to_account: makinenin kendisiyle ilgili bildirimler (durduruldu, ulaşılamıyor...) kanal yoksa hesabın e-postasına.
     # İstek arka planda gönderilir: API'nin cevabı bildirim sistemini beklemesin.
     # Bildirim sistemi kabul etmezse ya da ulaşılamazsa makinenin loglarına yazılır, bildirim tekrar denenmez.
     channel_ids = job_channel_ids(db, machine_id, job_id)
     if not channel_ids:
+        if to_account:
+            email_account(db, account_id, machine_id, machine_name, kind, list(details), params)
         return
     settings = notification_settings()
     if settings is None:
@@ -1635,7 +1987,8 @@ def add_event(db, account_id, machine_id, kind, job=None, params=None, time=None
                  kind=kind, job=job, params=params or {}))
 
 
-def open_problem(db, account_id, machine_id, machine_name, kind, job_id, job_text, details, params, service_time=None):
+def open_problem(db, account_id, machine_id, machine_name, kind, job_id, job_text, details, params, service_time=None,
+                 to_account=False):
     # Sorun zaten açıksa hiçbir şey yapma (sorun başına tek bildirim).
     # job_id: sorunun işi (makinenin kendisiyle ilgili sorunda 0); job_text: olay akışı için "kaynak -> hedef"
     # details: bildirim için satırlar; params: panel için değerler (panel cümleyi dil dosyasından kurar)
@@ -1643,7 +1996,7 @@ def open_problem(db, account_id, machine_id, machine_name, kind, job_id, job_tex
         return
     db.add(Problem(machine_id=machine_id, kind=kind, job_id=job_id, opened_at=datetime.now().isoformat(timespec="seconds"),
                    params=params, service_time=service_time))
-    notify(db, account_id, machine_id, machine_name, kind, details, job_id, params)
+    notify(db, account_id, machine_id, machine_name, kind, details, job_id, params, to_account)
     add_event(db, account_id, machine_id, "problem", job_text, dict(params, problem=kind))
 
 
@@ -1656,7 +2009,8 @@ def close_problem(db, account_id, machine_id, machine_name, kind, job_id, job_te
     db.flush()
     seconds = (datetime.now() - datetime.fromisoformat(problem.opened_at)).total_seconds()
     notify(db, account_id, machine_id, machine_name, kind + "_ok",
-           list(details) + [("mail.row.duration", {"duration": seconds}, False)], job_id)
+           list(details) + [("mail.row.duration", {"duration": seconds}, False)], job_id,
+           to_account=kind in MACHINE_PROBLEMS)
     add_event(db, account_id, machine_id, "resolved", job_text, {"problem": kind, "seconds": int(seconds)})
 
 
@@ -1681,6 +2035,7 @@ def check_status(db, machine_id, status):
         return   # hesaba bağlı olmayan makine için bildirim yok
 
     close_problem(db, account_id, machine_id, name, "offline", 0, "", [])
+    mark_running(db, machine)   # durum gönderiyorsa çalışıyordur (başlarken haber veremediyse de)
 
     # İşler numarasıyla (id) tanınır. Numarası olmayan ya da bu makinede artık olmayan (silinmiş) iş atlanır:
     # servis işlerin son hâlini API'den alana kadar silinen işi bir süre daha bildirebilir.
@@ -1758,49 +2113,9 @@ def check_status(db, machine_id, status):
                          job_rows + reason, {"days": limit.days})
 
 
-def last_due_time(schedule, last_run, now):
-    # İşin en son ne zaman çalışması gerekiyordu (servisin zamanlama kuralıyla aynı). Bilinemiyorsa None.
-    if schedule.get("type") == "interval":
-        if last_run is None:
-            return None   # iş hiç çalışmamış: ne zaman çalışacağı bilinmiyor
-        due = last_run + timedelta(minutes=schedule.get("minutes", 0))
-        return due if due <= now else None
-    if schedule.get("type") in ("daily", "weekly"):
-        hour, minute = (int(x) for x in schedule.get("time", "00:00").split(":"))
-        for back in range(8):
-            day = now - timedelta(days=back)
-            if schedule["type"] == "weekly" and DAYS[day.weekday()] not in schedule.get("days", []):
-                continue
-            due = day.replace(hour=hour, minute=minute, second=0, microsecond=0)
-            if due <= now:
-                return due
-    return None
-
-
 def check_offline():
-    # B: bir işin zamanı geldikten 10 dakika sonra makineden hâlâ hiç haber yoksa
-    # (işin zamanından beri tek bir durum bile gelmediyse) "ulaşılamıyor".
-    # Makine tekrar durum gönderince sorun kapanır (check_status) ve "tekrar çevrimiçi" maili gider.
-    now = datetime.now()
-    with Session() as db, db.begin():
-        machines = db.execute(select(Machine, MachineStatus).join(MachineStatus, MachineStatus.machine_id == Machine.id)
-                              .where(Machine.account_id.is_not(None), Machine.state.in_(LIVE_STATES))).all()
-        for machine, status in machines:
-            last_seen = datetime.fromisoformat(status.updated_at)
-            last_runs = {job.get("id"): job.get("last_run") for job in (status.status or {}).get("jobs", [])}
-            missed = []
-            for job in db.scalars(select(Job).where(Job.machine_id == machine.id)).all():
-                last_run = last_runs.get(job.id)
-                due = last_due_time(job.schedule, datetime.fromisoformat(last_run) if last_run else None, now)
-                if due is not None and last_seen < due and now - due >= OFFLINE_AFTER:
-                    missed.append((due, job.source, job.target))
-            if missed:
-                due, source, target = min(missed)   # zamanı ilk geçen iş
-                open_problem(db, machine.account_id, machine.id, machine.name, "offline", 0, "", [
-                    ("mail.row.source", source, True), ("mail.row.target", target, True),
-                    ("mail.row.due", {"date": due}, False),
-                    ("mail.row.last_seen", {"date": last_seen}, False)],
-                    {"due": due.isoformat(timespec="minutes"), "last_seen": last_seen.isoformat(timespec="minutes")})
+    # Eski kural (işin zamanı + 10 dakika) yerine: servis 15 dakikadır haber vermiyorsa ulaşılamıyor (check_service_states)
+    check_service_states()
 
 
 def offline_loop():

@@ -354,6 +354,7 @@ input[type="search"] { font: inherit; color: var(--fg); background: var(--surfac
 .tbl tr.alarm td:last-child { border-right: 2px solid var(--alarm); }
 .tbl tr.alarm .sub { color: var(--alarm); font-weight: 600; }
 .chip.warn { background: var(--accent-soft); color: var(--accent); }
+.dot.off.bad { background: var(--alarm); border-color: var(--alarm); }   /* durduruldu / ulaşılamıyor */
 /* Makineler: kaldırma kodu kutusu ve "Removed machines" (açılıp kapanır) */
 #removal-new .hint { margin: 10px 0; }
 #removal-new .cmd { display: flex; gap: 10px; }
@@ -364,6 +365,13 @@ input[type="search"] { font: inherit; color: var(--fg); background: var(--surfac
 #removed-details[open] > summary h2::before { content: "▾ "; }
 #removed-details:not([open]) > summary { border-bottom: 0; }
 #removed-details > summary .hint { flex: 1; }
+/* Bulut hesapları */
+#pane-clouds .ok-msg, #pane-clouds .error { margin: 12px 18px 0; }
+.cloud-connect { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; padding: 16px 18px; border-top: 1px solid var(--line); }
+#drive-box .hint { margin: 8px 0; }
+#drive-code { font-size: 20px; letter-spacing: 3px; }
+.spin { display: inline-block; width: 12px; height: 12px; border: 2px solid var(--line); border-top-color: var(--accent);
+  border-radius: 50%; animation: spin .8s linear infinite; vertical-align: -2px; }
 /* Onay / soru penceresi (ask) */
 #ask { width: min(440px, calc(100vw - 32px)); padding: 22px 24px 20px; border: 1px solid var(--line); border-radius: 12px;
   background: var(--surface); color: var(--fg); box-shadow: 0 16px 48px rgba(0, 0, 0, .22); }

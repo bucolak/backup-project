@@ -272,7 +272,7 @@ $("tab-logs").addEventListener("click", () => showTab("logs"));
 $("tab-settings").addEventListener("click", () => showTab("settings"));
 
 // Ayarlar'ın kendi menüsü: Makineler, Bildirim kanalları, Hesap
-const SETTINGS = ["machines", "channels", "account"];
+const SETTINGS = ["machines", "channels", "clouds", "account"];
 let currentSettings = "machines";
 function showSettings(name) {
   currentSettings = name;
@@ -282,9 +282,121 @@ function showSettings(name) {
   });
   if (name === "machines") { loadMachines(); loadEnroll(); }
   if (name === "channels") initChannels();
+  if (name === "clouds") { $("cloud-error").hidden = true; loadClouds(); }
   if (name === "account") { $("pw-ok").hidden = $("pw-error").hidden = true; loadAccount(); }
 }
 SETTINGS.forEach((s) => $("sub-" + s).addEventListener("click", () => showSettings(s)));
+
+// ---- Bulut hesapları ----
+// pCloud: "Connect pCloud" -> pCloud'un giriş sayfası -> izin -> panele geri dönülür (?cloud=connected)
+// Drive: "Connect Google Drive" -> kod gösterilir -> kullanıcı google.com/device'ta girer -> panel 5 sn'de bir sorar
+let cloudAccounts = [];     // {id, kind, name, created_at, jobs}
+let cloudAvailable = {};    // tür -> sunucuda ayarlı mı (cloud.json)
+let driveWait = null;       // Drive bağlanırken soran zamanlayıcı
+
+function loadClouds() {
+  return apiJson("/cloud-accounts").then((data) => {
+    cloudAccounts = data.accounts;
+    cloudAvailable = data.available;
+    renderClouds();
+    fillCloudAccounts();
+  }).catch(() => {});
+}
+
+function renderClouds() {
+  $("cloud-list").innerHTML = cloudAccounts.length
+    ? `<table class="tbl"><thead><tr><th>${esc(t("clouds.col_account"))}</th><th>${esc(t("clouds.col_type"))}</th>
+        <th>${esc(t("clouds.col_jobs"))}</th><th>${esc(t("clouds.col_connected"))}</th><th></th></tr></thead><tbody>` +
+      cloudAccounts.map((c) => `<tr>
+        <td><b>${esc(c.name)}</b></td>
+        <td>${esc(typeLabel(c.kind))}</td>
+        <td>${c.jobs}</td>
+        <td class="muted date">${esc(c.created_at ? dateText(c.created_at) : "—")}</td>
+        <td class="acts">${trashButton("cloud-remove", c.id, t("clouds.remove"))}</td>
+      </tr>`).join("") + `</tbody></table>`
+    : `<div class="empty">${esc(t("clouds.empty"))}</div>`;
+  $("connect-pcloud").disabled = !cloudAvailable.pcloud;
+  $("connect-gdrive").disabled = !cloudAvailable.gdrive;
+  const missing = Object.keys(cloudAvailable).filter((k) => !cloudAvailable[k]);
+  $("cloud-unavailable").hidden = !missing.length;
+  $("cloud-unavailable").textContent = t("clouds.unavailable", { types: missing.map(typeLabel).join(", ") });
+}
+
+function cloudMessage(okText, errorText) {
+  $("cloud-ok").hidden = !okText;
+  $("cloud-ok").textContent = okText || "";
+  $("cloud-error").hidden = !errorText;
+  $("cloud-error").textContent = errorText || "";
+}
+
+$("connect-pcloud").addEventListener("click", () => {
+  cloudMessage();
+  postJson("/cloud-accounts/pcloud/connect", {})
+    .then((answer) => { location.href = answer.url; })
+    .catch((error) => cloudMessage(null, t("clouds.connect_failed", { error: error.message })));
+});
+
+$("connect-gdrive").addEventListener("click", () => {
+  cloudMessage();
+  postJson("/cloud-accounts/gdrive/connect", {}).then((answer) => {
+    $("drive-step1").textContent = t("clouds.drive_step1", { url: answer.url });
+    $("drive-code").textContent = answer.user_code;
+    $("drive-open").href = answer.url;
+    $("drive-box").hidden = false;
+    clearInterval(driveWait);
+    driveWait = setInterval(() => {
+      apiJson("/cloud-accounts/gdrive/connect/" + encodeURIComponent(answer.id)).then((s) => {
+        if (s.state === "waiting") return;
+        clearInterval(driveWait);
+        $("drive-box").hidden = true;
+        if (s.state === "connected") { cloudMessage(t("clouds.connected")); loadClouds(); }
+        else cloudMessage(null, t(s.state === "denied" ? "clouds.drive_denied" : "clouds.drive_expired"));
+      }).catch(() => {});
+    }, 5000);
+  }).catch((error) => cloudMessage(null, t("clouds.connect_failed", { error: error.message })));
+});
+
+$("drive-cancel").addEventListener("click", () => {
+  clearInterval(driveWait);
+  $("drive-box").hidden = true;
+});
+
+$("cloud-list").addEventListener("click", async (e) => {
+  const btn = e.target.closest("button.cloud-remove");
+  if (!btn) return;
+  const c = cloudAccounts.find((x) => String(x.id) === btn.dataset.id);
+  if (!c) return;
+  if (!await ask({ title: t("clouds.remove_title", { name: c.name }), text: t("clouds.remove_text"), ok: t("common.delete") })) return;
+  machineRequest("DELETE", "/cloud-accounts/" + c.id).then((status) => {
+    if (status === 200) { cloudMessage(); loadClouds(); }
+    else cloudMessage(null, status === 409 ? t("clouds.in_use") : t("clouds.remove_failed", { status }));
+  });
+});
+
+// pCloud'dan dönüş: adres çubuğunda ?cloud=connected / failed -> Ayarlar › Cloud accounts'ta sonucu göster
+function cloudReturn() {
+  const result = new URLSearchParams(location.search).get("cloud");
+  if (!result) return null;
+  history.replaceState(null, "", location.pathname);
+  setTimeout(() => cloudMessage(result === "connected" ? t("clouds.connected") : null,
+    result === "connected" ? null : t("clouds.pcloud_failed")), 500);
+  return "clouds";
+}
+
+// İş formu: hedef bulutsa bulut hesabı listesi (o türdeki hesaplar)
+function fillCloudAccounts(selected) {
+  const type = $("target-type").value;
+  const cloud = !!targetInfo(type).cloud;
+  $("cloud-field").hidden = !cloud;
+  if (!cloud) return;
+  const current = selected !== undefined ? String(selected || "") : $("cloud-account").value;
+  const list = cloudAccounts.filter((c) => c.kind === type);
+  $("cloud-account").innerHTML = `<option value="">${esc(t("form.cloud_account_pick"))}</option>` +
+    list.map((c) => `<option value="${c.id}">${esc(c.name)}</option>`).join("");
+  $("cloud-account").value = list.some((c) => String(c.id) === current) ? current : (list.length === 1 ? String(list[0].id) : "");
+  $("cloud-account-hint").hidden = list.length > 0;
+  $("cloud-account-hint").textContent = t("form.cloud_account_none", { type: typeLabel(type) });
+}
 
 // ---- Ayarlar ----
 $("password-form").addEventListener("submit", (e) => {
@@ -535,7 +647,8 @@ function machineStatusHtml(m) {
     return `<span class="chip warn">${esc(t("machines.pending"))}</span>
       <div class="sub">${esc(t("machines.pending_since", { time: timeText(m.removal_requested_at) }))} · ${esc(note)}</div>`;
   }
-  return `<span class="dot ${st.online ? "" : "off"}"></span> ${esc(capitalize(st.online ? t("machines.online") : st.seen ? t("overview.offline") : t("overview.never_seen")))}`;
+  const s = serviceStatus(m.id);
+  return `<span class="dot ${s.dot}"></span> ${esc(s.text)}`;
 }
 
 function machineActionsHtml(m) {
@@ -569,7 +682,7 @@ function renderMachines() {
   $("removed-list").innerHTML = removed.length
     ? `<table class="tbl"><thead><tr><th>${esc(t("machines.col_name"))}</th><th>${esc(t("machines.col_removed"))}</th>
         <th>${esc(t("machines.col_how"))}</th><th>${esc(t("machines.col_added"))}</th><th></th></tr></thead><tbody>` +
-      removed.map((m) => `<tr class="faded">
+      removed.map((m) => `<tr class="${m.removed_via === "forced" ? "alarm" : "faded"}">
         <td><b>${esc(m.name)}</b></td>
         <td class="date">${esc(timeText(m.removed_at))}</td>
         <td class="muted">${esc(t("removed_via." + m.removed_via, { user: m.removed_by || "" }))}</td>
@@ -945,6 +1058,7 @@ function validate(job) {
   if (!job.machine_id) return t("form.error_machine");
   if (!job.source) return t("form.error_source");
   if (!job.target_type) return t("form.error_target_type");
+  if (targetInfo(job.target_type).cloud && !job.cloud_account_id) return t("form.error_cloud_account");
   if (!job.target) return t("form.error_target");
   if (targetInfo(job.target_type).local_path) {
     // Bu kontroller sadece iki klasör aynı bilgisayardayken anlamlı
@@ -981,6 +1095,7 @@ function readForm() {
     mode: getSeg("mode"),
     compression: getSeg("compression"),
     backup_type: getSeg("backup-type"),
+    cloud_account_id: targetInfo($("target-type").value).cloud ? Number($("cloud-account").value) || null : null,
     // Kanallar alınamadıysa seçim yapılamadı: düzenlenen işin kanalları olduğu gibi kalır
     channel_ids: channelsLoaded
       ? channels.filter((c) => $("job-channel-" + c.id).checked).map((c) => c.id)
@@ -1033,11 +1148,11 @@ function render() {
   // Makineye göre gruplar, makine adına göre sıralı
   const ids = [...new Set(shown.map(({ j }) => j.machine_id))].sort((a, b) => machineName(a).localeCompare(machineName(b)));
   $("list").innerHTML = ids.map((id) => {
-    const st = machineState(id);
+    const s = serviceStatus(id);
     const items = shown.filter(({ j }) => j.machine_id === id);
     return `<section class="box list">
-      <div class="group-head"><span class="dot ${st.online ? "" : "off"}"></span><b>${esc(machineName(id))}</b>
-        <span class="muted">${esc([st.online ? t("machines.online") : t("overview.offline"), t("jobs.count", { n: jobs.filter((j) => j.machine_id === id).length })].join(" · "))}</span></div>
+      <div class="group-head"><span class="dot ${s.dot}"></span><b>${esc(machineName(id))}</b>
+        <span class="muted">${esc([s.text, t("jobs.count", { n: jobs.filter((j) => j.machine_id === id).length })].join(" · "))}</span></div>
       ${items.map(({ j, i }) => `
       <div class="job${j.id === highlightJob && Date.now() < highlightUntil ? " hl" : ""}" data-job-id="${j.id}">
         <div class="route mono"><span>${esc(j.source)}</span><span class="to"><span class="type">${esc([t("mode." + (j.mode || "copy")), (j.compression || "none") === "zip" ? t("compression.zip_short") : "",
@@ -1078,6 +1193,7 @@ function fillForm(job) {
   $("machine").value = job.machine_id;
   $("source").value = job.source;
   fillTargetTypes(job.target_type);
+  fillCloudAccounts(job.cloud_account_id);
   $("target").value = job.target;
   setSeg("mode", job.mode || "copy");
   setSeg("compression", job.compression || "none");
@@ -1099,6 +1215,7 @@ function openForm(open, index = null) {
   updateScheduleFields();
   fillTargetTypes();
   updateTargetField();
+  fillCloudAccounts(null);
   if (editIndex !== null) fillForm(jobs[editIndex]);
   $("form-title").textContent = editIndex !== null ? t("form.title_edit") : t("form.title_new");
   $("submit-btn").textContent = editIndex !== null ? t("common.save") : t("form.add");
@@ -1114,7 +1231,7 @@ $("drawer-close").addEventListener("click", () => openForm(false));
 $("drawer-backdrop").addEventListener("click", () => openForm(false));
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !form.hidden) openForm(false); });
 $("type").addEventListener("change", updateScheduleFields);
-$("target-type").addEventListener("change", updateTargetField);
+$("target-type").addEventListener("change", () => { updateTargetField(); fillCloudAccounts(); });
 $("machine").addEventListener("change", updateTargetField);   // bulut türlerinde örnek yolda makinenin adı var
 
 form.addEventListener("submit", (e) => {
@@ -1445,8 +1562,10 @@ function showApp(firstSettings) {
   loadMachines();
   loadTargets();
   loadChannels();
+  loadClouds();
   load();
   loadStatus();
+  firstSettings = cloudReturn() || firstSettings;   // pCloud'dan dönüldüyse Ayarlar › Cloud accounts
   if (firstSettings) {
     currentSettings = firstSettings;
     showTab("settings");
@@ -1663,10 +1782,24 @@ function nextRunText(schedule, lastRunIso) {
 function machineState(id) {
   const row = statuses[id];
   const seen = row ? new Date(row.updated_at) : null;
-  const online = seen && (apiNow() - seen) / 1000 < ONLINE_SECONDS;
+  // Servis durduğunu ya da bilgisayarın kapandığını bildirdiyse son haber yeni olsa da çevrimiçi sayılmaz
+  const said = row && row.service_state !== "running" ? row.service_state : null;
+  const online = !said && seen && (apiNow() - seen) / 1000 < ONLINE_SECONDS;
   const offlineProblem = overview && overview.problems.some((p) => p.machine_id === id && p.kind === "offline");
   const running = row && online && row.status.jobs.some((j) => j.state === "running");
-  return { row, seen, online, offlineProblem, running };
+  return { row, seen, online, offlineProblem, running, said };
+}
+
+// Makinenin durumu tek cümleyle: Running / Stopped since ... / Computer off since ... / Unreachable / No word since ...
+// bad: kırmızı nokta (durduruldu, ulaşılamıyor)
+function serviceStatus(id) {
+  const st = machineState(id);
+  if (st.online) return { text: t("machines.state_running"), dot: "" };
+  if (st.said === "stopped") return { text: t("machines.state_stopped", { time: timeText(st.row.service_state_at) }), dot: "off bad" };
+  if (st.said === "shutdown") return { text: t("machines.state_shutdown", { time: timeText(st.row.service_state_at) }), dot: "off" };
+  if (!st.seen) return { text: capitalize(t("overview.never_seen")), dot: "off" };
+  if (st.offlineProblem) return { text: t("machines.state_unreachable", { time: timeText(st.row.updated_at) }), dot: "off bad" };
+  return { text: t("machines.state_offline", { time: timeText(st.row.updated_at) }), dot: "off" };
 }
 
 function renderOverview() {
@@ -1724,11 +1857,12 @@ function renderOverview() {
         const count = jobs.filter((j) => j.machine_id === id).length;
         const active = st.running ? st.row.status.active.length : 0;
         const pending = machineList.some((m) => m.id === id && m.state === "removal_pending");
+        const s = serviceStatus(id);
         const meta = [st.row && st.row.status.os, t("jobs.count", { n: count }), pending ? t("machines.pending") : "",
-          st.offlineProblem ? t("overview.unreachable") : !st.online ? t("overview.offline") : active ? t("overview.copying", { n: active }) : ""]
+          !st.online ? s.text : active ? t("overview.copying", { n: active }) : ""]
           .filter(Boolean).join(" · ");
         return `<div class="mach">
-          <span class="dot ${st.online ? "" : "off"}"></span>
+          <span class="dot ${s.dot}"></span>
           <span class="nm">${esc(machines[id])}</span>
           <span class="st">${esc(st.seen ? agoText(st.seen) : t("overview.never_seen"))}</span>
           <span class="meta">${esc(meta)}</span>
@@ -1810,7 +1944,7 @@ function renderRuns(ids, today) {
   $("ov-runs").innerHTML = `<div class="tl">${html}</div>`;
 }
 
-const EVENT_BAD = new Set(["problem", "run_failed", "removal_waiting"]);
+const EVENT_BAD = new Set(["problem", "run_failed", "removal_waiting", "service_killed", "service_stopped"]);
 
 // Sorunun kısa açıklaması: dil dosyasındaki "problem.<tür>.detail" yazısı (varsa) + hatanın kendisi (varsa)
 function problemDetail(kind, params) {

@@ -18,3 +18,7 @@ smtp.json
 
 # Bildirim sistemine bağlantı bilgileri (API anahtarı, callback anahtarı): asla Git'e girmesin
 notification.json
+
+# Bulut hesapları: pCloud / Google uygulama bilgileri ve token'ları şifreleyen anahtar: asla Git'e girmesin
+cloud.json
+cloud.key

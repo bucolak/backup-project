@@ -9,16 +9,16 @@ python -m pip install -q -r "%~dp0..\requirements.txt" || goto :error
 echo [2/4] Ikon olusturuluyor...
 python "%~dp0make_icon.py" || goto :error
 
-echo [3/4] Servis ve tepsi programi exe'ye cevriliyor (PyInstaller)...
-python -m PyInstaller --noconfirm --clean --onedir --name superbackup-service ^
-  --icon "%~dp0build\superbackup.ico" ^
-  --distpath build\dist --workpath build\work --specpath build ^
-  --paths "%~dp0..\service" ^
-  --hidden-import win32timezone ^
-  --hidden-import targets.local.local ^
-  --hidden-import targets.pcloud.pcloud --hidden-import targets.pcloud.pcloud_storage ^
-  --hidden-import targets.gdrive.gdrive --hidden-import targets.gdrive.drive_storage ^
-  --collect-data googleapiclient ^
+echo [3/4] Servis derleniyor (Nuitka; ilk seferde uzun surer) ve tepsi programi exe'ye cevriliyor...
+rem Servis Nuitka ile C'ye cevrilip derlenir: makineye .py dosyasi gitmez. Hedef turleri (targets) programin icinde.
+rem Gereken: Visual Studio Build Tools ("Desktop development with C++"). Nuitka eksik bir sey indirmek isterse sorar.
+python -m nuitka --standalone --assume-yes-for-downloads --msvc=latest ^
+  --output-dir=build\nuitka --output-filename=superbackup-service.exe ^
+  --include-package=targets --include-module=win32timezone ^
+  --include-package-data=googleapiclient --include-package-data=certifi ^
+  --windows-icon-from-ico=build\superbackup.ico ^
+  --company-name=SuperBackup --product-name="SuperBackup Service" ^
+  --file-version=1.0.0 --product-version=1.0.0 --file-description="SuperBackup Service" ^
   "%~dp0..\service\service.py" || goto :error
 rem Tepsi programi: konsol penceresi acmadan calisir (--windowed)
 python -m PyInstaller --noconfirm --clean --onedir --windowed --name superbackup-tray ^

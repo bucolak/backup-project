@@ -1,4 +1,4 @@
-import json, os, time, requests
+import os, time, requests
 from requests_toolbelt.multipart.encoder import MultipartEncoder, MultipartEncoderMonitor
 
 
@@ -21,9 +21,8 @@ class InvalidPathError(ValueError):
 
 
 class PCloudStorage:
-    def __init__(self, root_name, token_file="pcloud_token.json"):
-        with open(token_file, "r", encoding="utf-8") as f:
-            token = json.load(f)
+    def __init__(self, root_name, token):
+        # token: sunucudan gelen erişim {"api": "https://api.pcloud.com", "access_token": "..."} (diske yazılmaz)
         self.api = token["api"]
         self.headers = {"Authorization": "Bearer " + token["access_token"]}
         self.root_id = self.get_or_create_folder(root_name, 0)

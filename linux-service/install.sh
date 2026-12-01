@@ -6,6 +6,8 @@
 # yenilenir, makinenin kimliği (machine.json) ve ayarları korunur.
 # Kaldırmak için: sudo superbackup-service remove <kaldırma kodu>  (kod panelde makinenin satırından alınır)
 # Bu dosyayı API sunar; __API_URL__ yerine API kendi adresini yazar. Ekrana yazılanlar İngilizce.
+# Servis derlenmiş bir program (Nuitka; eski bir Linux'ta derlendiği için yeni Linux'larda da çalışır):
+# makinede Python ya da kaynak kod gerekmez. Program sunucudan indirilir (downloads/superbackup-linux.tar.gz).
 set -euo pipefail
 
 # Her şey main içinde: betik curl ile borudan (pipe) okunurken, alt komutlar betiğin geri kalanını
@@ -22,7 +24,6 @@ main() {
 
     [ "$(id -u)" -eq 0 ] || fail "run it as root (is sudo at the start of the command?)"
     command -v curl >/dev/null || fail "curl not found"
-    command -v python3 >/dev/null || fail "python3 not found (Debian/Ubuntu: sudo apt install python3)"
 
     # Kod sadece harf, rakam ve tire olabilir (JSON'a güvenle yazılsın)
     CODE=$(echo "$CODE" | tr '[:lower:]' '[:upper:]' | tr -cd 'A-Z0-9-')
@@ -51,7 +52,7 @@ main() {
                 *) echo "invalid code"; fail "the code is wrong, expired or already used. Create a new one in the panel. Nothing was installed." ;;
             esac
         fi
-        COMPANY=$(echo "$ANSWER" | head -n 1 | python3 -c 'import json, sys; print(json.load(sys.stdin)["company"])')
+        COMPANY=$(echo "$ANSWER" | head -n 1 | sed -n 's/.*"company": *"\([^"]*\)".*/\1/p')
         echo "ok ($COMPANY)"
     fi
 
@@ -65,27 +66,21 @@ main() {
         rm -rf /opt/backup-service
     fi
 
-    # 3. Python sanal ortamı (venv) için gerekli paket: Debian/Ubuntu'da ayrı kurulur
-    if ! python3 -m venv --help >/dev/null 2>&1 || ! python3 -c "import ensurepip" >/dev/null 2>&1; then
-        if command -v apt-get >/dev/null; then
-            echo "Installing python3-venv..."
-            apt-get install -y -qq python3-venv </dev/null >/dev/null
-        else
-            fail "the python3 venv module is missing; install it with your distribution's package manager (python3-venv)"
-        fi
-    fi
+    # 3. Kuruluysa servis durdurulur (çalışan programın üzerine yazılmasın)
+    systemctl stop "$SERVICE" >/dev/null 2>&1 || true
 
-    # 4. Servis dosyaları: sunucudan indirilip kurulum klasörüne açılır (makineye özel dosyalara dokunulmaz)
+    # 4. Program sunucudan indirilip kurulum klasörüne açılır. Eski program dosyaları (eski sürümün Python dosyaları
+    #    dahil) silinir; makineye özel dosyalara (kimlik, ayarlar, durum, loglar) dokunulmaz.
     echo "Downloading the service to $INSTALL_DIR ..."
     mkdir -p "$INSTALL_DIR"
-    chmod 700 "$INSTALL_DIR"   # makinenin gizli anahtarı (machine.json) burada: sadece root okuyabilsin
-    curl -fsSL "$API_URL/downloads/linux-service.tar.gz" | tar -xz -C "$INSTALL_DIR"
+    chmod 700 "$INSTALL_DIR"   # makinenin gizli anahtarı (machine.json) burada: sadece root girebilsin
+    find "$INSTALL_DIR" -mindepth 1 -maxdepth 1 ! -name machine.json ! -name config.json ! -name state.json \
+        ! -name status.json ! -name history.json ! -name enroll.json ! -name server.json ! -name logs \
+        ! -name running.flag -exec rm -rf {} +
+    curl -fsSL "$API_URL/downloads/superbackup-linux.tar.gz" | tar -xz -C "$INSTALL_DIR" \
+        || fail "could not download the service from the server"
     printf '{\n  "api_url": "%s"\n}\n' "$API_URL" > "$INSTALL_DIR/server.json"
-
-    echo "Installing Python packages (the first install can take a while)..."
-    [ -x "$INSTALL_DIR/venv/bin/python" ] || python3 -m venv "$INSTALL_DIR/venv"
-    "$INSTALL_DIR/venv/bin/pip" install -q --upgrade pip >/dev/null
-    "$INSTALL_DIR/venv/bin/pip" install -q -r "$INSTALL_DIR/requirements.txt"
+    chmod 600 "$INSTALL_DIR/server.json"
 
     # 5. Kod verildiyse makine bu kodla yeni kimlik alacak: eski kimlik (varsa) silinir
     if [ -n "$CODE" ]; then
@@ -95,11 +90,12 @@ main() {
     fi
 
     # 6. Kaldırma komutu: sudo superbackup-service remove <kaldırma kodu>
-    printf '#!/bin/sh\n# SuperBackup: sudo superbackup-service remove <removal code>\nexec %s/venv/bin/python %s/service.py command "$@"\n' \
-        "$INSTALL_DIR" "$INSTALL_DIR" > "$COMMAND"
+    printf '#!/bin/sh\n# SuperBackup: sudo superbackup-service remove <removal code>\nexec %s/superbackup-service command "$@"\n' \
+        "$INSTALL_DIR" > "$COMMAND"
     chmod 755 "$COMMAND"
 
-    # 7. systemd servisi: root olarak çalışır (her klasörü okuyabilsin), çökerse 10 saniye sonra yeniden başlar
+    # 7. systemd servisi: root olarak çalışır (her klasörü okuyabilsin). Çökerse ya da öldürülürse 10 saniye sonra
+    #    yeniden başlar (Restart=always); "systemctl stop" ile durdurulursa durmuş kalır
     echo "Installing systemd service: $SERVICE"
     cat > "/etc/systemd/system/$SERVICE.service" <<UNIT
 [Unit]
@@ -110,8 +106,8 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=$INSTALL_DIR
-ExecStart=$INSTALL_DIR/venv/bin/python -u $INSTALL_DIR/service.py
-Restart=on-failure
+ExecStart=$INSTALL_DIR/superbackup-service
+Restart=always
 RestartSec=10
 TimeoutStopSec=30
 

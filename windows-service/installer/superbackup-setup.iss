@@ -3,9 +3,14 @@
 ;
 ; Kurulum adımları: Hoş geldin -> Kurulum kodu -> Kur -> Bitti (ekranlar İngilizce)
 ; - Kod "Next"e basınca sunucuya sorulur (/machines/enroll/check); geçersizse (ya da kaldırma koduysa) kurulum devam etmez.
-; - Servis zaten kuruluysa ve kimliği (machine.json) sunucuda hâlâ bir hesapta çalışan makineyse kod sorulmaz:
-;   kurulum güncelleme olarak çalışır, kimlik ve ayarlar korunur. Kimlik sunucuda geçersizse kod yine sorulur.
-; - Servis Windows servisi olarak kurulur (LocalSystem hesabıyla, bilgisayar açılınca kendiliğinden başlar).
+; - Servis zaten kuruluysa ve makine hâlâ bir hesaptaysa (servisin yazdığı linked.json) kod sorulmaz: kurulum
+;   güncelleme olarak çalışır, kimlik ve ayarlar korunur. Makine hesapta değilse kod yine sorulur.
+; - Makineye özel veriler (kimlik, ayarlar, loglar) C:\ProgramData\SuperBackup'ta: sadece SYSTEM girebilir,
+;   dosyalar şifreli (DPAPI). Kurulum oraya yazamaz; sunucunun adresini ve kodu {app}\setup.json'a bırakır,
+;   servis açılınca kendisi taşır.
+; - Servis Nuitka ile derlenmiş: makineye .py dosyası gitmez, hedef türleri programın içinde.
+; - Servis Windows servisi olarak kurulur (LocalSystem hesabıyla, bilgisayar açılınca kendiliğinden başlar;
+;   çökerse ya da öldürülürse kendiliğinden yeniden başlar).
 ; - Tepsi programı (saatin yanındaki ikon) her kullanıcı girişinde açılır: About ve Remove.
 ; - Eski adla kurulmuş sürüm (Yedekleme Servisi / BackupService) varsa önce o kaldırılır.
 ;
@@ -50,12 +55,10 @@ UninstallDisplayIcon={app}\{#ServiceExe}
 Name: "en"; MessagesFile: "compiler:Default.isl"
 
 [Files]
-; PyInstaller'ın ürettiği servis (exe ve Python'un kendisi): build\dist\superbackup-service
-Source: "build\dist\superbackup-service\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
+; Nuitka'nın derlediği servis (exe ve gerekenler): build\nuitka\service.dist
+Source: "build\nuitka\service.dist\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
 ; Tepsi programı ayrı klasörde (kendi Python dosyalarıyla): build\dist\superbackup-tray
 Source: "build\dist\superbackup-tray\*"; DestDir: "{app}\tray"; Flags: recursesubdirs ignoreversion
-; Hedef türleri: servis targets\ klasöründeki türleri listeler
-Source: "..\service\targets\*"; DestDir: "{app}\targets"; Excludes: "__pycache__"; Flags: recursesubdirs ignoreversion
 
 [Registry]
 ; Tepsi programı her kullanıcı girişinde açılsın (kaldırınca bu kayıt da silinir)
@@ -69,11 +72,13 @@ Filename: "{app}\tray\{#TrayExe}"; Flags: nowait runasoriginaluser
 ; Kaldırırken: bütün kullanıcıların tepsi programı kapanır, servis durur ve Windows'tan kaydı silinir
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM {#TrayExe}"; Flags: runhidden; RunOnceId: "StopTray"
 Filename: "{sys}\net.exe"; Parameters: "stop {#ServiceName}"; Flags: runhidden; RunOnceId: "StopService"
-Filename: "{app}\{#ServiceExe}"; Parameters: "remove"; Flags: runhidden; RunOnceId: "RemoveService"
+Filename: "{sys}\sc.exe"; Parameters: "delete {#ServiceName}"; Flags: runhidden; RunOnceId: "RemoveService"
 
 [UninstallDelete]
-; Kurulumun koymadığı dosyalar da (kimlik, ayarlar, loglar, durum dosyaları) silinir: geride hiçbir şey kalmaz
+; Kurulumun koymadığı dosyalar da silinir: geride hiçbir şey kalmaz. Veri klasörünü (sadece SYSTEM) servis
+; dururken kendisi siler; bu satır bir şey kalırsa diye.
 Type: filesandordirs; Name: "{app}"
+Type: filesandordirs; Name: "{commonappdata}\SuperBackup"
 
 [Code]
 var
@@ -110,32 +115,13 @@ begin
   CodePage.Add('Setup code:', False);
 end;
 
-// Bu bilgisayarda daha önceki bir kurulumdan kalan kimlik (machine.json) sunucuda hâlâ bir hesapta çalışan makine mi?
-// Sunucuya sorulur (/machines/check). Bir kere sorulur, cevap saklanır.
-var
-  MachineChecked, MachineOk: Boolean;
-
+// Bu bilgisayarda kurulu servis hâlâ bir hesapta mı? Servis bunu {app}\linked.json'a yazar (gizli değil):
+// sunucu kimliği kabul ettikçe true, reddederse (makine kaldırılmış, sunucu sıfırlanmış) false.
 function MachineInAccount: Boolean;
 var
-  Http: Variant;
   Body: AnsiString;
 begin
-  if not MachineChecked then
-  begin
-    MachineChecked := True;
-    MachineOk := False;
-    if FileExists(ServiceFolder + 'machine.json') and LoadStringFromFile(ServiceFolder + 'machine.json', Body) then
-    try
-      Http := CreateOleObject('WinHttp.WinHttpRequest.5.1');
-      Http.Open('POST', '{#ApiUrl}/machines/check', False);
-      Http.SetRequestHeader('Content-Type', 'application/json');
-      Http.Send(String(Body));
-      MachineOk := (Http.Status = 200) and (Pos('"in_account":true', Http.ResponseText) > 0);
-    except
-      MachineOk := False;   // sunucuya ulaşılamadı: kod sorulur ("Next"te ulaşılamazsa zaten uyarı çıkar)
-    end;
-  end;
-  Result := MachineOk;
+  Result := LoadStringFromFile(ServiceFolder + 'linked.json', Body) and (Pos('"in_account":true', String(Body)) > 0);
 end;
 
 // Kod sayfası sadece makine bir hesaba bağlı değilse görünür. Bağlıysa kurulum güncelleme olarak çalışır:
@@ -148,7 +134,7 @@ end;
 // Eski bir kimlik var ama sunucuda geçersizse (makine kaldırılmış ya da sunucu sıfırlanmış) sayfada açıklama
 procedure CurPageChanged(CurPageID: Integer);
 begin
-  if (CurPageID = CodePage.ID) and FileExists(ServiceFolder + 'machine.json') then
+  if (CurPageID = CodePage.ID) and FileExists(ServiceFolder + 'linked.json') then
     CodePage.SubCaptionLabel.Caption :=
       'SuperBackup was installed on this computer before, but it is not linked to an account anymore ' +
       '(it was removed, or the server was reset). Create a new setup code in the panel: ' +
@@ -235,35 +221,47 @@ var
 begin
   if CurStep <> ssPostInstall then
     exit;
-  SaveStringToFile(ServiceFolder + 'server.json', '{"api_url": "{#ApiUrl}"}', False);
+  // Servise bırakılan bilgiler: sunucunun adresi ve (yeni kurulumsa) kurulum kodu. Servis açılınca bunları
+  // veri klasörüne (şifreli) taşır ve bu dosyayı siler. O zamana kadar sadece SYSTEM ve yöneticiler okuyabilir.
   DeleteFile(ServiceFolder + 'removed.flag');
   if EnrollCode <> '' then
   begin
-    // Yeni kodla yeni kimlik: eski kimlik (varsa) silinir
-    DeleteFile(ServiceFolder + 'machine.json');
-    DeleteFile(ServiceFolder + 'machine.json.old');
-    SaveStringToFile(ServiceFolder + 'enroll.json', '{"code": "' + EnrollCode + '"}', False);
-  end;
+    DeleteFile(ServiceFolder + 'linked.json');   // yeni kimlik alınacak
+    SaveStringToFile(ServiceFolder + 'setup.json', '{"api_url": "{#ApiUrl}", "code": "' + EnrollCode + '"}', False);
+  end
+  else
+    SaveStringToFile(ServiceFolder + 'setup.json', '{"api_url": "{#ApiUrl}"}', False);
+  Exec(ExpandConstant('{sys}\icacls.exe'), '"' + ServiceFolder + 'setup.json" /inheritance:r /grant:r *S-1-5-18:F *S-1-5-32-544:F',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 
-  // Servis kaydı her kurulumda yenilenir (eski kurulumdan kalan, başka yeri gösteren kayıt da silinsin)
+  // Servis kaydı her kurulumda yenilenir (eski kurulumdan kalan, başka yeri gösteren kayıt da silinsin).
+  // Windows'un kendi aracıyla (sc): ad, görünen ad, açıklama; bilgisayar açılınca kendiliğinden başlar, SYSTEM hesabıyla.
   Exe := ServiceFolder + '{#ServiceExe}';
-  Exec(Exe, 'remove', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\sc.exe'), 'delete {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Sleep(2000);
-  Exec(Exe, '--startup auto install', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\sc.exe'), 'create {#ServiceName} binPath= "\"' + Exe + '\"" start= auto obj= LocalSystem ' +
+    'DisplayName= "SuperBackup Service"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\sc.exe'), 'description {#ServiceName} "Backs up folders on this computer to the destinations ' +
+    'set in the company''s SuperBackup panel. To remove it, use the SuperBackup tray icon (Remove) with a removal code."',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  // Servis çökerse ya da Görev Yöneticisi'nden öldürülürse Windows onu 10 saniye sonra yeniden başlatır
+  // (Hizmetler'den durdurulursa durmuş kalır). Yeniden başlayınca servis bunu sunucuya bildirir.
+  Exec(ExpandConstant('{sys}\sc.exe'), 'failure {#ServiceName} reset= 86400 actions= restart/10000/restart/10000/restart/10000',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\net.exe'), 'start {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 
-  // Servis kodla kaydolunca machine.json oluşur (en fazla 30 saniye beklenir)
+  // Servis kodla kaydolunca linked.json'a "hesapta" yazar (en fazla 30 saniye beklenir)
   if EnrollCode <> '' then
   begin
     for I := 1 to 30 do
     begin
-      if FileExists(ServiceFolder + 'machine.json') then
+      if MachineInAccount then
         exit;
       Sleep(1000);
     end;
     MsgBox('The service is installed and running, but the machine has not been added to the account yet. ' +
-      'If it does not appear in the panel within a few minutes, check the service log: ' + ServiceFolder + 'logs',
-      mbInformation, MB_OK);
+      'If it does not appear in the panel within a few minutes, check the machine''s logs in the panel ' +
+      'or the Windows Event Viewer.', mbInformation, MB_OK);
   end;
 end;
 
