@@ -54,7 +54,8 @@ const addBtn = $("add-btn");
 
 let jobs = [];
 let machines = {};      // makine id'si -> makine adı (API'ye kayıtlı makineler)
-let machineList = [];   // makineler API'den geldiği sırayla: {id, name, created_at}
+let machineList = [];   // makineler API'den geldiği sırayla: {id, name, created_at, state, ...} (kaldırılmışlar dahil)
+let removedNames = {};  // kaldırılmış makinelerin adları (eski kayıtlarda id yerine ad görünsün)
 let statuses = {};      // makine id'si -> makinenin API'ye son gönderdiği durum
 let targetTypes = {};   // hedef türleri (API'deki targets.json): tür -> ad, alan yazısı, örnek yol
 let editIndex = null;   // düzenlenen işin sırası; yeni iş eklenirken null
@@ -83,13 +84,16 @@ function loadMachines() {
       return response.json();
     })
     .then((data) => {
+      // machines: makinede hâlâ kurulu olanlar (active / removal_pending); listelerde ve filtrelerde bunlar görünür
       machines = {};
+      removedNames = {};
       machineList = data;
-      data.forEach((m) => { machines[m.id] = m.name; });
+      data.forEach((m) => { if (m.state === "removed") removedNames[m.id] = m.name; else machines[m.id] = m.name; });
+      // Yeni iş sadece çalışan (kaldırılması istenmemiş) makineye eklenebilir
       const select = $("machine");
       const current = select.value;
       select.innerHTML = `<option value="">${esc(t("common.pick_machine"))}</option>` +
-        data.map((m) => `<option value="${esc(m.id)}">${esc(m.name)}</option>`).join("");
+        data.filter((m) => m.state === "active").map((m) => `<option value="${esc(m.id)}">${esc(m.name)}</option>`).join("");
       select.value = current in machines ? current : "";
       updateJobMachines();
       render();
@@ -100,7 +104,7 @@ function loadMachines() {
 
 // Ekranda makinenin id'si yerine adı görünür (adı bilinmiyorsa id)
 function machineName(id) {
-  return machines[id] || id;
+  return machines[id] || removedNames[id] || id;
 }
 
 // İşi API'ye gönder: yeni iş POST /jobs, düzenlenen iş PUT /jobs/{id}, silinen iş DELETE /jobs/{id}.
@@ -449,7 +453,7 @@ $("channel-form").addEventListener("submit", (e) => {
     .catch((error) => { $("channel-form-error").textContent = error.message; $("channel-form-error").hidden = false; });
 });
 
-$("channel-list").addEventListener("click", (e) => {
+$("channel-list").addEventListener("click", async (e) => {
   const editBtn = e.target.closest(".edit");
   const trashBtn = e.target.closest(".trash");
   if (!editBtn && !trashBtn) return;
@@ -464,13 +468,44 @@ $("channel-list").addEventListener("click", (e) => {
   }
   // Kanal işlerde kullanılıyorsa onay penceresinde kaç işte olduğu da yazar; silinince o işlerden de çıkar
   const used = jobs.filter((j) => (j.channel_ids || []).includes(channel.id)).length;
-  const question = used ? t("channels.remove_confirm_used", { address: channel.name || channel.address, n: used })
-    : t("channels.remove_confirm", { address: channel.name || channel.address });
-  if (!confirm(question)) return;
+  const name = channel.name || channel.address;
+  const sure = await ask({ title: t("channels.remove_title", { address: name }),
+    text: used ? t("channels.remove_used", { n: used }) : "", ok: t("common.delete") });
+  if (!sure) return;
   channelRequest("DELETE", "/notification/channels/" + encodeURIComponent(channel.id))
     .then(() => { if (editChannel === channel.id) fillChannelForm(null); loadChannels(); load(); })
     .catch((error) => { $("channel-error").textContent = error.message; $("channel-error").hidden = false; });
 });
+
+// ---- Onay / soru penceresi ----
+// ask({ title, text, ok, input, value }) -> Promise: onaylanırsa true (input varsa yazılan), vazgeçilirse null.
+// text'teki boş satırlar paragraf olur. Esc ya da "Cancel" vazgeçer.
+function ask({ title, text = "", ok, input = null, value = "" }) {
+  const dialog = $("ask");
+  $("ask-title").textContent = title;
+  $("ask-text").innerHTML = text.split("\n\n").filter(Boolean).map((p) => `<p>${esc(p)}</p>`).join("");
+  $("ask-ok").textContent = ok;
+  $("ask-field").hidden = input === null;
+  if (input !== null) {
+    $("ask-label").textContent = input;
+    $("ask-input").value = value;
+  }
+  return new Promise((resolve) => {
+    const finish = (result) => {
+      dialog.removeEventListener("close", onClose);
+      $("ask-cancel").removeEventListener("click", onCancel);
+      resolve(result);
+    };
+    const onClose = () => finish(dialog.returnValue === "ok" ? (input === null ? true : $("ask-input").value) : null);
+    const onCancel = () => { dialog.returnValue = ""; dialog.close(); };
+    dialog.addEventListener("close", onClose);
+    $("ask-cancel").addEventListener("click", onCancel);
+    dialog.returnValue = "";
+    dialog.showModal();
+    if (input !== null) { $("ask-input").focus(); $("ask-input").select(); } else $("ask-ok").focus();
+  });
+}
+$("ask-ok").addEventListener("click", () => { $("ask").returnValue = "ok"; });
 
 // ---- Makineler ----
 // Makine eklemek: panelde makine başına bir kurulum kodu oluşturulur, kurulumda girilir (Windows kurulum
@@ -485,23 +520,63 @@ function machineRequest(method, url, body) {
 }
 
 
+// Makineler: üstte makinede kurulu olanlar (çalışan + kaldırılması bekleyen), altta "Removed machines" kutusunda
+// makineden kaldırılmış olanlar. Kaldırma 24 saattir bekliyorsa satır kırmızı çerçeveli (hesaba e-posta da gitti).
+const TRASH_ICON = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6"/></svg>`;
+
+function trashButton(cls, id, label) {
+  return `<button class="trash ${cls}" type="button" data-id="${esc(id)}" aria-label="${esc(label)}" title="${esc(label)}">${TRASH_ICON}</button>`;
+}
+
+function machineStatusHtml(m) {
+  const st = machineState(m.id);
+  if (m.state === "removal_pending") {
+    const note = m.removal_warned_at ? t("machines.pending_long") : st.online ? t("machines.pending_removing") : t("machines.pending_offline");
+    return `<span class="chip warn">${esc(t("machines.pending"))}</span>
+      <div class="sub">${esc(t("machines.pending_since", { time: timeText(m.removal_requested_at) }))} · ${esc(note)}</div>`;
+  }
+  return `<span class="dot ${st.online ? "" : "off"}"></span> ${esc(capitalize(st.online ? t("machines.online") : st.seen ? t("overview.offline") : t("overview.never_seen")))}`;
+}
+
+function machineActionsHtml(m) {
+  if (m.state === "removal_pending") {
+    return `<button class="edit cancel-removal" type="button" data-id="${esc(m.id)}">${esc(t("machines.cancel_removal"))}</button>` +
+      (m.removal_warned_at ? trashButton("delete-record", m.id, t("machines.delete_from_panel")) : "");
+  }
+  return `<button class="edit rename" type="button" data-id="${esc(m.id)}">${esc(t("machines.rename"))}</button>` +
+    `<button class="edit removal-code" type="button" data-id="${esc(m.id)}">${esc(t("machines.get_removal_code"))}</button>` +
+    trashButton("remove", m.id, t("machines.remove"));
+}
+
 function renderMachines() {
-  const list = machineList;
-  $("machine-count").textContent = list.length ? t("machines.count", { n: list.length }) : "";
-  $("machine-list").innerHTML = list.length
+  const live = machineList.filter((m) => m.state !== "removed");
+  const removed = machineList.filter((m) => m.state === "removed");
+  $("machine-count").textContent = live.length ? t("machines.count", { n: live.length }) : "";
+  $("machine-list").innerHTML = live.length
     ? `<table class="tbl"><thead><tr><th>${esc(t("machines.col_name"))}</th><th>${esc(t("machines.col_status"))}</th>
         <th>${esc(t("machines.col_jobs"))}</th><th>${esc(t("machines.col_added"))}</th><th></th></tr></thead><tbody>` +
-      list.map((m) => {
-        const st = machineState(m.id);
-        return `<tr>
+      live.map((m) => `<tr class="${m.removal_warned_at ? "alarm" : ""}">
         <td><b>${esc(m.name)}</b></td>
-        <td><span class="dot ${st.online ? "" : "off"}"></span> ${esc(capitalize(st.online ? t("machines.online") : st.seen ? t("overview.offline") : t("overview.never_seen")))}</td>
+        <td>${machineStatusHtml(m)}</td>
         <td>${jobs.filter((j) => j.machine_id === m.id).length}</td>
-        <td class="muted">${esc(m.created_at ? dateText(m.created_at) : "—")}</td>
-        <td class="acts"><button class="edit" type="button" data-id="${esc(m.id)}">${esc(t("machines.rename"))}</button><button class="trash" type="button" data-id="${esc(m.id)}" aria-label="${esc(t("machines.remove"))}" title="${esc(t("machines.remove"))}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6"/></svg></button></td>
-      </tr>`;
-      }).join("") + `</tbody></table>`
+        <td class="muted date">${esc(m.created_at ? dateText(m.created_at) : "—")}</td>
+        <td class="acts">${machineActionsHtml(m)}</td>
+      </tr>`).join("") + `</tbody></table>`
     : `<div class="empty">${esc(t("machines.empty"))}</div>`;
+
+  $("removed-box").hidden = !removed.length;
+  $("removed-count").textContent = removed.length ? "(" + removed.length + ")" : "";
+  $("removed-list").innerHTML = removed.length
+    ? `<table class="tbl"><thead><tr><th>${esc(t("machines.col_name"))}</th><th>${esc(t("machines.col_removed"))}</th>
+        <th>${esc(t("machines.col_how"))}</th><th>${esc(t("machines.col_added"))}</th><th></th></tr></thead><tbody>` +
+      removed.map((m) => `<tr class="faded">
+        <td><b>${esc(m.name)}</b></td>
+        <td class="date">${esc(timeText(m.removed_at))}</td>
+        <td class="muted">${esc(t("removed_via." + m.removed_via, { user: m.removed_by || "" }))}</td>
+        <td class="muted date">${esc(m.created_at ? dateText(m.created_at) : "—")}</td>
+        <td class="acts">${trashButton("delete-record", m.id, t("machines.delete_from_panel"))}</td>
+      </tr>`).join("") + `</tbody></table>`
+    : "";
 }
 
 // "2026-11-29T20:30:40" -> "29.11.2026" (dil dosyasındaki tarih biçimiyle)
@@ -549,7 +624,7 @@ function showEnrollCode(c) {
   const until = new Date(c.expires_at);
   $("enroll-valid").textContent = t("machines.enroll_valid", { time: pad(until.getHours()) + ":" + pad(until.getMinutes()) });
   $("linux-command").textContent = linuxCommand(c.code);
-  $("windows-download").href = API_URL + "/downloads/backup-setup.exe";
+  $("windows-download").href = API_URL + "/downloads/superbackup-setup.exe";
   $("enroll-new").hidden = false;
 }
 
@@ -595,30 +670,56 @@ document.addEventListener("click", (e) => {
   }).catch(() => {});
 });
 
-$("machine-list").addEventListener("click", (e) => {
-  const editBtn = e.target.closest(".edit");
-  const trashBtn = e.target.closest(".trash");
-  if (!editBtn && !trashBtn) return;
-  const id = (editBtn || trashBtn).dataset.id;
-  const name = machines[id];
+// Makine satırlarındaki düğmeler (üstteki liste ve "Removed machines")
+async function machineAction(e) {
+  const btn = e.target.closest("button[data-id]");
+  if (!btn) return;
+  const id = btn.dataset.id;
+  const m = machineList.find((x) => x.id === id);
+  if (!m) return;
   $("machine-error").hidden = true;
+  const url = "/machines/" + encodeURIComponent(id);
   const fail = (status) => {
     $("machine-error").textContent = status === 409 ? t("machines.error_409") : t("machines.action_failed", { status });
     $("machine-error").hidden = false;
+    $("machine-error").scrollIntoView({ block: "nearest" });
   };
+  const done = (status) => { if (status === 200 || status === 201) { loadMachines(); load(); } else fail(status); };
 
-  if (editBtn) {
-    const newName = prompt(t("machines.rename_prompt"), name);
-    if (newName === null || !newName.trim() || newName.trim() === name) return;
-    machineRequest("PUT", "/machines/" + encodeURIComponent(id) + "/name", { name: newName.trim() })
-      .then((status) => { if (status === 200) loadMachines(); else fail(status); });
-    return;
+  if (btn.classList.contains("rename")) {
+    const newName = await ask({ title: t("machines.rename_title", { name: m.name }), input: t("machines.rename_prompt"),
+      value: m.name, ok: t("common.save") });
+    if (newName === null || !newName.trim() || newName.trim() === m.name) return;
+    machineRequest("PUT", url + "/name", { name: newName.trim() }).then(done);
+  } else if (btn.classList.contains("removal-code")) {
+    // Kaldırma kodu: sadece bu makineyi kaldırır (tepsi ikonu › Remove ya da Linux'ta komut)
+    apiJson(url + "/removal-code", { method: "POST" }).then((c) => {
+      const until = new Date(c.expires_at);
+      $("removal-for").textContent = t("machines.removal_for", { name: m.name });
+      $("removal-code").textContent = c.code;
+      $("removal-hint").textContent = t("machines.removal_hint", { name: m.name, time: pad(until.getHours()) + ":" + pad(until.getMinutes()) });
+      $("removal-command").textContent = "sudo superbackup-service remove " + c.code;
+      $("removal-new").hidden = false;
+      $("removal-new").scrollIntoView({ block: "nearest" });
+    }).catch((error) => fail(error.message));
+  } else if (btn.classList.contains("remove")) {
+    if (!await ask({ title: t("machines.remove_title", { name: m.name }), text: t("machines.remove_text"), ok: t("common.remove") })) return;
+    machineRequest("DELETE", url).then(done);
+  } else if (btn.classList.contains("cancel-removal")) {
+    machineRequest("POST", url + "/cancel-removal").then(done);
+  } else if (btn.classList.contains("delete-record")) {
+    const key = m.state === "removal_pending" ? "machines.delete_pending" : "machines.delete";
+    if (!await ask({ title: t(key + "_title", { name: m.name }), text: t(key + "_text"), ok: t("common.delete") })) return;
+    machineRequest("DELETE", url + "/record").then(done);
   }
-
-  if (!confirm(t("machines.remove_confirm", { name }))) return;
-  machineRequest("DELETE", "/machines/" + encodeURIComponent(id)).then((status) => {
-    if (status === 200) { loadMachines(); load(); } else fail(status);
-  });
+}
+$("machine-list").addEventListener("click", machineAction);
+$("removed-list").addEventListener("click", machineAction);
+$("removal-close").addEventListener("click", () => { $("removal-new").hidden = true; });
+$("removed-delete-all").addEventListener("click", async (e) => {
+  e.preventDefault();   // <summary> içinde: kutuyu açıp kapatmasın
+  if (!await ask({ title: t("machines.delete_all_title"), text: t("machines.delete_all_text"), ok: t("machines.delete_all") })) return;
+  machineRequest("DELETE", "/machines").then((status) => { if (status === 200) loadMachines(); });
 });
 $("log-client").addEventListener("change", loadLogs);
 $("log-level").addEventListener("change", loadLogs);
@@ -945,6 +1046,7 @@ function render() {
         <span class="chans" title="${esc(t("form.channels"))}">🔔 ${esc(jobChannelsText(j))}</span>
         <button class="edit" type="button" data-i="${i}">${esc(t("jobs.edit"))}</button>
         <button class="edit restore" type="button" data-i="${i}">${esc(t("jobs.restore"))}</button>
+        <button class="edit job-logs" type="button" data-i="${i}">${esc(t("jobs.logs"))}</button>
         <button class="del" type="button" data-i="${i}" aria-label="${esc(t("jobs.delete", { source: j.source }))}">×</button>
         ${statusHtml(j)}
       </div>`).join("")}
@@ -1032,7 +1134,22 @@ form.addEventListener("submit", (e) => {
   openForm(false);
 });
 
+// İşin "Logs" düğmesi: Loglar sekmesini o işin makinesi ve kaynak klasörüyle (arama) filtrelenmiş açar
+function showJobLogs(job) {
+  showTab("logs");
+  $("log-client").value = job.machine_id;
+  $("log-level").value = "";
+  $("log-since").value = "";
+  $("log-search").value = job.source;
+  loadLogs();
+}
+
 $("list").addEventListener("click", (e) => {
+  const logsBtn = e.target.closest(".job-logs");
+  if (logsBtn) {
+    showJobLogs(jobs[Number(logsBtn.dataset.i)]);
+    return;
+  }
   const restoreBtn = e.target.closest(".restore");
   if (restoreBtn) {
     showRestore(jobs[Number(restoreBtn.dataset.i)]);
@@ -1364,8 +1481,8 @@ $("account-language").addEventListener("change", () => {
 });
 
 // Bütün cihazlardan çıkış: bu tarayıcı da çıkış yapar
-$("logout-all").addEventListener("click", () => {
-  if (!confirm(t("settings.logout_all_confirm"))) return;
+$("logout-all").addEventListener("click", async () => {
+  if (!await ask({ title: t("settings.logout_all_title"), text: t("settings.logout_all_text"), ok: t("settings.logout_all") })) return;
   fetch(API_URL + "/account/logout-all", { method: "POST" }).finally(() => location.reload());
 });
 
@@ -1606,7 +1723,8 @@ function renderOverview() {
         const st = machineState(id);
         const count = jobs.filter((j) => j.machine_id === id).length;
         const active = st.running ? st.row.status.active.length : 0;
-        const meta = [st.row && st.row.status.os, t("jobs.count", { n: count }),
+        const pending = machineList.some((m) => m.id === id && m.state === "removal_pending");
+        const meta = [st.row && st.row.status.os, t("jobs.count", { n: count }), pending ? t("machines.pending") : "",
           st.offlineProblem ? t("overview.unreachable") : !st.online ? t("overview.offline") : active ? t("overview.copying", { n: active }) : ""]
           .filter(Boolean).join(" · ");
         return `<div class="mach">
@@ -1692,7 +1810,7 @@ function renderRuns(ids, today) {
   $("ov-runs").innerHTML = `<div class="tl">${html}</div>`;
 }
 
-const EVENT_BAD = new Set(["problem", "run_failed"]);
+const EVENT_BAD = new Set(["problem", "run_failed", "removal_waiting"]);
 
 // Sorunun kısa açıklaması: dil dosyasındaki "problem.<tür>.detail" yazısı (varsa) + hatanın kendisi (varsa)
 function problemDetail(kind, params) {
@@ -1714,6 +1832,10 @@ function eventDetail(e) {
   if (e.kind === "problem") return e.job || problemDetail(e.params.problem, e.params);
   if (e.kind === "resolved") return [e.job, t("event.problem_duration", { duration: problemDuration(e.params.seconds) })].filter(Boolean).join(" · ");
   if (e.kind === "restore") return e.params.path;
+  // Makine kuruldu / kaldırıldı: nereden, kim, hangi sürüm
+  if (e.kind === "machine_removed") return t(e.params.via.code, e.params.via.params);
+  if (["removal_requested", "removal_cancelled", "machine_deleted_pending"].includes(e.kind)) return t("machines.by_user", e.params);
+  if (e.kind === "machine_added" && e.params.version) return t("machines.version", e.params);
   return e.job;
 }
 

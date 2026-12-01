@@ -358,6 +358,21 @@
             <div class="box-head"><h2 data-t="settings.nav_machines"></h2><span class="hint" id="machine-count"></span></div>
             <p class="error" id="machine-error" role="alert" hidden></p>
             <div id="machine-list"></div>
+            <div class="enroll-new" id="removal-new" hidden>
+              <div class="enroll-code"><span id="removal-for"></span><code class="mono" id="removal-code"></code>
+                <button class="btn" type="button" data-copy="removal-code" data-t="common.copy"></button>
+                <button class="btn" type="button" id="removal-close" data-t="common.close"></button></div>
+              <p class="hint" id="removal-hint"></p>
+              <div class="cmd"><code class="mono" id="removal-command"></code><button class="btn" type="button" data-copy="removal-command" data-t="common.copy"></button></div>
+            </div>
+          </section>
+          <section class="box" id="removed-box" hidden>
+            <details id="removed-details" open>
+              <summary class="box-head"><h2><span data-t="machines.removed_title"></span> <span class="hint" id="removed-count"></span></h2>
+                <span class="hint" data-t="machines.removed_hint"></span>
+                <button class="btn" type="button" id="removed-delete-all" data-t="machines.delete_all"></button></summary>
+              <div id="removed-list"></div>
+            </details>
           </section>
           <section class="box enroll">
             <div class="box-head"><h2 data-t="machines.add_title"></h2><span class="hint" data-t="machines.add_hint"></span></div>
@@ -464,6 +479,18 @@
   </main>
 </div>
 
+  <!-- Onay ve soru penceresi (tarayıcının kendi küçük penceresi yerine): ask() açar -->
+  <dialog id="ask" aria-labelledby="ask-title">
+    <form method="dialog">
+      <h2 id="ask-title"></h2>
+      <div id="ask-text"></div>
+      <label id="ask-field" hidden><span id="ask-label"></span><input id="ask-input" type="text" autocomplete="off"></label>
+      <div class="ask-buttons">
+        <button class="btn" type="button" id="ask-cancel" data-t="common.cancel"></button>
+        <button class="btn primary" type="submit" id="ask-ok"></button>
+      </div>
+    </form>
+  </dialog>
 <script src="/assets/app.js"></script>
 </body>
 </html>
