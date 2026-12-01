@@ -1,20 +1,20 @@
 @echo off
-rem Windows kurulum dosyasini (output\backup-setup.exe) uretir. Bu klasorde cift tiklayarak ya da
+rem Windows kurulum dosyasini (output\superbackup-setup.exe) uretir. Bu klasorde cift tiklayarak ya da
 rem komut isteminde "build.bat" yazarak calistir. Gerekenler: Python ve Inno Setup (6 ya da 7).
 cd /d "%~dp0"
 
 echo [1/3] Python paketleri kuruluyor...
 python -m pip install -q -r "%~dp0..\requirements.txt" || goto :error
 
-echo [2/3] Servis exe'ye cevriliyor (PyInstaller)...
-python -m PyInstaller --noconfirm --clean --onedir --name backup-service ^
-  --distpath build\dist --workpath build\work --specpath build ^
-  --paths "%~dp0..\service" ^
-  --hidden-import win32timezone ^
-  --hidden-import targets.local.local ^
-  --hidden-import targets.pcloud.pcloud --hidden-import targets.pcloud.pcloud_storage ^
-  --hidden-import targets.gdrive.gdrive --hidden-import targets.gdrive.drive_storage ^
-  --collect-data googleapiclient ^
+echo [2/3] Servis derleniyor (Nuitka; ilk seferde uzun surer)...
+rem Servis Nuitka ile C'ye cevrilip derlenir: makineye .py dosyasi gitmez. Hedef turleri (targets) programin icinde.
+rem Gereken: Visual Studio Build Tools ("Desktop development with C++"). Nuitka eksik bir sey indirmek isterse kendisi indirir.
+python -m nuitka --standalone --assume-yes-for-downloads ^
+  --output-dir=build\nuitka --output-filename=superbackup-service.exe ^
+  --include-package=targets --include-module=win32timezone ^
+  --include-package-data=googleapiclient ^
+  --company-name=SuperBackup --product-name="SuperBackup Service" ^
+  --file-version=1.0.0 --product-version=1.0.0 --file-description="SuperBackup Service" ^
   "%~dp0..\service\service.py" || goto :error
 
 echo [3/3] Kurulum dosyasi derleniyor (Inno Setup)...
@@ -29,10 +29,10 @@ if not defined ISCC (
   echo Inno Setup bulunamadi. https://jrsoftware.org/isdl.php adresinden indirip kur, sonra build.bat'i tekrar calistir.
   goto :error
 )
-"%ISCC%" /Q backup-setup.iss || goto :error
+"%ISCC%" /Q superbackup-setup.iss || goto :error
 
 echo.
-echo Hazir: %~dp0output\backup-setup.exe
+echo Hazir: %~dp0output\superbackup-setup.exe
 pause
 exit /b 0
 

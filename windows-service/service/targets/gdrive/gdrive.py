@@ -4,8 +4,7 @@ Hedef "backup-project/linux-vm" ise ilk klasör (backup-project) kök, kalanı d
 Fonksiyonların açıklaması için targets/local.py'nin başına bakın.
 """
 import hashlib
-import os
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 FOLDER_MIME = "application/vnd.google-apps.folder"
 
@@ -25,14 +24,28 @@ class Target:
     def __init__(self, job, svc):
         self.svc = svc
         self.parts = folder_parts(job["target"])
-        self.token_path = os.path.join(svc.BASE_DIR, "token.json")              # python targets/gdrive/drive_storage.py ile bir kez oluşturulur
-        self.credentials_path = os.path.join(svc.BASE_DIR, "credentials.json")  # Google Cloud'dan indirilen OAuth dosyası
         self._storage = None
+
+    def credentials(self):
+        """Token makinede değil sunucuda: sunucu 1 saatlik geçici anahtar verir (sadece hafızada). Süresi dolunca
+        Google kütüphanesi refresh'i çağırır, yenisi sunucudan istenir."""
+        from google.oauth2.credentials import Credentials
+
+        def expiry(token):
+            # Google kütüphanesi zamanı saat dilimsiz UTC ister
+            return datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(seconds=token["expires_in"])
+
+        def refresh(request, scopes):
+            token = self.svc.cloud_token("gdrive", fresh=True)
+            return token["access_token"], expiry(token)
+
+        token = self.svc.cloud_token("gdrive")
+        return Credentials(token["access_token"], expiry=expiry(token), refresh_handler=refresh)
 
     def storage(self):
         if self._storage is None:
             from .drive_storage import DriveStorage
-            self._storage = DriveStorage(self.parts[0], self.token_path, self.credentials_path)
+            self._storage = DriveStorage(self.parts[0], credentials=self.credentials())
         return self._storage
 
     def find(self, names):
@@ -49,13 +62,15 @@ class Target:
         return "gdrive:" + "/".join(self.parts + [rel])
 
     def check(self):
-        # Google Drive için yerel hedef klasörü yok; token ve drive_storage.py hazır mı ona bakılır
-        if not os.path.exists(self.token_path):
-            return self.svc.err("target.gdrive.token_missing", path=self.token_path)
+        # Google Drive için yerel hedef klasörü yok; drive_storage.py hazır mı ve şirketin Drive hesabı sunucuda var mı
         try:
             from . import drive_storage  # noqa: F401
         except ImportError as error:
             return self.svc.err("target.gdrive.not_ready", error=self.svc.error_info(error))
+        try:
+            self.svc.cloud_token("gdrive")
+        except self.svc.ServiceError as error:
+            return self.svc.error_info(error)
         return None
 
     def save(self, src, rel, info):

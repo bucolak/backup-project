@@ -21,9 +21,12 @@ class InvalidPathError(ValueError):
 
 
 class PCloudStorage:
-    def __init__(self, root_name, token_file="pcloud_token.json"):
-        with open(token_file, "r", encoding="utf-8") as f:
-            token = json.load(f)
+    def __init__(self, root_name, token_file="pcloud_token.json", token=None):
+        # token: {"api", "access_token"}. Servis bunu sunucudan alıp verir (makinede token dosyası yok);
+        # verilmezse token_file okunur (elle denerken)
+        if token is None:
+            with open(token_file, "r", encoding="utf-8") as f:
+                token = json.load(f)
         self.api = token["api"]
         self.headers = {"Authorization": "Bearer " + token["access_token"]}
         self.root_id = self.get_or_create_folder(root_name, 0)

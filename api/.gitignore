@@ -7,6 +7,9 @@ logs/
 # pCloud token: asla Git'e girmesin
 pcloud_token.json
 
+# Bulut hesaplarının token'larını şifreleyen anahtar (cloud.py oluşturur): asla Git'e girmesin
+cloud.key
+
 # Geri yüklemede servisten gelen, henüz indirilmemiş dosyalar
 restore_tmp/
 

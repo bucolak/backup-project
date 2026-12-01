@@ -549,7 +549,7 @@ function showEnrollCode(c) {
   const until = new Date(c.expires_at);
   $("enroll-valid").textContent = t("machines.enroll_valid", { time: pad(until.getHours()) + ":" + pad(until.getMinutes()) });
   $("linux-command").textContent = linuxCommand(c.code);
-  $("windows-download").href = API_URL + "/downloads/backup-setup.exe";
+  $("windows-download").href = API_URL + "/downloads/superbackup-setup.exe";
   $("enroll-new").hidden = false;
 }
 

@@ -3,4 +3,4 @@ uvicorn
 requests
 sqlalchemy   # veritabanı (models.py)
 alembic      # veritabanı migration'ları (migrations/)
-cryptography   # sadece make_cert.py için
+cryptography   # make_cert.py ve bulut token'larının şifrelenmesi (cloud.py)

@@ -4,7 +4,6 @@ Hedef "backup-project/linux-vm" ise ilk klasör (backup-project) kök, kalanı d
 Fonksiyonların açıklaması için targets/local.py'nin başına bakın.
 """
 import hashlib
-import os
 from email.utils import parsedate_to_datetime
 
 
@@ -23,13 +22,13 @@ class Target:
     def __init__(self, job, svc):
         self.svc = svc
         self.parts = folder_parts(job["target"])
-        self.token_path = os.path.join(svc.BASE_DIR, "pcloud_token.json")
         self._storage = None
 
     def storage(self):
         if self._storage is None:
             from .pcloud_storage import PCloudStorage
-            self._storage = PCloudStorage(self.parts[0], token_file=self.token_path)
+            # Token makinede değil sunucuda: şirketin pCloud hesabının erişimi sunucudan istenir (sadece hafızada)
+            self._storage = PCloudStorage(self.parts[0], token=self.svc.cloud_token("pcloud"))
         return self._storage
 
     def remote(self, rel):
@@ -40,13 +39,15 @@ class Target:
         return "pcloud:" + "/".join(self.parts + [rel])
 
     def check(self):
-        # pCloud için yerel hedef klasörü yok; token ve pcloud_storage.py hazır mı ona bakılır
-        if not os.path.exists(self.token_path):
-            return self.svc.err("target.pcloud.token_missing", path=self.token_path)
+        # pCloud için yerel hedef klasörü yok; pcloud_storage.py hazır mı ve şirketin pCloud hesabı sunucuda var mı
         try:
             from . import pcloud_storage  # noqa: F401
         except ImportError as error:
             return self.svc.err("target.pcloud.not_ready", error=self.svc.error_info(error))
+        try:
+            self.svc.cloud_token("pcloud")
+        except self.svc.ServiceError as error:
+            return self.svc.error_info(error)
         return None
 
     def save(self, src, rel, info):

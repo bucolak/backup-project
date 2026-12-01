@@ -161,7 +161,7 @@ class DailyJsonHandler(logging.Handler):
         super().close()
 
 
-_logger = logging.getLogger("BackupService")
+_logger = logging.getLogger("SuperBackup")
 _logger.setLevel(logging.INFO)
 _logger.propagate = False
 
@@ -757,6 +757,42 @@ def release_space(reservation):
             reserved[reservation[0]] -= reservation[1]
 
 
+# ---------------- Bulut hesaplarının erişimi ----------------
+# pCloud / Google Drive token'ları makinede hiçbir dosyada durmaz: hedefi bulut olan iş çalışacağı zaman makinenin
+# şirketinin o türden hesabının erişimi sunucudan istenir (/machine/cloud-token/<tür>) ve sadece hafızada tutulur.
+# Drive'da gelen 1 saatlik geçici anahtardır; süresi dolmadan yenisi istenir. pCloud token'ı da saatte bir yeniden
+# istenir (sunucuda değiştirildiyse yenisi kullanılsın).
+CLOUD_TOKENS = {}                  # tür -> (erişim, son geçerlilik zamanı); sadece hafızada
+cloud_lock = threading.Lock()
+
+
+def cloud_token(kind, fresh=False):
+    """Bulut hesabının erişimi: pCloud {"api", "access_token"}; Drive {"access_token", "expires_in"}.
+    fresh: önbellektekini kullanma (Drive'ın anahtarı doldu, yenisi lazım)."""
+    with cloud_lock:
+        cached = CLOUD_TOKENS.get(kind)
+        if cached and not fresh and cached[1] - time.time() > 300:
+            return dict(cached[0], expires_in=int(cached[1] - time.time()))
+    if machine is None:
+        raise ServiceError("target.cloud_token_failed", error="no machine identity")
+    request = urllib.request.Request(API_URL + "/machine/cloud-token/" + kind, headers=machine_headers())
+    try:
+        with urllib.request.urlopen(request, timeout=20, context=API_SSL) as response:
+            token = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as error:
+        if error.code == 404:
+            raise ServiceError("target.cloud_account_missing", kind=kind)   # şirketin bu türden hesabı yok
+        if error.code == 409:
+            raise ServiceError("target.cloud_token_invalid", kind=kind)     # token çalışmıyor: yeniden eklenmeli
+        raise ServiceError("target.cloud_token_failed", error="HTTP %d" % error.code)
+    except (OSError, ValueError) as error:
+        raise ServiceError("target.cloud_token_failed", error=str(error))
+    lifetime = min(int(token.get("expires_in", 3600)), 3600)
+    with cloud_lock:
+        CLOUD_TOKENS[kind] = (token, time.time() + lifetime)
+    return dict(token, expires_in=lifetime)
+
+
 def available_target_types():
     """targets/ klasöründeki hedef türleri: her tür kendi klasöründe, aynı adlı dosyasıyla
     (targets/local/local.py -> "local", targets/pcloud/pcloud.py -> "pcloud" ...)."""
@@ -784,7 +820,7 @@ def helpers():
             BASE_DIR=BASE_DIR, CHUNK_SIZE=CHUNK_SIZE, TEMP_SUFFIX=TEMP_SUFFIX, stopping=stopping,
             lp=lp, norm_path=norm_path, calculate_hash=calculate_hash, clear_readonly=clear_readonly,
             reserve_space=reserve_space, release_space=release_space, list_files=list_files,
-            ServiceError=ServiceError, err=err, error_info=error_info)
+            ServiceError=ServiceError, err=err, error_info=error_info, cloud_token=cloud_token)
     return _helpers
 
 
@@ -1194,9 +1230,18 @@ def handle_stop(signum, frame):
     stop_event.set()   # ana döngü beklemeden uyansın
 
 
+# Eski sürümlerin makinede tuttuğu bulut token'ları: artık sunucuda (cloud_token), servis açılınca bunlar silinir
+OLD_TOKEN_FILES = ("pcloud_token.json", "token.json", "credentials.json", "pcloud_credentials.json")
+
+
 def run():
     """Servisin ana döngüsü (Windows'taki SvcDoRun'ın karşılığı)."""
     global last_api_check, last_status_report
+    for name in OLD_TOKEN_FILES:
+        try:
+            os.remove(os.path.join(BASE_DIR, name))
+        except OSError:
+            pass
     reload_config()   # önce ayarları oku: loglar doğru klasöre gitsin
     log.info("log.service_started")
     load_state()

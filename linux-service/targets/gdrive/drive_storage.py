@@ -55,8 +55,12 @@ def escape(name):
 
 
 class DriveStorage:
-    def __init__(self, root_name, token_file="token.json", credentials_file="credentials.json"):
-        self.service = build("drive", "v3", credentials=get_credentials(token_file, credentials_file))
+    def __init__(self, root_name, token_file="token.json", credentials_file="credentials.json", credentials=None):
+        # credentials: servis sunucudan aldığı geçici anahtarla verir (makinede token dosyası yok);
+        # verilmezse token_file okunur (elle denerken)
+        if credentials is None:
+            credentials = get_credentials(token_file, credentials_file)
+        self.service = build("drive", "v3", credentials=credentials)
         self.root_id = self.get_or_create_folder(root_name, "root")
 
     def find(self, name, parent_id, mime=None):

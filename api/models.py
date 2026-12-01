@@ -142,6 +142,22 @@ class Job(Base):
     backup_type: Mapped[str | None] = mapped_column(Text, server_default="full")
 
 
+class CloudAccount(Base):
+    # Şirketlerin bulut hesapları (pCloud, Google Drive): her şirketin her türden bir hesabı olur. Şimdilik sunucuda
+    # add_cloud.py ile eklenir (v2'de admin hesabından panelle).
+    # kind: pcloud / gdrive; name: bulut hesabının e-postası (bilgi için)
+    # secret: token dosyasının içeriği, sunucunun anahtarıyla şifreli (cloud.py; anahtar api/cloud.key, Git'e girmez).
+    #         Veritabanı ele geçse bile token okunamaz. Servis yedek alacağı zaman sunucudan ister, sadece hafızada tutar.
+    __tablename__ = "cloud_accounts"
+    __table_args__ = (UniqueConstraint("account_id", "kind"), {"sqlite_autoincrement": True})
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    account_id: Mapped[int] = mapped_column(Integer, ForeignKey("accounts.id", ondelete="CASCADE"))
+    kind: Mapped[str] = mapped_column(Text)
+    name: Mapped[str | None] = mapped_column(Text)
+    secret: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[str | None] = mapped_column(Text)
+
+
 class JobChannel(Base):
     # İşlerin bildirim kanalları (bir işin birden çok kanalı, bir kanalın birden çok işi olabilir).
     # channel_id: bildirim sistemindeki kanalın kimliği. İş silinince kanal bağları da silinir (CASCADE).

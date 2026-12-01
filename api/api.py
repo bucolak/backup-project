@@ -24,8 +24,9 @@ from sqlalchemy.exc import IntegrityError
 from starlette.background import BackgroundTask
 
 # Veritabanı bağlantısı ve tablolar models.py'de (SQLAlchemy)
-from models import (Account, AuthCode, EnrollCode, Event, Job, JobChannel, JobHealth, Log, LoginSession, Machine,
-                    MachineStatus, Problem, RestoreRequest, Run, Session, TrustedDevice)
+from models import (Account, AuthCode, CloudAccount, EnrollCode, Event, Job, JobChannel, JobHealth, Log, LoginSession,
+                    Machine, MachineStatus, Problem, RestoreRequest, Run, Session, TrustedDevice)
+import cloud   # şirketlerin bulut hesaplarının token'ları (şifreli)
 
 LOG_RETENTION_DAYS = 30   # API'de kaç günlük log tutulacak
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "web")   # panel: index.html, style.css, app.js, fonts/
@@ -36,7 +37,7 @@ LANG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lang")
 ROOT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 LINUX_SERVICE_DIR = os.path.join(ROOT_DIR, "linux-service")   # Linux kurulumunun indirdiği servis dosyaları
 DOWNLOADS_DIR = os.path.join(ROOT_DIR, "downloads")           # Windows kurulum dosyası (Git'te değil, elle konur)
-WINDOWS_SETUP = "backup-setup.exe"
+WINDOWS_SETUP = "superbackup-setup.exe"
 
 
 # ---------------- Diller ----------------
@@ -870,6 +871,27 @@ def get_jobs(session: Optional[str] = Cookie(None), x_machine_id: Optional[str] 
         for link in db.scalars(select(JobChannel).where(JobChannel.job_id.in_([job.id for job in jobs]))):
             channels.setdefault(link.job_id, []).append(link.channel_id)
     return [dict(job_dict(job), channel_ids=channels.get(job.id, [])) for job in jobs]
+
+
+@app.get("/machine/cloud-token/{kind}")
+def get_cloud_token(kind: str, machine_id: str = Depends(require_machine)):
+    # Servis: hedefi bulut (pCloud, Drive) olan iş çalışacağı zaman makinenin şirketinin o türden hesabının erişimini
+    # ister ve sadece hafızada tutar. Token'lar sunucuda şifreli (cloud.py); şirkete add_cloud.py ile eklenir.
+    # 404 cloud_account_missing: şirketin bu türden hesabı yok; 409 cloud_token_invalid: token çalışmıyor
+    # (iptal edilmiş ...), yeniden eklenmeli; 502 cloud_unreachable: Google'a ulaşılamadı
+    if kind not in cloud.KINDS:
+        raise HTTPException(404, "cloud_account_missing")
+    with Session() as db:
+        machine = db.get(Machine, machine_id)
+        row = db.scalar(select(CloudAccount).where(CloudAccount.account_id == machine.account_id,
+                                                   CloudAccount.kind == kind)) if machine.account_id else None
+    if row is None:
+        raise HTTPException(404, "cloud_account_missing")
+    try:
+        return cloud.machine_token(row)
+    except cloud.CloudError as error:
+        raise HTTPException(409 if error.code == "cloud.token_invalid" else 502,
+                            "cloud_token_invalid" if error.code == "cloud.token_invalid" else "cloud_unreachable")
 
 
 def own_machines(account_id):

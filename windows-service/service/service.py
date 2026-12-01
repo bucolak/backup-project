@@ -22,37 +22,55 @@ from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from zipfile import ZIP_DEFLATED, ZipFile
 
+import base64
+
 import servicemanager
+import win32crypt
 import win32event
 import win32service
 import win32serviceutil
 
-# Servisin klasörü: kurulum dosyasıyla kurulduysa (PyInstaller ile .exe'ye çevrilmiş) exe'nin klasörü,
-# python service.py ile çalıştırılıyorsa service.py'nin klasörü
-if getattr(sys, "frozen", False):
-    BASE_DIR = os.path.dirname(sys.executable)
+# Servisin klasörleri:
+# - BASE_DIR: programın kendisi (kurulumda C:\Program Files\SuperBackup). Nuitka ile derlenmiş: kod makine koduna
+#   çevrilmiş, klasörde .py dosyası yok; hedef türleri (targets) de programın içinde.
+# - DATA_DIR: makineye özel bütün veriler (kimlik, ayarlar, durum, geçmiş, loglar; bulut token'ları sunucuda):
+#   C:\ProgramData\SuperBackup. Bu klasöre sadece SYSTEM (yani bu servis) girebilir; servis her açılışta
+#   izinleri böyle ayarlar. Kullanıcılar da yöneticiler de klasörü açamaz.
+# python service.py ile çalıştırılıyorsa (geliştirirken) ikisi de service.py'nin klasörü.
+# Derlenmiş mi: Nuitka derlediği koda __compiled__ koyar (PyInstaller sys.frozen koyardı)
+INSTALLED = "__compiled__" in globals() or getattr(sys, "frozen", False)
+if INSTALLED:
+    BASE_DIR = os.path.dirname(os.path.abspath(sys.executable))
+    DATA_DIR = os.path.join(os.environ.get("ProgramData", r"C:\ProgramData"), "SuperBackup")
 else:
     BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
-TARGETS_DIR = os.path.join(BASE_DIR, "targets")   # her hedef türü burada kendi klasöründe: local/, pcloud/, gdrive/ ...
-MACHINE_PATH = os.path.join(BASE_DIR, "machine.json")   # API'nin verdiği kimlik: id + gizli anahtar
-ENROLL_PATH = os.path.join(BASE_DIR, "enroll.json")   # kurulumun yazdığı kurulum kodu: {"code"}; kayıttan sonra silinir
+    DATA_DIR = BASE_DIR
+CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
+MACHINE_PATH = os.path.join(DATA_DIR, "machine.json")   # API'nin verdiği kimlik: id + gizli anahtar
+ENROLL_PATH = os.path.join(DATA_DIR, "enroll.json")   # kurulumun bıraktığı kurulum kodu: {"code"}; kayıttan sonra silinir
+# Kurulum DATA_DIR'e yazamaz: dosyaları BASE_DIR'e bırakır, servis açılınca DATA_DIR'e taşır (kapıdaki görevliye
+# bırakılan bavul gibi). Taşınan dosya BASE_DIR'den silinir.
+HANDOFF_FILES = ("server.json", "enroll.json")
+# Eski sürümlerin makinede tuttuğu bulut token'ları: artık sunucuda (cloud_token), servis açılınca bunlar silinir
+OLD_TOKEN_FILES = ("pcloud_token.json", "token.json", "credentials.json", "pcloud_credentials.json")
+# Kaldırıcının bıraktığı not: servis bunu görünce DATA_DIR'i siler (kaldırıcı oraya giremez)
+UNINSTALL_FLAG = os.path.join(BASE_DIR, "uninstall.flag")
 
-# targets/ klasörü service.py'nin yanında;
-# servis hangi klasörde çalışırsa çalışsın bulunabilsin
-sys.path.insert(0, BASE_DIR)
-STATE_PATH = os.path.join(BASE_DIR, "state.json")
-STATUS_PATH = os.path.join(BASE_DIR, "status.json")
-HISTORY_PATH = os.path.join(BASE_DIR, "history.json")
+# Geliştirirken targets/ klasörü service.py'nin yanında; servis hangi klasörde çalışırsa çalışsın bulunabilsin.
+# Derlenmişte targets programın içinde; klasöre bakılmaz (oraya konan .py dosyası da yüklenmez).
+if not INSTALLED:
+    sys.path.insert(0, BASE_DIR)
+STATE_PATH = os.path.join(DATA_DIR, "state.json")
+STATUS_PATH = os.path.join(DATA_DIR, "status.json")
+HISTORY_PATH = os.path.join(DATA_DIR, "history.json")
 TEMP_SUFFIX = ".bksvc.part"   # servisin geçici dosyalarının uzantısı; taramada atlanır
 WORKERS = 4
 CHUNK_SIZE = 1024 * 1024   # 1 MB
 DEFAULT_RETRY = {"count": 3, "delay": 60}   # 3 kez, 60 saniye arayla
 ACCESS_RECHECK = 60   # kaynak/hedef izin sorunu varsa kaç saniyede bir tekrar bakılacak
-# API'nin adresi servis klasöründeki server.json'da: {"api_url": "https://..."} (servis açılırken bir kez okunur)
-SERVER_PATH = os.path.join(BASE_DIR, "server.json")
-with open(SERVER_PATH, encoding="utf-8") as _f:
-    API_URL = json.load(_f)["api_url"]
+# API'nin adresi DATA_DIR'deki server.json'da: {"api_url": "https://..."} (servis açılırken okunur: load_api_url)
+SERVER_PATH = os.path.join(DATA_DIR, "server.json")
+API_URL = None
 API_CHECK_SECONDS = 30                    # API'ye kaç saniyede bir sorulacak
 STATUS_REPORT_SECONDS = 5                 # durum (sonuçlar ve ilerleme) ve yeni loglar API'ye kaç saniyede bir gönderilecek
 PENDING_LOGS_MAX = 5000                   # API'ye gönderilmeyi bekleyen en fazla log satırı
@@ -62,7 +80,7 @@ LOG_NAME_RE = re.compile(r"^log_(\d{4}-\d{2}-\d{2})\.jsonl$")
 
 # config.json'daki "settings" bölümünde yazılmayan ayarlar için varsayılanlar
 DEFAULT_SETTINGS = {
-    "log_dir": "logs",            # log klasörü (göreli ise service.py'nin yanında)
+    "log_dir": "logs",            # log klasörü (göreli ise DATA_DIR'in içinde: sadece SYSTEM girebilir)
     "log_retention_days": 30,     # kaç günlük log tutulacak (0 = hiç silme)
     "history_max": 1000,          # history.json'da tutulacak son biten dosya sayısı
     "min_free_mb": 100            # hedef diskte her zaman boş bırakılacak alan
@@ -157,7 +175,7 @@ class DailyJsonHandler(logging.Handler):
             day = datetime.fromtimestamp(record.created).date().isoformat()
             if day != self.day:
                 self._open(day)   # gün değişti: yeni dosyaya geç
-            self.stream.write(self.format(record) + "\n")
+            self.stream.write(encrypt_line(self.format(record)) + "\n")   # her satır ayrı şifreli
             self.stream.flush()
         except Exception:
             self.handleError(record)
@@ -169,7 +187,7 @@ class DailyJsonHandler(logging.Handler):
         super().close()
 
 
-_logger = logging.getLogger("BackupService")
+_logger = logging.getLogger("SuperBackup")
 _logger.setLevel(logging.INFO)
 _logger.propagate = False
 
@@ -232,7 +250,7 @@ def apply_log_settings():
     global log_settings
     folder = settings["log_dir"]
     if not os.path.isabs(folder):
-        folder = os.path.join(BASE_DIR, folder)
+        folder = os.path.join(DATA_DIR, folder)
     wanted = (folder, settings["log_retention_days"])
     if wanted == log_settings:
         return
@@ -247,7 +265,10 @@ def apply_log_settings():
     log_settings = wanted
 
 
-apply_log_settings()   # config okunana kadar varsayılan ayarlarla logla
+# Config okunana kadar varsayılan ayarlarla logla. Kurulum ve kaldırma komutlarında (yönetici olarak, exe install /
+# remove ...) log açılmaz: log klasörü DATA_DIR'de ve oraya sadece SYSTEM girebilir.
+if not (INSTALLED and len(sys.argv) > 1):
+    apply_log_settings()
 
 # Log satırları dosyaya yazılırken bir kopyası da API'ye gönderilmek üzere biriktirilir
 api_log_handler = ApiLogHandler()
@@ -306,8 +327,7 @@ def register_machine():
     global machine, register_error
     if os.path.exists(MACHINE_PATH):
         try:
-            with open(MACHINE_PATH, encoding="utf-8") as f:
-                machine = json.load(f)
+            machine = read_json(MACHINE_PATH)
         except (OSError, ValueError) as error:
             if not register_error:
                 log.error("log.machine_file_unreadable", error=error_info(error))
@@ -315,8 +335,7 @@ def register_machine():
         return
 
     try:
-        with open(ENROLL_PATH, encoding="utf-8") as f:
-            code = json.load(f)["code"]
+        code = read_json(ENROLL_PATH)["code"]
     except (OSError, ValueError, KeyError):
         if not register_error:
             log.error("log.enroll_missing")   # kurulum kodu yok: kurulum yeniden çalıştırılmalı
@@ -391,20 +410,80 @@ def sync_from_api():
 
 
 def read_config():
-    with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-        return json.load(f)
+    return read_json(CONFIG_PATH)
 
 
 def now_text():
     return datetime.now().isoformat(timespec="seconds")
 
 
-def write_json(path, data):
-    """Önce geçici dosyaya yazar, sonra tek adımda yerine koyar; yarım dosya oluşmaz."""
+# ---------------- Şifreleme (Windows DPAPI) ----------------
+# DATA_DIR'deki bütün dosyalar (kimlik, ayarlar, durum, geçmiş, loglar) şifreli yazılır. Anahtarı Windows
+# tutar ve SYSTEM hesabına bağlıdır: şifreyi sadece bu makinedeki SYSTEM (yani servis) çözebilir. Dosya başka bir
+# bilgisayara kopyalanırsa hiç açılmaz. Geliştirirken (python service.py) şifreleme yok.
+ENCRYPTED_MARK = b"SUPERBACKUP-DPAPI-1\n"   # şifreli dosyanın başı: şifresiz dosyadan ayırmak için
+ENTROPY = b"SuperBackup"                    # ek anahtar: SYSTEM'de çalışan başka bir program da kendiliğinden çözemesin
+UI_FORBIDDEN = 0x1                          # CRYPTPROTECT_UI_FORBIDDEN: servis ekrana bir şey soramaz
+
+
+def encrypt(data):
+    if not INSTALLED:
+        return data
+    return ENCRYPTED_MARK + win32crypt.CryptProtectData(data, None, ENTROPY, None, None, UI_FORBIDDEN)
+
+
+def decrypt(raw):
+    """Şifresiz dosya da okunur (kurulumun bıraktığı, elle konan ya da eski sürümden kalan); servis açılırken
+    seal_files() onları şifreler."""
+    if raw.startswith(ENCRYPTED_MARK):
+        return win32crypt.CryptUnprotectData(raw[len(ENCRYPTED_MARK):], ENTROPY, None, None, UI_FORBIDDEN)[1]
+    return raw
+
+
+def read_file(path):
+    with open(path, "rb") as f:
+        return decrypt(f.read())
+
+
+def write_file(path, data):
+    """Şifreleyip önce geçici dosyaya yazar, sonra tek adımda yerine koyar; yarım dosya oluşmaz."""
     temp_path = path + ".tmp"
-    with open(temp_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=4)
+    with open(temp_path, "wb") as f:
+        f.write(encrypt(data))
     os.replace(temp_path, path)
+
+
+def read_json(path):
+    return json.loads(read_file(path).decode("utf-8-sig"))
+
+
+def write_json(path, data):
+    write_file(path, json.dumps(data, ensure_ascii=False, indent=4).encode("utf-8"))
+
+
+def encrypt_line(text):
+    """Log dosyasının bir satırı: şifreli hali tek satır olsun diye base64'e çevrilir."""
+    if not INSTALLED:
+        return text
+    return base64.b64encode(encrypt(text.encode("utf-8"))).decode("ascii")
+
+
+def seal_files():
+    """DATA_DIR'de şifresiz kalmış .json dosyalarını (kurulumun bıraktığı, eski sürümden
+    taşınanlar) şifreler. Servis her açılışta çağırır."""
+    if not INSTALLED:
+        return
+    for name in os.listdir(DATA_DIR):
+        path = os.path.join(DATA_DIR, name)
+        if not name.endswith(".json") or not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "rb") as f:
+                raw = f.read()
+            if not raw.startswith(ENCRYPTED_MARK):
+                write_file(path, raw)
+        except OSError as error:
+            log.error("log.encrypt_failed", path=path, error=error_info(error))
 
 
 def state_key(key):
@@ -415,8 +494,7 @@ def state_key(key):
 def load_state():
     """Servis açılırken son çalışma zamanlarını ve bekleyen yeniden denemeleri state.json'dan okur."""
     try:
-        with open(STATE_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        data = read_json(STATE_PATH)
     except FileNotFoundError:
         return
     except (OSError, ValueError) as error:
@@ -765,15 +843,47 @@ def release_space(reservation):
             reserved[reservation[0]] -= reservation[1]
 
 
-def available_target_types():
-    """targets/ klasöründeki hedef türleri: her tür kendi klasöründe, aynı adlı dosyasıyla
-    (targets/local/local.py -> "local", targets/pcloud/pcloud.py -> "pcloud" ...)."""
+# ---------------- Bulut hesaplarının erişimi ----------------
+# pCloud / Google Drive token'ları makinede hiçbir dosyada durmaz: hedefi bulut olan iş çalışacağı zaman makinenin
+# şirketinin o türden hesabının erişimi sunucudan istenir (/machine/cloud-token/<tür>) ve sadece hafızada tutulur.
+# Drive'da gelen 1 saatlik geçici anahtardır; süresi dolmadan yenisi istenir. pCloud token'ı da saatte bir yeniden
+# istenir (sunucuda değiştirildiyse yenisi kullanılsın).
+CLOUD_TOKENS = {}                  # tür -> (erişim, son geçerlilik zamanı); sadece hafızada
+cloud_lock = threading.Lock()
+
+
+def cloud_token(kind, fresh=False):
+    """Bulut hesabının erişimi: pCloud {"api", "access_token"}; Drive {"access_token", "expires_in"}.
+    fresh: önbellektekini kullanma (Drive'ın anahtarı doldu, yenisi lazım)."""
+    with cloud_lock:
+        cached = CLOUD_TOKENS.get(kind)
+        if cached and not fresh and cached[1] - time.time() > 300:
+            return dict(cached[0], expires_in=int(cached[1] - time.time()))
+    if machine is None:
+        raise ServiceError("target.cloud_token_failed", error="no machine identity")
+    request = urllib.request.Request(API_URL + "/machine/cloud-token/" + kind, headers=machine_headers())
     try:
-        names = os.listdir(TARGETS_DIR)
-    except OSError:
-        return []
-    return sorted(name for name in names
-                  if not name.startswith("_") and os.path.isfile(os.path.join(TARGETS_DIR, name, name + ".py")))
+        with urllib.request.urlopen(request, timeout=20, context=API_SSL) as response:
+            token = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as error:
+        if error.code == 404:
+            raise ServiceError("target.cloud_account_missing", kind=kind)   # şirketin bu türden hesabı yok
+        if error.code == 409:
+            raise ServiceError("target.cloud_token_invalid", kind=kind)     # token çalışmıyor: yeniden eklenmeli
+        raise ServiceError("target.cloud_token_failed", error="HTTP %d" % error.code)
+    except (OSError, ValueError) as error:
+        raise ServiceError("target.cloud_token_failed", error=str(error))
+    lifetime = min(int(token.get("expires_in", 3600)), 3600)
+    with cloud_lock:
+        CLOUD_TOKENS[kind] = (token, time.time() + lifetime)
+    return dict(token, expires_in=lifetime)
+
+
+def available_target_types():
+    """Hedef türleri: targets/__init__.py'deki liste (her tür kendi klasöründe, aynı adlı dosyasıyla:
+    targets/local/local.py -> "local" ...). Program derlendiği için klasöre bakılmaz, türler programın içinde."""
+    import targets
+    return sorted(targets.TYPES)
 
 
 def target_module(target_type):
@@ -789,10 +899,10 @@ def helpers():
     global _helpers
     if _helpers is None:
         _helpers = SimpleNamespace(
-            BASE_DIR=BASE_DIR, CHUNK_SIZE=CHUNK_SIZE, TEMP_SUFFIX=TEMP_SUFFIX, stopping=stopping,
+            BASE_DIR=BASE_DIR, DATA_DIR=DATA_DIR, CHUNK_SIZE=CHUNK_SIZE, TEMP_SUFFIX=TEMP_SUFFIX, stopping=stopping,
             lp=lp, norm_path=norm_path, calculate_hash=calculate_hash, clear_readonly=clear_readonly,
             reserve_space=reserve_space, release_space=release_space, list_files=list_files,
-            ServiceError=ServiceError, err=err, error_info=error_info)
+            ServiceError=ServiceError, err=err, error_info=error_info, cloud_token=cloud_token)
     return _helpers
 
 
@@ -1165,8 +1275,7 @@ def report_status(data):
 
 def load_history():
     try:
-        with open(HISTORY_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        data = read_json(HISTORY_PATH)
     except FileNotFoundError:
         return
     except (OSError, ValueError) as error:
@@ -1192,10 +1301,88 @@ def write_history():
             history_dirty = True   # yazılamadı, bir sonraki saniye tekrar denenir
 
 
+# ---------------- Kilitli veri klasörü ----------------
+def lock_data_dir():
+    """DATA_DIR'i oluşturur ve izinlerini "sadece SYSTEM" yapar (sahibi de SYSTEM). İçindeki dosyalar ve klasörler
+    bu izni miras alır. Kurulmuş servis (SYSTEM) her açılışta çağırır."""
+    os.makedirs(DATA_DIR, exist_ok=True)
+    if not INSTALLED:
+        return
+    import ntsecuritycon
+    import win32security
+    system = win32security.CreateWellKnownSid(win32security.WinLocalSystemSid)
+    dacl = win32security.ACL()
+    dacl.AddAccessAllowedAceEx(win32security.ACL_REVISION,
+                               ntsecuritycon.OBJECT_INHERIT_ACE | ntsecuritycon.CONTAINER_INHERIT_ACE,
+                               ntsecuritycon.FILE_ALL_ACCESS, system)
+    # PROTECTED: üst klasörden (C:\ProgramData) izin miras alınmasın, sadece bu liste geçerli olsun
+    win32security.SetNamedSecurityInfo(
+        DATA_DIR, win32security.SE_FILE_OBJECT,
+        win32security.OWNER_SECURITY_INFORMATION | win32security.DACL_SECURITY_INFORMATION
+        | win32security.PROTECTED_DACL_SECURITY_INFORMATION,
+        system, None, dacl, None)
+
+
+def move_in(source, name):
+    """Dosyayı DATA_DIR'e taşır: kopyalayıp asıl dosyayı siler. (Kopyalanan dosya DATA_DIR'in iznini alır;
+    yerinden taşınan dosya eski izinlerini koruyacağı için taşıma yerine kopyalama.)"""
+    target = os.path.join(DATA_DIR, name)
+    if not os.path.exists(target) or name in HANDOFF_FILES:
+        shutil.copyfile(source, target)
+    os.remove(source)
+
+
+def take_handoff():
+    """Kurulumun BASE_DIR'e bıraktıklarını DATA_DIR'e taşır. Eski sürümden (veriler Program Files'ta) kalan kimlik,
+    ayarlar ve durum dosyaları da taşınır; eski loglar ve eski token dosyaları silinir."""
+    if DATA_DIR == BASE_DIR:
+        return
+    if os.path.isfile(os.path.join(BASE_DIR, "enroll.json")):
+        # Yeni kurulum koduyla kuruldu: makine bu kodla yeni kimlik alacak, eski kimlik silinir
+        for name in ("machine.json",):
+            for folder in (DATA_DIR, BASE_DIR):
+                try:
+                    os.remove(os.path.join(folder, name))
+                except OSError:
+                    pass
+    for name in HANDOFF_FILES + ("machine.json", "config.json", "state.json", "history.json"):
+        source = os.path.join(BASE_DIR, name)
+        if os.path.isfile(source):
+            move_in(source, name)
+    for name in ("status.json", "machine.json.old") + OLD_TOKEN_FILES:
+        try:
+            os.remove(os.path.join(BASE_DIR, name))
+        except OSError:
+            pass
+    for name in OLD_TOKEN_FILES:
+        try:
+            os.remove(os.path.join(DATA_DIR, name))
+        except OSError:
+            pass
+    shutil.rmtree(os.path.join(BASE_DIR, "logs"), ignore_errors=True)
+
+
+def load_api_url():
+    """API'nin adresi DATA_DIR'deki server.json'da: {"api_url": "https://..."}"""
+    global API_URL
+    API_URL = read_json(SERVER_PATH)["api_url"]
+
+
+def uninstalling():
+    """Kaldırıcı not bıraktıysa: DATA_DIR'i (kimlik, ayarlar, loglar) sil. True: kaldırılıyor."""
+    if not os.path.exists(UNINSTALL_FLAG):
+        return False
+    logging.shutdown()   # log dosyası kapansın, silinebilsin
+    shutil.rmtree(DATA_DIR, ignore_errors=True)
+    return True
+
+
 class BackupService(win32serviceutil.ServiceFramework):
-    _svc_name_ = "BackupService"
-    _svc_display_name_ = "Yedekleme Servisi"
-    _svc_description_ = "Yedekleme projesinin servisi"
+    # Windows'ta Hizmetler (services.msc) ekranında görünen ad ve açıklama
+    _svc_name_ = "superbackup-service"
+    _svc_display_name_ = "SuperBackup Service"
+    _svc_description_ = ("Backs up folders on this computer to the destinations (local disk, pCloud, Google Drive) "
+                         "set in the company's SuperBackup panel. Backups run on the schedule set in the panel.")
 
     def __init__(self, args):
         super().__init__(args)
@@ -1209,6 +1396,13 @@ class BackupService(win32serviceutil.ServiceFramework):
 
     def SvcDoRun(self):
         global last_api_check, last_status_report
+        # Önce veri klasörü: sadece SYSTEM; kaldırıcı not bıraktıysa veriler silinir ve servis başlamaz
+        lock_data_dir()
+        if uninstalling():
+            return
+        take_handoff()       # kurulumun bıraktıkları (sunucunun adresi, kod); eski token dosyaları silinir
+        seal_files()         # şifresiz gelenler şifrelenir
+        load_api_url()
         reload_config()   # önce ayarları oku: loglar doğru klasöre gitsin
         log.info("log.service_started")
         load_state()
@@ -1337,14 +1531,16 @@ class BackupService(win32serviceutil.ServiceFramework):
             write_history()
 
         log.info("log.service_stopped")
+        uninstalling()   # kaldırıcı servisi durdurduysa veriler silinir
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 1 and getattr(sys, "frozen", False):
+    if len(sys.argv) == 1 and INSTALLED:
         # Windows servisi başlatıyor (exe argümansız çalıştırıldı): servisi Windows'un servis yöneticisine bağla
         servicemanager.Initialize()
         servicemanager.PrepareToHostSingle(BackupService)
         servicemanager.StartServiceCtrlDispatcher()
     else:
-        # Komut satırı: install / start / stop / remove ... (kurulum dosyası da bunları kullanır)
+        # Komut satırı (geliştirirken): install / start / stop / remove ... Kurulum dosyası servisi Windows'un kendi
+        # aracıyla (sc.exe) kaydeder; derlenmiş programda bu komutlar servisi yanlış yola kaydedebilir.
         win32serviceutil.HandleCommandLine(BackupService)
