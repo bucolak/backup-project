@@ -4,6 +4,7 @@ Hedef "backup-project/linux-vm" ise ilk klasör (backup-project) kök, kalanı d
 Fonksiyonların açıklaması için targets/local.py'nin başına bakın.
 """
 import hashlib
+import os
 from datetime import datetime
 
 FOLDER_MIME = "application/vnd.google-apps.folder"
@@ -23,15 +24,15 @@ def validate(item, svc):
 class Target:
     def __init__(self, job, svc):
         self.svc = svc
-        self.job = job
         self.parts = folder_parts(job["target"])
+        self.token_path = os.path.join(svc.BASE_DIR, "token.json")              # python targets/gdrive/drive_storage.py ile bir kez oluşturulur
+        self.credentials_path = os.path.join(svc.BASE_DIR, "credentials.json")  # Google Cloud'dan indirilen OAuth dosyası
         self._storage = None
 
     def storage(self):
-        # Drive'ın erişimi sunucudan (svc.cloud_token): 1 saatlik anahtar, sadece hafızada; süresi dolunca yenisi istenir
         if self._storage is None:
             from .drive_storage import DriveStorage
-            self._storage = DriveStorage(self.parts[0], lambda fresh: self.svc.cloud_token(self.job, fresh))
+            self._storage = DriveStorage(self.parts[0], self.token_path, self.credentials_path)
         return self._storage
 
     def find(self, names):
@@ -48,15 +49,13 @@ class Target:
         return "gdrive:" + "/".join(self.parts + [rel])
 
     def check(self):
-        # Google Drive için yerel hedef klasörü yok; bulut hesabının erişimi sunucudan alınabiliyor mu ona bakılır
+        # Google Drive için yerel hedef klasörü yok; token ve drive_storage.py hazır mı ona bakılır
+        if not os.path.exists(self.token_path):
+            return self.svc.err("target.gdrive.token_missing", path=self.token_path)
         try:
             from . import drive_storage  # noqa: F401
         except ImportError as error:
             return self.svc.err("target.gdrive.not_ready", error=self.svc.error_info(error))
-        try:
-            self.svc.cloud_token(self.job)
-        except self.svc.ServiceError as error:
-            return self.svc.err(error.code, **error.params)
         return None
 
     def save(self, src, rel, info):

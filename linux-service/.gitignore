@@ -17,6 +17,3 @@ api_ca.crt
 config.json
 machine.json
 enroll.json
-# Derleme çıktıları (build-linux.bat üretir)
-build/out/
-build/*.tar.gz

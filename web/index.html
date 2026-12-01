@@ -216,12 +216,6 @@
       <label for="target-type" data-t="form.target_type"></label>
       <select id="target-type"></select>
     </div>
-    <!-- Hedef bulutsa (pCloud, Drive): hangi bulut hesabına -->
-    <div class="field" id="cloud-field" hidden>
-      <label for="cloud-account" data-t="form.cloud_account"></label>
-      <select id="cloud-account"></select>
-      <p class="hint" id="cloud-account-hint" hidden></p>
-    </div>
     <div class="field">
       <label for="target" id="target-label" data-t="form.target"></label>
       <input class="path" type="text" id="target" autocomplete="off" spellcheck="false">
@@ -356,7 +350,6 @@
       <nav class="subnav" data-t-aria-label="tab.settings">
         <button type="button" class="sub" id="sub-machines" data-t="settings.nav_machines"></button>
         <button type="button" class="sub" id="sub-channels" data-t="settings.nav_channels"></button>
-        <button type="button" class="sub" id="sub-clouds" data-t="settings.nav_clouds"></button>
         <button type="button" class="sub" id="sub-account" data-t="settings.nav_account"></button>
       </nav>
       <div class="panes">
@@ -439,28 +432,6 @@
           </form>
         </div>
 
-        <!-- Bulut hesapları: pCloud / Google Drive bir kere bağlanır, işler listeden seçer -->
-        <div id="pane-clouds" class="pane" hidden>
-          <section class="box">
-            <div class="box-head"><h2 data-t="settings.nav_clouds"></h2><span class="hint" data-t="clouds.hint"></span></div>
-            <p class="error" id="cloud-error" role="alert" hidden></p>
-            <p class="ok-msg" id="cloud-ok" role="status" hidden></p>
-            <div id="cloud-list"></div>
-            <div class="cloud-connect">
-              <button class="btn" type="button" id="connect-pcloud" data-t="clouds.connect_pcloud"></button>
-              <button class="btn" type="button" id="connect-gdrive" data-t="clouds.connect_gdrive"></button>
-              <span class="hint" id="cloud-unavailable" hidden></span>
-            </div>
-            <div class="enroll-new" id="drive-box" hidden>
-              <p class="hint" id="drive-step1"></p>
-              <div class="enroll-code"><code class="mono" id="drive-code"></code>
-                <button class="btn" type="button" data-copy="drive-code" data-t="common.copy"></button>
-                <a class="btn" id="drive-open" target="_blank" rel="noopener" data-t="clouds.drive_open"></a></div>
-              <p class="hint"><span class="spin" aria-hidden="true"></span> <span data-t="clouds.drive_waiting"></span></p>
-              <button class="btn" type="button" id="drive-cancel" data-t="common.cancel"></button>
-            </div>
-          </section>
-        </div>
         <div id="pane-account" class="pane" hidden>
           <section class="box">
             <div class="box-head"><h2 data-t="settings.account_title"></h2></div>

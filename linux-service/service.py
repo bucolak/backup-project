@@ -25,13 +25,9 @@ from zipfile import ZIP_DEFLATED, ZipFile
 import signal
 import subprocess
 
-# Servisin klasörü (/opt/superbackup): program (Nuitka ile derlenmiş: superbackup-service) ve makineye özel
-# veriler. Klasöre sadece root girebilir (chmod 700). Geliştirirken service.py'nin klasörü.
-COMPILED = "__compiled__" in globals()
-# Çalışan programın kendisi (derlenmişte sys.executable gerçek bir dosyayı göstermez, sys.argv[0] gösterir)
-PROGRAM = os.path.abspath(sys.argv[0]) if COMPILED else os.path.abspath(__file__)
-BASE_DIR = os.path.dirname(PROGRAM)
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
+TARGETS_DIR = os.path.join(BASE_DIR, "targets")   # her hedef türü burada kendi klasöründe: local/, pcloud/, gdrive/ ...
 VERSION = "1.0.0"   # servisin sürümü (kurulumda sunucuya gider; panelde ve e-postada görünür)
 MACHINE_PATH = os.path.join(BASE_DIR, "machine.json")   # API'nin verdiği kimlik: id + gizli anahtar
 ENROLL_PATH = os.path.join(BASE_DIR, "enroll.json")   # kurulumun yazdığı kurulum kodu: {"code"}; kayıttan sonra silinir
@@ -49,11 +45,8 @@ DEFAULT_RETRY = {"count": 3, "delay": 60}   # 3 kez, 60 saniye arayla
 ACCESS_RECHECK = 60   # kaynak/hedef izin sorunu varsa kaç saniyede bir tekrar bakılacak
 # API'nin adresi servis klasöründeki server.json'da: {"api_url": "https://..."} (servis açılırken bir kez okunur)
 SERVER_PATH = os.path.join(BASE_DIR, "server.json")
-try:
-    with open(SERVER_PATH, encoding="utf-8") as _f:
-        API_URL = json.load(_f)["api_url"]
-except (OSError, ValueError, KeyError):
-    API_URL = None   # kurulum tamamlanmamış: servis açılamaz (run), komut da sunucuya soramaz
+with open(SERVER_PATH, encoding="utf-8") as _f:
+    API_URL = json.load(_f)["api_url"]
 API_CHECK_SECONDS = 30                    # API'ye kaç saniyede bir sorulacak
 STATUS_REPORT_SECONDS = 5                 # durum (sonuçlar ve ilerleme) ve yeni loglar API'ye kaç saniyede bir gönderilecek
 PENDING_LOGS_MAX = 5000                   # API'ye gönderilmeyi bekleyen en fazla log satırı
@@ -777,43 +770,15 @@ def release_space(reservation):
             reserved[reservation[0]] -= reservation[1]
 
 
-# ---------------- Bulut hesaplarının erişimi (İş 3) ----------------
-# pCloud / Google Drive token'ları makinede hiçbir dosyada durmaz: iş yedek alacağı zaman sunucudan istenir
-# (/machine/cloud-token/<bulut hesabı>) ve sadece hafızada tutulur. Drive'ın anahtarı 1 saatliktir;
-# süresi dolmadan yenisi istenir.
-CLOUD_TOKENS = {}                  # bulut hesabı id -> (token, son geçerlilik zamanı); sadece hafızada
-cloud_lock = threading.Lock()
-
-
-def cloud_token(job, fresh=False):
-    """İşin bulut hesabının erişimi: pCloud {"kind", "api", "access_token"}; Drive {"kind", "access_token", "expires_in"}"""
-    cloud_id = job.get("cloud_account_id")
-    if not cloud_id or machine is None:
-        raise ServiceError("target.cloud_account_missing")
-    with cloud_lock:
-        cached = CLOUD_TOKENS.get(cloud_id)
-        if cached and not fresh and cached[1] > time.time() + 300:
-            return cached[0]
-    request = urllib.request.Request(API_URL + "/machine/cloud-token/%d" % int(cloud_id), headers=machine_headers())
-    try:
-        with urllib.request.urlopen(request, timeout=15, context=API_SSL) as response:
-            token = json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as error:
-        if error.code == 409:
-            raise ServiceError("target.cloud_token_invalid")
-        raise ServiceError("target.cloud_token_failed", status=error.code)
-    except (OSError, ValueError) as error:
-        raise ServiceError("target.cloud_token_failed", status=str(error))
-    with cloud_lock:
-        CLOUD_TOKENS[cloud_id] = (token, time.time() + int(token.get("expires_in", 86400)))
-    return token
-
-
 def available_target_types():
-    """Hedef türleri: targets/__init__.py'deki liste (her tür kendi klasöründe, aynı adlı dosyasıyla:
-    targets/local/local.py -> "local" ...). Program derlendiği için klasöre bakılmaz, türler programın içinde."""
-    import targets
-    return sorted(targets.TYPES)
+    """targets/ klasöründeki hedef türleri: her tür kendi klasöründe, aynı adlı dosyasıyla
+    (targets/local/local.py -> "local", targets/pcloud/pcloud.py -> "pcloud" ...)."""
+    try:
+        names = os.listdir(TARGETS_DIR)
+    except OSError:
+        return []
+    return sorted(name for name in names
+                  if not name.startswith("_") and os.path.isfile(os.path.join(TARGETS_DIR, name, name + ".py")))
 
 
 def target_module(target_type):
@@ -832,7 +797,7 @@ def helpers():
             BASE_DIR=BASE_DIR, CHUNK_SIZE=CHUNK_SIZE, TEMP_SUFFIX=TEMP_SUFFIX, stopping=stopping,
             lp=lp, norm_path=norm_path, calculate_hash=calculate_hash, clear_readonly=clear_readonly,
             reserve_space=reserve_space, release_space=release_space, list_files=list_files,
-            ServiceError=ServiceError, err=err, error_info=error_info, cloud_token=cloud_token)
+            ServiceError=ServiceError, err=err, error_info=error_info)
     return _helpers
 
 
@@ -1272,8 +1237,6 @@ def command_remove(code):
             machine = json.load(f)
     except (OSError, ValueError):
         machine = None
-    if API_URL is None:
-        machine = None   # sunucunun adresi bilinmiyor: kurulum yarım kalmış, hesaba bağlı değil
 
     if machine is not None:
         if not code:
@@ -1379,102 +1342,8 @@ def write_history():
 stop_event = threading.Event()   # ana döngüyü uyandırmak için (Windows'taki win32event'in karşılığı)
 
 
-# ---------------- Bekçi (İş 2) ----------------
-# Servis kendi durumunu sunucuya bildirir; panel makinenin durumunu buradan bilir:
-# - Başlarken: "başladım". Önceki çalışma düzgün kapanmadan bittiyse (running.flag kaldıysa: öldürüldü, çöktü,
-#   elektrik kesildi) bunu da söyler. Çökerse ya da öldürülürse systemd onu 10 saniye sonra yeniden başlatır
-#   (Restart=always); "systemctl stop" ile durdurulursa durmuş kalır.
-# - Dururken: "durduruluyorum" ya da "bilgisayar kapanıyor".
-# - 10 saniyede bir kendi klasörüne bakar: dosyaları silinen ya da değişen olursa bildirir. systemd'deki servis
-#   dosyası ya da service.py silindiyse (zorla kaldırma) bunu bildirir ve kendini tamamen siler.
-RUNNING_FLAG = os.path.join(BASE_DIR, "running.flag")   # servis çalışırken var; düzgün durunca silinir
-GUARD_SECONDS = 10
-# Servisin kendisinin yazdığı dosyalar ve klasörler: izlenmez
-OWN_FILES = {"config.json", "state.json", "status.json", "history.json", "machine.json", "machine.json.old",
-             "enroll.json", "running.flag"}
-OWN_DIRS = {"logs", "venv", "__pycache__"}
-clean_stop = False   # servis düzgün mü duruyor? (systemctl stop / kapanma) - çökmede False kalır
-
-
-def file_snapshot():
-    """Servisin klasöründeki program dosyaları: {göreli yol: (boyut, değişme zamanı)}"""
-    snapshot = {}
-    for root, dirs, files in os.walk(BASE_DIR):
-        dirs[:] = [d for d in dirs if d not in OWN_DIRS]
-        for name in files:
-            path = os.path.join(root, name)
-            relative = os.path.relpath(path, BASE_DIR)
-            if relative in OWN_FILES or name.endswith((TEMP_SUFFIX, ".pyc")):
-                continue
-            try:
-                info = os.stat(path)
-            except OSError:
-                continue
-            snapshot[relative] = (info.st_size, info.st_mtime_ns)
-    return snapshot
-
-
-def force_removed():
-    """systemd'deki servis dosyası ya da programın kendisi kaldırma kodu olmadan silindiyse True"""
-    return not os.path.exists(UNIT_PATH) or not os.path.exists(PROGRAM)
-
-
-def guard_loop(unexpected):
-    """Ayrı thread: sunucuya "başladım" der, sonra 10 saniyede bir dosyalara ve zorla kaldırmaya bakar."""
-    global removing
-    baseline = file_snapshot()
-    reported = set()
-    announced = False
-    while not stopping.wait(GUARD_SECONDS):
-        if removing or machine is None:
-            continue
-        try:
-            if not announced:
-                status, _, _ = api_call("/machine/started", {"unexpected": unexpected})
-                announced = status in (200, 401)
-            if force_removed():
-                removing = True
-                log.warning("log.force_removed")
-                report_logs()
-                api_call("/machine/force-removed", {})
-                # Geride kalanlar da silinir (servis kaydı, klasör, komut); servis de durur
-                subprocess.Popen(["systemd-run", "--quiet", "--collect", "--unit=%s-uninstall" % SERVICE_NAME,
-                                  "/bin/sh", "-c", uninstall_script()])
-                return
-            now = file_snapshot()
-            deleted = sorted(p for p in baseline if p not in now and p not in reported)
-            changed = sorted(p for p in baseline if p in now and now[p] != baseline[p] and p not in reported)
-            if deleted or changed:
-                log.warning("log.files_changed_here", files=", ".join(deleted + changed))
-                status, _, _ = api_call("/machine/files-changed", {"deleted": deleted, "changed": changed})
-                if status == 200:
-                    reported.update(deleted + changed)
-        except (OSError, ValueError):
-            pass   # sunucuya ulaşılamadı: bir sonraki turda tekrar denenir
-
-
-def announce_stop():
-    """Servis düzgün dururken: sunucuya söyle (bilgisayar mı kapanıyor, biri mi durdurdu) ve running.flag'i sil."""
-    if not removing and machine is not None:
-        try:
-            state = subprocess.run(["systemctl", "is-system-running"], capture_output=True, text=True,
-                                   timeout=3).stdout.strip()
-        except (OSError, subprocess.SubprocessError):
-            state = ""
-        try:
-            api_call("/machine/stopping", {"reason": "shutdown" if state == "stopping" else "stop"}, timeout=3)
-        except (OSError, ValueError):
-            pass
-    try:
-        os.remove(RUNNING_FLAG)
-    except OSError:
-        pass
-
-
 def handle_stop(signum, frame):
     """systemd servisi durdururken SIGTERM gönderir; Ctrl+C ise SIGINT gönderir."""
-    global clean_stop
-    clean_stop = True
     log.info("log.service_stopping")
     stopping.set()     # thread'ler bir sonraki 1 MB'ta dursun
     stop_event.set()   # ana döngü beklemeden uyansın
@@ -1483,22 +1352,12 @@ def handle_stop(signum, frame):
 def run():
     """Servisin ana döngüsü (Windows'taki SvcDoRun'ın karşılığı)."""
     global last_api_check, last_status_report
-    if API_URL is None:
-        sys.exit("server.json not found in %s: run the installer again" % BASE_DIR)
     reload_config()   # önce ayarları oku: loglar doğru klasöre gitsin
     log.info("log.service_started")
     load_state()
     load_history()
-    # Önceki çalışma düzgün kapandı mı? (running.flag kaldıysa hayır)
-    unexpected = os.path.exists(RUNNING_FLAG)
-    try:
-        with open(RUNNING_FLAG, "w", encoding="utf-8") as f:
-            f.write(now_text())
-    except OSError:
-        pass
     pool = ThreadPoolExecutor(WORKERS)
     threading.Thread(target=restore_loop, daemon=True).start()   # geri yükleme istekleri
-    threading.Thread(target=guard_loop, args=(unexpected,), daemon=True).start()   # bekçi
 
     try:
         while True:
@@ -1620,8 +1479,6 @@ def run():
         pool.shutdown(wait=True, cancel_futures=True)
         write_status(build_status())
         write_history()
-        if clean_stop:
-            announce_stop()   # çökmede çağrılmaz: running.flag kalır, bir sonraki başlangıçta bildirilir
 
     log.info("log.service_stopped")
 

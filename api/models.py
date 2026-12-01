@@ -110,9 +110,6 @@ class Machine(Base):
     #        silindi; görünmez ama satırı durur: logları ve olayları makinenin adıyla görünmeye devam etsin)
     # removed_via: nereden kaldırıldı (panel / tray / apps / command); removed_by: panelden kaldıran kullanıcı
     # removal_warned_at: kaldırma 24 saattir bekliyor diye hesabın e-postasına uyarı gittiği zaman (bir kere gider)
-    # service_state: servisin kendi söylediği durum: running (çalışıyor) / stopped (biri durdurdu) /
-    #                shutdown (bilgisayar kapandı); service_state_at: o duruma ne zaman geçtiği.
-    #                Haber vermeden susarsa (15 dakika) "ulaşılamıyor" sorunu açılır (offline).
     # system, version: makinenin işletim sistemi ve servisin sürümü (kurulumda servis gönderir)
     # Aynı hesapta çalışan (active / removal_pending) iki makine aynı adı alamaz: kaldırılmış makinenin adı
     # yeni makineye verilebilir. Bu kural veritabanında değil kodda (api.py, name_taken).
@@ -130,8 +127,6 @@ class Machine(Base):
     removed_by: Mapped[str | None] = mapped_column(Text)
     system: Mapped[str | None] = mapped_column(Text)
     version: Mapped[str | None] = mapped_column(Text)
-    service_state: Mapped[str] = mapped_column(Text, server_default="running")
-    service_state_at: Mapped[str | None] = mapped_column(Text)
 
 
 class EnrollCode(Base):
@@ -163,23 +158,6 @@ class Job(Base):
     mode: Mapped[str | None] = mapped_column(Text, server_default="copy")
     compression: Mapped[str | None] = mapped_column(Text, server_default="none")
     backup_type: Mapped[str | None] = mapped_column(Text, server_default="full")
-    cloud_account_id: Mapped[int | None] = mapped_column(Integer)   # hedef bulutsa (pCloud, Drive) hangi bulut hesabına
-
-
-class CloudAccount(Base):
-    # Bulut hesapları (Ayarlar › Cloud accounts): panelden bir kere bağlanır, işler listeden seçer.
-    # kind: pcloud / gdrive; name: hesabın e-postası (panelde görünür)
-    # secret: token'lar (pCloud: api + access_token; Drive: refresh_token), sunucunun anahtarıyla şifreli
-    #         (api/cloud.key; veritabanı ele geçse bile token okunamasın). Panel token'ı hiç görmez;
-    #         servis yedek alırken sunucudan ister ve sadece hafızada tutar.
-    __tablename__ = "cloud_accounts"
-    __table_args__ = {"sqlite_autoincrement": True}
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    account_id: Mapped[int] = mapped_column(Integer)
-    kind: Mapped[str] = mapped_column(Text)
-    name: Mapped[str | None] = mapped_column(Text)
-    secret: Mapped[str] = mapped_column(Text)
-    created_at: Mapped[str | None] = mapped_column(Text)
 
 
 class JobChannel(Base):
