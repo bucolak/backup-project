@@ -14,7 +14,9 @@ set -euo pipefail
 fail() { echo "Error: $*" >&2; exit 1; }
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-IMAGE="python:3.12-slim-bullseye"        # Debian 11 + Python 3.12
+# Debian 11 + Python 3.12, derleyici (gcc) içinde. Debian 11'in paket sunucuları arşive taşındığı için apt
+# kullanılmaz: gereken her şey imajda ya da pip'ten (patchelf de pip paketi olarak) gelir.
+IMAGE="python:3.12-bullseye"
 OUTPUT="$ROOT/downloads/superbackup-linux.tar.gz"
 
 [ "$(id -u)" -eq 0 ] || fail "run it with sudo: sudo bash linux-service/build.sh"
@@ -25,9 +27,7 @@ trap 'rm -rf "$WORK"' EXIT
 
 echo "[1/3] Building the service in Docker ($IMAGE; the first build takes a while)..."
 docker run --rm -v "$ROOT/linux-service:/src:ro" -v "$WORK:/out" "$IMAGE" bash -euc '
-    apt-get update -qq >/dev/null
-    apt-get install -y -qq gcc patchelf >/dev/null
-    pip install -q --root-user-action=ignore nuitka ordered-set -r /src/requirements.txt
+    pip install -q --root-user-action=ignore nuitka ordered-set patchelf -r /src/requirements.txt
     cp -r /src /build
     cd /build
     # Hedef türlerinin listesi (derlenmiş servis klasöre bakamaz): klasörlere bakılıp targets/__init__.py yazılır
