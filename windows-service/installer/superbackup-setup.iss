@@ -6,6 +6,7 @@
 ; - Kod "İleri"ye basınca sunucuya sorulur (/machines/enroll/check); geçersizse kurulum devam etmez.
 ; - Servis zaten kuruluysa (Windows'ta superbackup-service kayıtlıysa) kod sorulmaz: kurulum güncelleme
 ;   olarak çalışır, makinenin kimliği ve ayarları korunur.
+; - Program klasörüne ({app}) sadece SYSTEM ve yöneticiler girebilir; normal kullanıcılar açamaz.
 ; - Makineye özel veriler (kimlik, ayarlar, durum, loglar) C:\ProgramData\SuperBackup'ta: oraya sadece
 ;   SYSTEM (servis) girebilir; kurulum da giremez. Kurulum sunucunun adresini (server.json) ve kodu (enroll.json)
 ;   {app}'a bırakır, servis açılınca kendisi taşır.
@@ -225,6 +226,15 @@ var
 begin
   if CurStep <> ssPostInstall then
     exit;
+  // Program klasörüne sadece SYSTEM (servis) ve yöneticiler girebilsin; normal kullanıcılar klasörü açamaz.
+  // Önce klasörün izinleri sıfırlanır (önceden elle eklenen izinler de gitsin), sonra sadece bu ikisine verilir.
+  // Adlar Windows'un diline göre değiştiği için (Administrators / Yöneticiler) numaralarıyla yazılır:
+  // S-1-5-18 = SYSTEM, S-1-5-32-544 = yöneticiler
+  Exec(ExpandConstant('{sys}\icacls.exe'), '"' + ExpandConstant('{app}') + '" /reset /t /q', '', SW_HIDE,
+    ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\icacls.exe'), '"' + ExpandConstant('{app}') + '" /inheritance:r /grant:r ' +
+    '*S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F /q', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+
   // Servise bırakılanlar: sunucunun adresi ve (yeni kurulumsa) kod. Servis açılınca veri klasörüne taşır;
   // kod verildiyse eski kimliği de siler (makine bu kodla yeni kimlik alır).
   SaveStringToFile(ServiceFolder + 'server.json', '{"api_url": "{#ApiUrl}"}', False);

@@ -60,7 +60,9 @@ class DriveStorage:
         # verilmezse token_file okunur (elle denerken)
         if credentials is None:
             credentials = get_credentials(token_file, credentials_file)
-        self.service = build("drive", "v3", credentials=credentials)
+        # Drive'ın tarifi (discovery) kurulumla gelmez, Google'dan alınır: Google'ın yüzlerce servisinin tarif dosyası
+        # programla birlikte makineye kopyalanmasın
+        self.service = build("drive", "v3", credentials=credentials, static_discovery=False, cache_discovery=False)
         self.root_id = self.get_or_create_folder(root_name, "root")
 
     def find(self, name, parent_id, mime=None):
