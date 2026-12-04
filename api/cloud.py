@@ -1,34 +1,45 @@
-"""Şirketlerin bulut hesaplarının (pCloud, Google Drive) token'ları: sunucuda şifreli durur, makinelere dosya
-olarak gitmez. Servis yedek alacağı zaman token'ı API'den ister (/machine/cloud-token/<tür>) ve sadece hafızada tutar.
+"""Şirketlerin bulut hesaplarının token'ları: sunucuda şifreli durur, makinelere dosya olarak gitmez. Servis yedek
+alacağı zaman token'ı API'den ister (/machine/cloud-token/<tür>) ve sadece hafızada tutar.
 
+- Hangi türler bulut hesabı ister: targets.json'da "cloud_account": true olanlar. Türe özel işler (token'ı kontrol
+  etmek, servise ne verileceği) türün kendi dosyasında: targets/<tür>.py. Bu dosya hiçbir türü tanımaz.
 - Şifreleme: Fernet (AES + bütünlük kontrolü). Anahtar api/cloud.key: ilk kullanımda oluşur, sadece sahibi
   (backupapp) okuyabilir, Git'e girmez. Anahtar silinirse token'lar çözülemez; add_cloud.py ile yeniden eklenir.
-- pCloud: token'ın süresi dolmaz; servise asıl token gider ({"api", "access_token"}).
-- Google Drive: asıl token (refresh_token) sunucudan hiç çıkmaz. Servise Google'dan alınan 1 saatlik geçici anahtar
-  gider ({"access_token", "expires_in"}).
 """
+import importlib
 import json
 import os
 import threading
 import time
 
-import requests
+API_DIR = os.path.dirname(os.path.abspath(__file__))
+KEY_PATH = os.path.join(API_DIR, "cloud.key")
+TARGETS_PATH = os.path.join(API_DIR, "targets.json")
+TIMEOUT = 15   # buluta yapılan isteklerin bekleme süresi (saniye); tür dosyaları kullanır
 
-KEY_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cloud.key")
-KINDS = ("pcloud", "gdrive")
-TIMEOUT = 15
-GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
-
-_drive_access = {}   # bulut hesabı id -> (geçici anahtar, son geçerlilik): her istekte Google'a gidilmesin
-_drive_lock = threading.Lock()
+_access = {}   # bulut hesabı id -> (servise verilen geçici anahtar, son geçerlilik): her istekte buluta gidilmesin
+_access_lock = threading.Lock()
 
 
 class CloudError(Exception):
-    """Token kullanılamıyor (iptal edilmiş, süresi dolmuş ...) ya da buluta ulaşılamadı. code: dil dosyasındaki kod."""
+    """Token kullanılamıyor (dosya yanlış, iptal edilmiş ...) ya da buluta ulaşılamadı. code: cloud.bad_file,
+    cloud.token_invalid, cloud.unreachable."""
     def __init__(self, code, **params):
         super().__init__(code)
         self.code = code
         self.params = params
+
+
+def cloud_kinds():
+    """Bulut hesabı isteyen hedef türleri (targets.json'da "cloud_account": true olanlar)"""
+    with open(TARGETS_PATH, encoding="utf-8") as f:
+        types = json.load(f)
+    return sorted(name for name, info in types.items() if info.get("cloud_account"))
+
+
+def kind_module(kind):
+    """Türün sunucu tarafı: "pcloud" -> targets/pcloud.py"""
+    return importlib.import_module("targets." + kind)
 
 
 def cipher():
@@ -52,52 +63,19 @@ def unseal(text):
 
 
 def check_token(kind, token):
-    """Token dosyasının içeriği doğru mu, çalışıyor mu? Çalışıyorsa bulut hesabının e-postasını döndürür.
-    pCloud: pcloud_auth.py'nin ürettiği pcloud_token.json; Drive: drive_storage.py'nin ürettiği token.json."""
-    if kind == "pcloud":
-        if not token.get("api") or not token.get("access_token"):
-            raise CloudError("cloud.bad_file")
-        response = requests.get(token["api"] + "/userinfo", timeout=TIMEOUT,
-                                headers={"Authorization": "Bearer " + token["access_token"]})
-        data = response.json()
-        if data.get("result") != 0:
-            raise CloudError("cloud.token_invalid", error=data.get("error", response.status_code))
-        return data.get("email")
-    if not token.get("refresh_token") or not token.get("client_id") or not token.get("client_secret"):
-        raise CloudError("cloud.bad_file")
-    access = refresh_drive(token)
-    response = requests.get("https://www.googleapis.com/drive/v3/about", params={"fields": "user(emailAddress)"},
-                            headers={"Authorization": "Bearer " + access["access_token"]}, timeout=TIMEOUT)
-    if response.status_code != 200:
-        return None   # anahtar alındı (token çalışıyor) ama e-posta okunamadı: önemli değil
-    return response.json().get("user", {}).get("emailAddress")
-
-
-def refresh_drive(token):
-    """Drive'ın asıl token'ıyla (refresh_token) Google'dan 1 saatlik geçici anahtar alır."""
-    try:
-        response = requests.post(GOOGLE_TOKEN_URL, timeout=TIMEOUT, data={
-            "client_id": token["client_id"], "client_secret": token["client_secret"],
-            "refresh_token": token["refresh_token"], "grant_type": "refresh_token"})
-    except requests.RequestException as error:
-        raise CloudError("cloud.unreachable", error=str(error))
-    if response.status_code != 200:
-        # invalid_grant: token iptal edilmiş ya da süresi dolmuş; yeniden üretilip eklenmeli
-        raise CloudError("cloud.token_invalid", error=response.text[:200])
-    data = response.json()
-    return {"access_token": data["access_token"], "expires_in": int(data.get("expires_in", 3600))}
+    """add_cloud.py: token dosyası doğru mu, çalışıyor mu? Çalışıyorsa bulut hesabının e-postası (ya da None)."""
+    return kind_module(kind).check(token)
 
 
 def machine_token(row):
-    """Servise gidecek erişim: pCloud'da asıl token, Drive'da 1 saatlik geçici anahtar (5 dakika payla önbellekte)."""
-    token = unseal(row.secret)
-    if row.kind == "pcloud":
-        return {"kind": "pcloud", "api": token["api"], "access_token": token["access_token"]}
-    with _drive_lock:
-        cached = _drive_access.get(row.id)
+    """Servise gidecek erişim (türün dosyası belirler). Geçici anahtarsa (expires_in) süresi dolmadan 5 dakika
+    öncesine kadar hafızadan verilir."""
+    with _access_lock:
+        cached = _access.get(row.id)
         if cached and cached[1] - time.time() > 300:
-            return {"kind": "gdrive", "access_token": cached[0], "expires_in": int(cached[1] - time.time())}
-    access = refresh_drive(token)
-    with _drive_lock:
-        _drive_access[row.id] = (access["access_token"], time.time() + access["expires_in"])
-    return {"kind": "gdrive", **access}
+            return dict(cached[0], kind=row.kind, expires_in=int(cached[1] - time.time()))
+    access = kind_module(row.kind).access(unseal(row.secret))
+    if "expires_in" in access:
+        with _access_lock:
+            _access[row.id] = (access, time.time() + access["expires_in"])
+    return dict(access, kind=row.kind)

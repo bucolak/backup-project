@@ -3,9 +3,11 @@
     "local_path": true
   },
   "pcloud": {
-    "local_path": false
+    "local_path": false,
+    "cloud_account": true
   },
   "gdrive": {
-    "local_path": false
+    "local_path": false,
+    "cloud_account": true
   }
 }

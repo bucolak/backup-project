@@ -7,6 +7,8 @@ echo [1/3] Python paketleri kuruluyor...
 python -m pip install -q -r "%~dp0..\requirements.txt" || goto :error
 
 echo [2/3] Servis derleniyor (Nuitka; ilk seferde uzun surer)...
+rem Once hedef turlerinin listesi (targets\__init__.py) klasorlere bakilip yazilir: derlenmis servis klasore bakamaz
+python "%~dp0make_target_list.py" || goto :error
 rem Servis Nuitka ile C'ye cevrilip derlenir: makineye .py dosyasi gitmez. Hedef turleri (targets) programin icinde.
 rem Gereken: Visual Studio Build Tools ("Desktop development with C++"). Nuitka eksik bir sey indirmek isterse kendisi indirir.
 python -m nuitka --standalone --assume-yes-for-downloads ^

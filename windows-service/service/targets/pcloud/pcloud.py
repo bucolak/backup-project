@@ -6,6 +6,9 @@ Fonksiyonların açıklaması için targets/local.py'nin başına bakın.
 import hashlib
 from email.utils import parsedate_to_datetime
 
+# Eski sürümlerin makinede tuttuğu token dosyaları: token artık sunucuda, servis açılınca bunları siler
+OLD_FILES = ("pcloud_token.json", "pcloud_credentials.json")
+
 
 def folder_parts(target):
     return [part for part in target.replace("\\", "/").split("/") if part]

@@ -802,10 +802,17 @@ function scheduleText(s) {
   return t("schedule.interval_text", { minutes: s.minutes });
 }
 
-// Hedef türü listesi: targets.json'daki türler, dosyadaki sırayla (ilki seçili gelir)
+// Tür kullanılabilir mi: bulut hesabı isteyen türde (cloud_account) şirketin sunucuda o türden hesabı olmalı
+function targetUsable(type) {
+  const info = targetInfo(type);
+  return !info.cloud_account || info.available;
+}
+
+// Hedef türü listesi: targets.json'daki kullanılabilir türler, dosyadaki sırayla (ilki seçili gelir)
 function fillTargetTypes(selected) {
-  const keys = Object.keys(targetTypes);
-  // Düzenlenen işin türü targets.json'da yoksa yine de görünsün
+  const keys = Object.keys(targetTypes).filter(targetUsable);
+  // Düzenlenen işin türü listede yoksa (targets.json'da yok ya da şirketin hesabı silinmiş) yine de görünsün;
+  // kaydederken uyarı verilir
   if (selected && !keys.includes(selected)) keys.push(selected);
   $("target-type").innerHTML = keys.map((k) => `<option value="${esc(k)}">${esc(typeLabel(k))}</option>`).join("");
   if (selected) $("target-type").value = selected;
@@ -844,6 +851,7 @@ function validate(job) {
   if (!job.machine_id) return t("form.error_machine");
   if (!job.source) return t("form.error_source");
   if (!job.target_type) return t("form.error_target_type");
+  if (!targetUsable(job.target_type)) return t("form.error_cloud_account", { type: typeLabel(job.target_type) });
   if (!job.target) return t("form.error_target");
   if (targetInfo(job.target_type).local_path) {
     // Bu kontroller sadece iki klasör aynı bilgisayardayken anlamlı
@@ -989,10 +997,26 @@ function fillForm(job) {
   updateScheduleFields();
 }
 
+// Form açılınca hedef türleri yeniden alınır: sunucuda şirkete yeni bulut hesabı eklendiyse listede çıksın
+function refreshTargetTypes() {
+  apiJson("/targets")
+    .then((data) => {
+      targetTypes = data;
+      if (form.hidden) return;
+      // Düzenlenen işin türü ya da kullanıcının seçtiği tür (hâlâ kullanılabiliyorsa) seçili kalsın
+      const current = $("target-type").value;
+      const keep = editIndex !== null ? jobs[editIndex].target_type : (targetUsable(current) ? current : null);
+      fillTargetTypes(keep);
+      updateTargetField();
+    })
+    .catch(() => {});   // alınamazsa eldeki liste kalır
+}
+
 function openForm(open, index = null) {
   editIndex = open ? index : null;
   form.reset();
   if (open) loadMachines();   // form açılırken yeni kaydolan makineler de listede olsun
+  if (open) refreshTargetTypes();
   renderJobChannels();
   updateScheduleFields();
   fillTargetTypes();

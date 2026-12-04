@@ -758,17 +758,17 @@ def release_space(reservation):
 
 
 # ---------------- Bulut hesaplarının erişimi ----------------
-# pCloud / Google Drive token'ları makinede hiçbir dosyada durmaz: hedefi bulut olan iş çalışacağı zaman makinenin
+# Bulut hesaplarının token'ları makinede hiçbir dosyada durmaz: hedefi bulut olan iş çalışacağı zaman makinenin
 # şirketinin o türden hesabının erişimi sunucudan istenir (/machine/cloud-token/<tür>) ve sadece hafızada tutulur.
-# Drive'da gelen 1 saatlik geçici anahtardır; süresi dolmadan yenisi istenir. pCloud token'ı da saatte bir yeniden
-# istenir (sunucuda değiştirildiyse yenisi kullanılsın).
+# Geçici anahtar gelirse (expires_in) süresi dolmadan yenisi istenir; süresiz token da saatte bir yeniden istenir
+# (sunucuda değiştirildiyse yenisi kullanılsın).
 CLOUD_TOKENS = {}                  # tür -> (erişim, son geçerlilik zamanı); sadece hafızada
 cloud_lock = threading.Lock()
 
 
 def cloud_token(kind, fresh=False):
-    """Bulut hesabının erişimi: pCloud {"api", "access_token"}; Drive {"access_token", "expires_in"}.
-    fresh: önbellektekini kullanma (Drive'ın anahtarı doldu, yenisi lazım)."""
+    """Bulut hesabının erişimi (içeriğini türün sunucu dosyası belirler, türün hedef dosyası kullanır).
+    fresh: önbellektekini kullanma (geçici anahtarın süresi doldu, yenisi lazım)."""
     with cloud_lock:
         cached = CLOUD_TOKENS.get(kind)
         if cached and not fresh and cached[1] - time.time() > 300:
@@ -780,10 +780,12 @@ def cloud_token(kind, fresh=False):
         with urllib.request.urlopen(request, timeout=20, context=API_SSL) as response:
             token = json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as error:
+        # kind: mesajda türün kendi adı görünsün (dil dosyasındaki target.<tür>.label)
+        label = {"code": "target.%s.label" % kind, "params": {}}
         if error.code == 404:
-            raise ServiceError("target.cloud_account_missing", kind=kind)   # şirketin bu türden hesabı yok
+            raise ServiceError("target.cloud_account_missing", kind=label)   # şirketin bu türden hesabı yok
         if error.code == 409:
-            raise ServiceError("target.cloud_token_invalid", kind=kind)     # token çalışmıyor: yeniden eklenmeli
+            raise ServiceError("target.cloud_token_invalid", kind=label)     # token çalışmıyor: yeniden eklenmeli
         raise ServiceError("target.cloud_token_failed", error="HTTP %d" % error.code)
     except (OSError, ValueError) as error:
         raise ServiceError("target.cloud_token_failed", error=str(error))
@@ -807,6 +809,22 @@ def available_target_types():
 def target_module(target_type):
     """Hedef türünün dosyasını yükler: "pcloud" -> targets/pcloud/pcloud.py"""
     return importlib.import_module("targets.%s.%s" % (target_type, target_type))
+
+
+def remove_old_files(*folders):
+    """Hedef türlerinin eski sürümlerden kalan dosyaları (örneğin makinede tutulan eski token'lar; artık sunucuda):
+    her tür kendi dosyasında OLD_FILES ile söyler, burada silinir."""
+    for target_type in available_target_types():
+        try:
+            names = getattr(target_module(target_type), "OLD_FILES", ())
+        except ImportError:
+            continue
+        for folder in folders:
+            for name in names:
+                try:
+                    os.remove(os.path.join(folder, name))
+                except OSError:
+                    pass
 
 
 _helpers = None
@@ -1230,18 +1248,10 @@ def handle_stop(signum, frame):
     stop_event.set()   # ana döngü beklemeden uyansın
 
 
-# Eski sürümlerin makinede tuttuğu bulut token'ları: artık sunucuda (cloud_token), servis açılınca bunlar silinir
-OLD_TOKEN_FILES = ("pcloud_token.json", "token.json", "credentials.json", "pcloud_credentials.json")
-
-
 def run():
     """Servisin ana döngüsü (Windows'taki SvcDoRun'ın karşılığı)."""
     global last_api_check, last_status_report
-    for name in OLD_TOKEN_FILES:
-        try:
-            os.remove(os.path.join(BASE_DIR, name))
-        except OSError:
-            pass
+    remove_old_files(BASE_DIR)   # hedef türlerinin eski dosyaları (makinede tutulan eski token'lar)
     reload_config()   # önce ayarları oku: loglar doğru klasöre gitsin
     log.info("log.service_started")
     load_state()

@@ -847,8 +847,12 @@ def remove_machine(machine_id: str, account_id: int = Depends(require_login)):
 
 @app.get("/targets")
 def get_targets(account_id: int = Depends(require_login)):
-    # Panel: iş formundaki hedef türü listesi
-    return TARGET_TYPES
+    # Panel: iş formundaki hedef türü listesi. Bulut hesabı isteyen türlere (cloud_account) "available" eklenir:
+    # şirketin sunucuda o türden hesabı var mı (yoksa türü formda çıkmaz)
+    with Session() as db:
+        mine = set(db.scalars(select(CloudAccount.kind).where(CloudAccount.account_id == account_id)))
+    return {name: dict(info, available=name in mine) if info.get("cloud_account") else info
+            for name, info in TARGET_TYPES.items()}
 
 
 @app.get("/jobs")
@@ -875,11 +879,11 @@ def get_jobs(session: Optional[str] = Cookie(None), x_machine_id: Optional[str] 
 
 @app.get("/machine/cloud-token/{kind}")
 def get_cloud_token(kind: str, machine_id: str = Depends(require_machine)):
-    # Servis: hedefi bulut (pCloud, Drive) olan iş çalışacağı zaman makinenin şirketinin o türden hesabının erişimini
+    # Servis: hedefi bulut hesabı isteyen bir tür (targets.json'da cloud_account) olan iş çalışacağı zaman makinenin şirketinin o türden hesabının erişimini
     # ister ve sadece hafızada tutar. Token'lar sunucuda şifreli (cloud.py); şirkete add_cloud.py ile eklenir.
     # 404 cloud_account_missing: şirketin bu türden hesabı yok; 409 cloud_token_invalid: token çalışmıyor
-    # (iptal edilmiş ...), yeniden eklenmeli; 502 cloud_unreachable: Google'a ulaşılamadı
-    if kind not in cloud.KINDS:
+    # (iptal edilmiş ...), yeniden eklenmeli; 502 cloud_unreachable: buluta ulaşılamadı
+    if kind not in cloud.cloud_kinds():
         raise HTTPException(404, "cloud_account_missing")
     with Session() as db:
         machine = db.get(Machine, machine_id)
@@ -890,7 +894,7 @@ def get_cloud_token(kind: str, machine_id: str = Depends(require_machine)):
     try:
         return cloud.machine_token(row)
     except cloud.CloudError as error:
-        raise HTTPException(409 if error.code == "cloud.token_invalid" else 502,
+        raise HTTPException(409 if error.code == "cloud.token_invalid" else 502,   # cloud.unreachable
                             "cloud_token_invalid" if error.code == "cloud.token_invalid" else "cloud_unreachable")
 
 
@@ -912,6 +916,11 @@ def check_job_body(db, job, account_id):
         raise HTTPException(400, "job_machine_not_in_account")
     if not job.get("target_type"):
         raise HTTPException(400, "job_target_type_missing")
+    # Bulut hesabı isteyen tür: şirketin sunucuda o türden hesabı olmalı
+    if TARGET_TYPES.get(job["target_type"], {}).get("cloud_account") and db.scalar(
+            select(CloudAccount.id).where(CloudAccount.account_id == account_id,
+                                          CloudAccount.kind == job["target_type"])) is None:
+        raise HTTPException(400, "job_cloud_account_missing")
 
 
 def own_job(db, job_id, account_id):

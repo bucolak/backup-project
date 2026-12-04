@@ -1,4 +1,4 @@
-"""Hedef türleri: her tür kendi klasöründe, aynı adlı dosyasıyla (local/local.py, pcloud/pcloud.py ...).
-Yeni tür eklenince adı bu listeye de yazılır (servis derlendiği için türleri klasöre bakarak bulamaz).
+"""Hedef türleri: her tür kendi klasöründe, aynı adlı dosyasıyla (local/local.py ...).
+Bu listeyi build.bat (installer/make_target_list.py) klasörlere bakıp yazar; elle değiştirme.
 """
-TYPES = ["local", "pcloud", "gdrive"]
+TYPES = ['gdrive', 'local', 'pcloud']

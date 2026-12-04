@@ -145,7 +145,7 @@ class Job(Base):
 class CloudAccount(Base):
     # Şirketlerin bulut hesapları (pCloud, Google Drive): her şirketin her türden bir hesabı olur. Şimdilik sunucuda
     # add_cloud.py ile eklenir (v2'de admin hesabından panelle).
-    # kind: pcloud / gdrive; name: bulut hesabının e-postası (bilgi için)
+    # kind: hedef türü (targets.json'da "cloud_account": true olanlar); name: bulut hesabının e-postası (bilgi için)
     # secret: token dosyasının içeriği, sunucunun anahtarıyla şifreli (cloud.py; anahtar api/cloud.key, Git'e girmez).
     #         Veritabanı ele geçse bile token okunamaz. Servis yedek alacağı zaman sunucudan ister, sadece hafızada tutar.
     __tablename__ = "cloud_accounts"

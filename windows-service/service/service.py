@@ -51,8 +51,6 @@ ENROLL_PATH = os.path.join(DATA_DIR, "enroll.json")   # kurulumun bıraktığı 
 # Kurulum DATA_DIR'e yazamaz: dosyaları BASE_DIR'e bırakır, servis açılınca DATA_DIR'e taşır (kapıdaki görevliye
 # bırakılan bavul gibi). Taşınan dosya BASE_DIR'den silinir.
 HANDOFF_FILES = ("server.json", "enroll.json")
-# Eski sürümlerin makinede tuttuğu bulut token'ları: artık sunucuda (cloud_token), servis açılınca bunlar silinir
-OLD_TOKEN_FILES = ("pcloud_token.json", "token.json", "credentials.json", "pcloud_credentials.json")
 # Kaldırıcının bıraktığı not: servis bunu görünce DATA_DIR'i siler (kaldırıcı oraya giremez)
 UNINSTALL_FLAG = os.path.join(BASE_DIR, "uninstall.flag")
 
@@ -844,17 +842,17 @@ def release_space(reservation):
 
 
 # ---------------- Bulut hesaplarının erişimi ----------------
-# pCloud / Google Drive token'ları makinede hiçbir dosyada durmaz: hedefi bulut olan iş çalışacağı zaman makinenin
+# Bulut hesaplarının token'ları makinede hiçbir dosyada durmaz: hedefi bulut olan iş çalışacağı zaman makinenin
 # şirketinin o türden hesabının erişimi sunucudan istenir (/machine/cloud-token/<tür>) ve sadece hafızada tutulur.
-# Drive'da gelen 1 saatlik geçici anahtardır; süresi dolmadan yenisi istenir. pCloud token'ı da saatte bir yeniden
-# istenir (sunucuda değiştirildiyse yenisi kullanılsın).
+# Geçici anahtar gelirse (expires_in) süresi dolmadan yenisi istenir; süresiz token da saatte bir yeniden istenir
+# (sunucuda değiştirildiyse yenisi kullanılsın).
 CLOUD_TOKENS = {}                  # tür -> (erişim, son geçerlilik zamanı); sadece hafızada
 cloud_lock = threading.Lock()
 
 
 def cloud_token(kind, fresh=False):
-    """Bulut hesabının erişimi: pCloud {"api", "access_token"}; Drive {"access_token", "expires_in"}.
-    fresh: önbellektekini kullanma (Drive'ın anahtarı doldu, yenisi lazım)."""
+    """Bulut hesabının erişimi (içeriğini türün sunucu dosyası belirler, türün hedef dosyası kullanır).
+    fresh: önbellektekini kullanma (geçici anahtarın süresi doldu, yenisi lazım)."""
     with cloud_lock:
         cached = CLOUD_TOKENS.get(kind)
         if cached and not fresh and cached[1] - time.time() > 300:
@@ -866,10 +864,12 @@ def cloud_token(kind, fresh=False):
         with urllib.request.urlopen(request, timeout=20, context=API_SSL) as response:
             token = json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as error:
+        # kind: mesajda türün kendi adı görünsün (dil dosyasındaki target.<tür>.label)
+        label = {"code": "target.%s.label" % kind, "params": {}}
         if error.code == 404:
-            raise ServiceError("target.cloud_account_missing", kind=kind)   # şirketin bu türden hesabı yok
+            raise ServiceError("target.cloud_account_missing", kind=label)   # şirketin bu türden hesabı yok
         if error.code == 409:
-            raise ServiceError("target.cloud_token_invalid", kind=kind)     # token çalışmıyor: yeniden eklenmeli
+            raise ServiceError("target.cloud_token_invalid", kind=label)     # token çalışmıyor: yeniden eklenmeli
         raise ServiceError("target.cloud_token_failed", error="HTTP %d" % error.code)
     except (OSError, ValueError) as error:
         raise ServiceError("target.cloud_token_failed", error=str(error))
@@ -880,15 +880,36 @@ def cloud_token(kind, fresh=False):
 
 
 def available_target_types():
-    """Hedef türleri: targets/__init__.py'deki liste (her tür kendi klasöründe, aynı adlı dosyasıyla:
-    targets/local/local.py -> "local" ...). Program derlendiği için klasöre bakılmaz, türler programın içinde."""
-    import targets
-    return sorted(targets.TYPES)
+    """Hedef türleri: her tür targets/ klasöründe kendi klasöründe, aynı adlı dosyasıyla (targets/local/local.py ->
+    "local" ...). Derlenmiş programda klasör yok: liste targets/__init__.py'de (build.bat derlemeden önce
+    klasörlere bakıp yazar)."""
+    if INSTALLED:
+        import targets
+        return sorted(targets.TYPES)
+    folder = os.path.join(BASE_DIR, "targets")
+    return sorted(name for name in os.listdir(folder)
+                  if not name.startswith("_") and os.path.isfile(os.path.join(folder, name, name + ".py")))
 
 
 def target_module(target_type):
     """Hedef türünün dosyasını yükler: "pcloud" -> targets/pcloud/pcloud.py"""
     return importlib.import_module("targets.%s.%s" % (target_type, target_type))
+
+
+def remove_old_files(*folders):
+    """Hedef türlerinin eski sürümlerden kalan dosyaları (örneğin makinede tutulan eski token'lar; artık sunucuda):
+    her tür kendi dosyasında OLD_FILES ile söyler, burada silinir."""
+    for target_type in available_target_types():
+        try:
+            names = getattr(target_module(target_type), "OLD_FILES", ())
+        except ImportError:
+            continue
+        for folder in folders:
+            for name in names:
+                try:
+                    os.remove(os.path.join(folder, name))
+                except OSError:
+                    pass
 
 
 _helpers = None
@@ -1349,16 +1370,12 @@ def take_handoff():
         source = os.path.join(BASE_DIR, name)
         if os.path.isfile(source):
             move_in(source, name)
-    for name in ("status.json", "machine.json.old") + OLD_TOKEN_FILES:
+    for name in ("status.json", "machine.json.old"):
         try:
             os.remove(os.path.join(BASE_DIR, name))
         except OSError:
             pass
-    for name in OLD_TOKEN_FILES:
-        try:
-            os.remove(os.path.join(DATA_DIR, name))
-        except OSError:
-            pass
+    remove_old_files(BASE_DIR, DATA_DIR)   # hedef türlerinin eski dosyaları (makinede tutulan eski token'lar)
     shutil.rmtree(os.path.join(BASE_DIR, "logs"), ignore_errors=True)
 
 

@@ -8,6 +8,9 @@ from datetime import datetime, timedelta, timezone
 
 FOLDER_MIME = "application/vnd.google-apps.folder"
 
+# Eski sürümlerin makinede tuttuğu token dosyaları: token artık sunucuda, servis açılınca bunları siler
+OLD_FILES = ("token.json", "credentials.json")
+
 
 def folder_parts(target):
     return [part for part in target.replace("\\", "/").split("/") if part]

@@ -176,6 +176,7 @@
   "form.error_machine": "Makine seç.",
   "form.error_source": "Kaynak klasörü yaz.",
   "form.error_target_type": "Hedef türü seç.",
+  "form.error_cloud_account": "Bu şirketin henüz {type} hesabı yok. Başka bir hedef seçin ya da sunucu yöneticisinden hesabı eklemesini isteyin.",
   "form.error_target": "Hedef klasörü yaz.",
   "form.error_same_folder": "Kaynak ve hedef aynı klasör olamaz.",
   "form.error_target_inside": "Hedef, kaynağın içinde olamaz; yedekler tekrar tekrar kopyalanır.",

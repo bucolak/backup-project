@@ -149,6 +149,7 @@
   "form.error_machine": "Select a machine.",
   "form.error_source": "Enter the source folder.",
   "form.error_target_type": "Select a target type.",
+  "form.error_cloud_account": "This company has no {type} account yet. Choose another target, or ask the server admin to add the account.",
   "form.error_target": "Enter the target folder.",
   "form.error_same_folder": "The source and target cannot be the same folder.",
   "form.error_target_inside": "The target cannot be inside the source; backups would be copied again and again.",
