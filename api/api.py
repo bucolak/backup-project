@@ -5,9 +5,7 @@ import json
 import logging
 import os
 import re
-import io
 import secrets
-import tarfile
 import threading
 import time
 import uuid
@@ -36,8 +34,9 @@ PASSWORD_MIN_LENGTH = 8         # yeni şifre en az kaç karakter olmalı (creat
 LANG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lang")
 ROOT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 LINUX_SERVICE_DIR = os.path.join(ROOT_DIR, "linux-service")   # Linux kurulumunun indirdiği servis dosyaları
-DOWNLOADS_DIR = os.path.join(ROOT_DIR, "downloads")           # Windows kurulum dosyası (Git'te değil, elle konur)
+DOWNLOADS_DIR = os.path.join(ROOT_DIR, "downloads")           # kurulum dosyaları (Git'te değil): Windows setup, Linux paketi
 WINDOWS_SETUP = "superbackup-setup.exe"
+LINUX_PACKAGE = "superbackup-linux.tar.gz"
 
 
 # ---------------- Diller ----------------
@@ -181,22 +180,14 @@ def linux_install_script(request: Request):
                              media_type="text/x-shellscript")
 
 
-@app.get("/downloads/linux-service.tar.gz")
-def linux_service_files():
-    # Linux servisinin dosyaları (install.sh indirir): service.py, requirements.txt ve targets/ altındaki .py dosyaları.
-    # Makineye özel dosyalar (machine.json, config.json, token'lar, loglar) gönderilmez.
-    buffer = io.BytesIO()
-    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
-        for name in ("service.py", "requirements.txt"):
-            archive.add(os.path.join(LINUX_SERVICE_DIR, name), arcname=name)
-        targets = os.path.join(LINUX_SERVICE_DIR, "targets")
-        for folder, _, files in os.walk(targets):
-            for name in sorted(files):
-                if name.endswith(".py"):
-                    path = os.path.join(folder, name)
-                    archive.add(path, arcname=os.path.relpath(path, LINUX_SERVICE_DIR))
-    return Response(buffer.getvalue(), media_type="application/gzip",
-                    headers={"Content-Disposition": 'attachment; filename="linux-service.tar.gz"'})
+@app.get("/downloads/" + LINUX_PACKAGE)
+def linux_service_package():
+    # Linux servisi (install.sh indirir): derlenmiş program. Sunucuda linux-service/build.sh üretip downloads/
+    # klasörüne koyar; makineye .py dosyası gitmez.
+    path = os.path.join(DOWNLOADS_DIR, LINUX_PACKAGE)
+    if not os.path.exists(path):
+        raise HTTPException(404, "setup_not_available")
+    return FileResponse(path, filename=LINUX_PACKAGE)
 
 
 @app.get("/downloads/" + WINDOWS_SETUP)

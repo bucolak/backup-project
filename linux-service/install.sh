@@ -20,7 +20,6 @@ main() {
 
     [ "$(id -u)" -eq 0 ] || fail "run it as root (is sudo at the start of the command?)"
     command -v curl >/dev/null || fail "curl not found"
-    command -v python3 >/dev/null || fail "python3 not found (Debian/Ubuntu: sudo apt install python3)"
 
     # Eski adla kurulmuşsa (backup-service, /opt/backup-service): eski servis durdurulup kaldırılır, makinenin
     # kimliği ve ayarları yeni klasöre taşınır (güncellemede kod sorulmasın), eski klasör silinir
@@ -57,40 +56,34 @@ main() {
         elif [ "$STATUS" != "200" ]; then
             echo "invalid code"; fail "the code is wrong, expired or already used. Create a new one in the panel. Nothing was installed."
         fi
-        COMPANY=$(echo "$ANSWER" | head -n 1 | python3 -c 'import json, sys; print(json.load(sys.stdin)["company"])')
+        # Cevap {"company": "..."}: şirketin adı (Python gerekmesin diye sed ile)
+        COMPANY=$(echo "$ANSWER" | head -n 1 | sed -n 's/.*"company"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
         echo "ok ($COMPANY)"
     fi
 
-    # 2. Python sanal ortamı (venv) için gerekli paket: Debian/Ubuntu'da ayrı kurulur
-    if ! python3 -m venv --help >/dev/null 2>&1 || ! python3 -c "import ensurepip" >/dev/null 2>&1; then
-        if command -v apt-get >/dev/null; then
-            echo "Installing python3-venv..."
-            apt-get install -y -qq python3-venv </dev/null >/dev/null
-        else
-            fail "the python3 venv module is missing; install it with your distribution's package manager (python3-venv)"
-        fi
-    fi
-
-    # 3. Servis dosyaları: sunucudan indirilip kurulum klasörüne açılır (makineye özel dosyalara dokunulmaz)
+    # 2. Servis: sunucudan derlenmiş program indirilir (build.sh üretir; Python gerekmez, makineye .py dosyası gitmez)
     echo "Downloading the service..."
+    PACKAGE=$(mktemp)
+    curl -fsSL "$API_URL/downloads/superbackup-linux.tar.gz" -o "$PACKAGE" \
+        || { rm -f "$PACKAGE"; fail "could not download the service (has it been built on the server? build.sh)"; }
     mkdir -p "$INSTALL_DIR"
-    chmod 700 "$INSTALL_DIR"   # makinenin gizli anahtarı (machine.json) burada: sadece root okuyabilsin
-    curl -fsSL "$API_URL/downloads/linux-service.tar.gz" | tar -xz -C "$INSTALL_DIR"
+    chmod 700 "$INSTALL_DIR"   # makinenin kimliği, ayarları ve program burada: sadece root girebilsin
+    systemctl stop "$SERVICE" >/dev/null 2>&1 || true
+    # Önceki sürümün program dosyaları silinir (eski sürümün .py dosyaları, venv ...); makineye özel dosyalar
+    # (.json: kimlik, ayarlar, durum, geçmiş) ve loglar kalır
+    find "$INSTALL_DIR" -mindepth 1 -maxdepth 1 ! -name '*.json' ! -name '*.json.old' ! -name 'logs' -exec rm -rf {} +
+    tar -xzf "$PACKAGE" -C "$INSTALL_DIR"
+    rm -f "$PACKAGE"
     printf '{\n  "api_url": "%s"\n}\n' "$API_URL" > "$INSTALL_DIR/server.json"
 
-    echo "Installing Python packages (the first install can take a while)..."
-    [ -x "$INSTALL_DIR/venv/bin/python" ] || python3 -m venv "$INSTALL_DIR/venv"
-    "$INSTALL_DIR/venv/bin/pip" install -q --upgrade pip >/dev/null
-    "$INSTALL_DIR/venv/bin/pip" install -q -r "$INSTALL_DIR/requirements.txt"
-
-    # 4. Kod verildiyse makine bu kodla yeni kimlik alacak: eski kimlik (varsa) kenara alınır
+    # 3. Kod verildiyse makine bu kodla yeni kimlik alacak: eski kimlik (varsa) kenara alınır
     if [ -n "$CODE" ]; then
         [ -f "$INSTALL_DIR/machine.json" ] && mv "$INSTALL_DIR/machine.json" "$INSTALL_DIR/machine.json.old"
         printf '{"code": "%s"}\n' "$CODE" > "$INSTALL_DIR/enroll.json"
         chmod 600 "$INSTALL_DIR/enroll.json"
     fi
 
-    # 5. systemd servisi: root olarak çalışır (her klasörü okuyabilsin), çökerse 10 saniye sonra yeniden başlar
+    # 4. systemd servisi: root olarak çalışır (her klasörü okuyabilsin), çökerse 10 saniye sonra yeniden başlar
     cat > "/etc/systemd/system/$SERVICE.service" <<UNIT
 [Unit]
 Description=SuperBackup Service - backs up folders on this computer to the destinations (local disk, pCloud, Google Drive) set in the company's SuperBackup panel
@@ -100,7 +93,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=$INSTALL_DIR
-ExecStart=$INSTALL_DIR/venv/bin/python -u $INSTALL_DIR/service.py
+ExecStart=$INSTALL_DIR/superbackup-service
 Restart=on-failure
 RestartSec=10
 TimeoutStopSec=30
@@ -113,7 +106,7 @@ UNIT
     systemctl restart "$SERVICE"
     echo "Service started: $SERVICE"
 
-    # 6. Servis kodla kaydolunca machine.json oluşur (servis API'ye 30 saniyede bir sorar)
+    # 5. Servis kodla kaydolunca machine.json oluşur (servis API'ye 30 saniyede bir sorar)
     if [ -n "$CODE" ]; then
         printf "Adding the machine to the account"
         for _ in $(seq 1 45); do

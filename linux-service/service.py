@@ -24,15 +24,19 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 import signal
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+# Derlenmiş mi: Nuitka derlediği koda __compiled__ koyar (kurulumda servis derlenmiş program: build.sh).
+# Derlenmişte programın klasörü çalışan dosyanın klasörü (/opt/superbackup); geliştirirken service.py'nin klasörü.
+INSTALLED = "__compiled__" in globals()
+BASE_DIR = os.path.dirname(os.path.abspath(sys.argv[0] if INSTALLED else __file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 TARGETS_DIR = os.path.join(BASE_DIR, "targets")   # her hedef türü burada kendi klasöründe: local/, pcloud/, gdrive/ ...
 MACHINE_PATH = os.path.join(BASE_DIR, "machine.json")   # API'nin verdiği kimlik: id + gizli anahtar
 ENROLL_PATH = os.path.join(BASE_DIR, "enroll.json")   # kurulumun yazdığı kurulum kodu: {"code"}; kayıttan sonra silinir
 
-# targets/ klasörü service.py'nin yanında;
-# servis hangi klasörde çalışırsa çalışsın bulunabilsin
-sys.path.insert(0, BASE_DIR)
+# Geliştirirken targets/ klasörü service.py'nin yanında; servis hangi klasörde çalışırsa çalışsın bulunabilsin.
+# Derlenmişte targets programın içinde; klasöre bakılmaz (oraya konan .py dosyası da yüklenmez).
+if not INSTALLED:
+    sys.path.insert(0, BASE_DIR)
 STATE_PATH = os.path.join(BASE_DIR, "state.json")
 STATUS_PATH = os.path.join(BASE_DIR, "status.json")
 HISTORY_PATH = os.path.join(BASE_DIR, "history.json")
@@ -797,7 +801,11 @@ def cloud_token(kind, fresh=False):
 
 def available_target_types():
     """targets/ klasöründeki hedef türleri: her tür kendi klasöründe, aynı adlı dosyasıyla
-    (targets/local/local.py -> "local", targets/pcloud/pcloud.py -> "pcloud" ...)."""
+    (targets/local/local.py -> "local", targets/pcloud/pcloud.py -> "pcloud" ...). Derlenmiş programda klasör yok:
+    liste targets/__init__.py'de (build.sh derlemeden önce klasörlere bakıp yazar)."""
+    if INSTALLED:
+        import targets
+        return sorted(targets.TYPES)
     try:
         names = os.listdir(TARGETS_DIR)
     except OSError:
