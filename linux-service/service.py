@@ -6,10 +6,12 @@ import os
 import platform
 import re
 import secrets
+import shlex
 import shutil
 import socket
 import ssl
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -819,6 +821,47 @@ def target_module(target_type):
     return importlib.import_module("targets.%s.%s" % (target_type, target_type))
 
 
+# ---------------- Kendini kaldırma ----------------
+# Panelden kaldırılan makine: API durumun cevabında "remove" der (report_status), servis kendini makineden kaldırır.
+# Silmeden önce API'ye "kaldırıldım" der (tell_removed): makine hesaptan çıkar. install.sh --uninstall da söyler.
+SERVICE_NAME = "superbackup-service"
+INSTALL_DIR = "/opt/superbackup"   # install.sh'nin kurduğu yer: sadece oradan çalışan servis kendini kaldırır
+removal_started = False
+
+
+def tell_removed():
+    """Kaldırılıyor: API'ye haber ver (makine hesaptan çıkar)."""
+    if machine is None:
+        return
+    request = urllib.request.Request(API_URL + "/machine/removed", data=b"{}", headers=machine_headers(), method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=5, context=API_SSL):
+            pass
+    except (OSError, ValueError):
+        pass
+
+
+def start_self_removal():
+    """Panelden kaldırıldı: API'ye haber verir, sonra servisi durdurup siler ve kurulum klasörünü (program, kimlik,
+    ayarlar, loglar) siler. Silme işi systemd-run ile servisten bağımsız çalışır (servis durunca o da kapanmasın)."""
+    global removal_started
+    if removal_started:
+        return
+    removal_started = True
+    log.info("log.removal_started")
+    if os.path.realpath(BASE_DIR) != INSTALL_DIR:
+        return   # geliştirirken (python service.py) kaldırılacak bir kurulum yok
+    tell_removed()
+    script = ("systemctl stop {s}; systemctl disable {s}; rm -f /etc/systemd/system/{s}.service; "
+              "systemctl daemon-reload; rm -rf {d}").format(s=SERVICE_NAME, d=shlex.quote(INSTALL_DIR))
+    try:
+        subprocess.Popen(["systemd-run", "--unit", SERVICE_NAME + "-remove", "--collect", "--quiet",
+                          "/bin/sh", "-c", script], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL)
+    except OSError as error:
+        log.error("log.removal_failed", error=error_info(error))
+
+
 def remove_old_files(*folders):
     """Hedef türlerinin eski sürümlerden kalan dosyaları (örneğin makinede tutulan eski token'lar; artık sunucuda):
     her tür kendi dosyasında OLD_FILES ile söyler, burada silinir."""
@@ -1201,7 +1244,8 @@ def restore_loop():
 
 
 def report_status(data):
-    """Durumu API'ye gönderir; panel buradan okur."""
+    """Durumu API'ye gönderir; panel buradan okur. Cevapta "remove" varsa makine panelden kaldırılmıştır:
+    servis kendini makineden kaldırır."""
     if machine is None:
         return
     request = urllib.request.Request(
@@ -1211,10 +1255,12 @@ def report_status(data):
         method="POST"
     )
     try:
-        with urllib.request.urlopen(request, timeout=3, context=API_SSL):
-            pass
+        with urllib.request.urlopen(request, timeout=3, context=API_SSL) as response:
+            answer = json.loads(response.read().decode("utf-8") or "{}")
     except (OSError, ValueError):
-        pass   # API'ye ulaşılamıyorsa bu zaten sync_from_api() tarafından loglanıyor
+        return   # API'ye ulaşılamıyorsa bu zaten sync_from_api() tarafından loglanıyor
+    if isinstance(answer, dict) and answer.get("remove"):
+        start_self_removal()
 
 
 def load_history():

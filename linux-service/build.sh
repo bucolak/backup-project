@@ -8,7 +8,8 @@
 #   kütüphanesini (glibc) ister; eski sistemde derlenen program yeni sistemlerde de çalışır, tersi olmaz.
 #   (Debian 11 ile derlenen program: Ubuntu 20.04+, Debian 11+, Linux Mint 20+, Rocky/RHEL 9+ ...)
 # - Docker'daki geçici Linux iş bitince silinir; repodaki dosyalara dokunulmaz (kopyası üzerinde çalışılır).
-# Gereken: Docker (bir kez: sudo apt install docker.io). İlk derleme uzun sürer (10-20 dakika).
+# Gereken: Docker (bir kez: sudo apt install docker.io). Derleme uzun sürer (30-60 dakika): bağlantı koparsa
+# yarıda kalmasın diye tmux içinde çalıştır (tmux new -s build; kopunca tmux attach -t build).
 set -euo pipefail
 
 fail() { echo "Error: $*" >&2; exit 1; }
@@ -32,7 +33,8 @@ docker run --rm -v "$ROOT/linux-service:/src:ro" -v "$WORK:/out" "$IMAGE" bash -
     cd /build
     # Hedef türlerinin listesi (derlenmiş servis klasöre bakamaz): klasörlere bakılıp targets/__init__.py yazılır
     python make_target_list.py
-    python -m nuitka --standalone --assume-yes-for-downloads \
+    # --low-memory --jobs=1: dosyalar tek tek derlenir (sunucunun belleği az; aynı anda derlenince yetmiyor)
+    python -m nuitka --standalone --assume-yes-for-downloads --low-memory --jobs=1 \
         --output-dir=/tmp/nuitka --output-filename=superbackup-service \
         --include-package=targets \
         service.py

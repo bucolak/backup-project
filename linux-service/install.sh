@@ -4,6 +4,8 @@
 #   curl -fsSL https://<sunucu>/install.sh | sudo bash -s <kurulum kodu>
 # Kod verilmeden çalıştırılırsa sadece güncelleme yapar (servis zaten kuruluysa): dosyalar yenilenir,
 # makinenin kimliği (machine.json) ve ayarları korunur.
+# Kaldırmak için: curl -fsSL https://<sunucu>/install.sh | sudo bash -s -- --uninstall
+#   (sunucuya "kaldırıldım" der, makine panelden düşer; servisi ve /opt/superbackup klasörünü siler)
 # Bu dosyayı API sunar; __API_URL__ yerine API kendi adresini yazar.
 set -euo pipefail
 
@@ -11,6 +13,26 @@ set -euo pipefail
 # yanlışlıkla okumasın diye bash önce bütün fonksiyonu okur, sonra çalıştırır.
 
 fail() { echo "Error: $*" >&2; exit 1; }
+
+# machine.json'dan bir alan (id / secret): Python gerekmesin diye sed ile
+machine_field() { sed -n 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$2" | head -n 1; }
+
+uninstall() {
+    # Önce sunucuya haber (makine hesaptan çıkar), sonra servis ve klasör silinir
+    if [ -f "$INSTALL_DIR/machine.json" ]; then
+        ID=$(machine_field id "$INSTALL_DIR/machine.json")
+        SECRET=$(machine_field secret "$INSTALL_DIR/machine.json")
+        curl -fsS -m 10 -X POST "$API_URL/machine/removed" -H "X-Machine-Id: $ID" -H "X-Machine-Secret: $SECRET" \
+            -H "Content-Type: application/json" -d '{}' >/dev/null \
+            || echo "Warning: could not tell the server. Remove the machine in the panel."
+    fi
+    systemctl stop "$SERVICE" >/dev/null 2>&1 || true
+    systemctl disable "$SERVICE" >/dev/null 2>&1 || true
+    rm -f "/etc/systemd/system/$SERVICE.service"
+    systemctl daemon-reload
+    rm -rf "$INSTALL_DIR"
+    echo "Uninstalled: the service and $INSTALL_DIR were removed."
+}
 
 main() {
     API_URL="__API_URL__"
@@ -20,6 +42,11 @@ main() {
 
     [ "$(id -u)" -eq 0 ] || fail "run it as root (is sudo at the start of the command?)"
     command -v curl >/dev/null || fail "curl not found"
+
+    if [ "$CODE" = "--uninstall" ]; then
+        uninstall
+        exit 0
+    fi
 
     # Eski adla kurulmuşsa (backup-service, /opt/backup-service): eski servis durdurulup kaldırılır, makinenin
     # kimliği ve ayarları yeni klasöre taşınır (güncellemede kod sorulmasın), eski klasör silinir
@@ -61,20 +88,48 @@ main() {
         echo "ok ($COMPANY)"
     fi
 
-    # 2. Servis: sunucudan derlenmiş program indirilir (build.sh üretir; Python gerekmez, makineye .py dosyası gitmez)
+    # 2. Servis: sunucudan indirilir. Normalde derlenmiş program (build.sh üretir; Python gerekmez, makineye .py dosyası
+    #    gitmez). Sunucuda henüz derlenmemişse .py dosyaları gelir: o zaman Python ortamı (venv) kurulur.
     echo "Downloading the service..."
     PACKAGE=$(mktemp)
     curl -fsSL "$API_URL/downloads/superbackup-linux.tar.gz" -o "$PACKAGE" \
-        || { rm -f "$PACKAGE"; fail "could not download the service (has it been built on the server? build.sh)"; }
+        || { rm -f "$PACKAGE"; fail "could not download the service from $API_URL"; }
+    if tar -tzf "$PACKAGE" | grep -qx '\(\./\)\?service\.py'; then
+        PYTHON_PACKAGE=1
+        command -v python3 >/dev/null || { rm -f "$PACKAGE"; fail "python3 not found (Debian/Ubuntu: sudo apt install python3)"; }
+    else
+        PYTHON_PACKAGE=0
+    fi
     mkdir -p "$INSTALL_DIR"
     chmod 700 "$INSTALL_DIR"   # makinenin kimliği, ayarları ve program burada: sadece root girebilsin
     systemctl stop "$SERVICE" >/dev/null 2>&1 || true
-    # Önceki sürümün program dosyaları silinir (eski sürümün .py dosyaları, venv ...); makineye özel dosyalar
-    # (.json: kimlik, ayarlar, durum, geçmiş) ve loglar kalır
-    find "$INSTALL_DIR" -mindepth 1 -maxdepth 1 ! -name '*.json' ! -name '*.json.old' ! -name 'logs' -exec rm -rf {} +
+    # Önceki sürümün program dosyaları silinir; makineye özel dosyalar (.json: kimlik, ayarlar, durum, geçmiş) ve loglar
+    # kalır. .py paketinde Python ortamı (venv) da kalır: paketler her güncellemede yeniden indirilmesin.
+    if [ "$PYTHON_PACKAGE" = 1 ]; then KEEP_VENV=venv; else KEEP_VENV=.; fi
+    find "$INSTALL_DIR" -mindepth 1 -maxdepth 1 ! -name '*.json' ! -name '*.json.old' ! -name 'logs' \
+        ! -name "$KEEP_VENV" -exec rm -rf {} +
     tar -xzf "$PACKAGE" -C "$INSTALL_DIR"
     rm -f "$PACKAGE"
     printf '{\n  "api_url": "%s"\n}\n' "$API_URL" > "$INSTALL_DIR/server.json"
+
+    if [ "$PYTHON_PACKAGE" = 1 ]; then
+        # Python sanal ortamı (venv) için gerekli paket: Debian/Ubuntu'da ayrı kurulur
+        if ! python3 -m venv --help >/dev/null 2>&1 || ! python3 -c "import ensurepip" >/dev/null 2>&1; then
+            if command -v apt-get >/dev/null; then
+                echo "Installing python3-venv..."
+                apt-get install -y -qq python3-venv </dev/null >/dev/null
+            else
+                fail "the python3 venv module is missing; install it with your distribution's package manager (python3-venv)"
+            fi
+        fi
+        echo "Installing Python packages (the first install can take a while)..."
+        [ -x "$INSTALL_DIR/venv/bin/python" ] || python3 -m venv "$INSTALL_DIR/venv"
+        "$INSTALL_DIR/venv/bin/pip" install -q --upgrade pip >/dev/null
+        "$INSTALL_DIR/venv/bin/pip" install -q -r "$INSTALL_DIR/requirements.txt"
+        START="$INSTALL_DIR/venv/bin/python -u $INSTALL_DIR/service.py"
+    else
+        START="$INSTALL_DIR/superbackup-service"
+    fi
 
     # 3. Kod verildiyse makine bu kodla yeni kimlik alacak: eski kimlik (varsa) kenara alınır
     if [ -n "$CODE" ]; then
@@ -93,7 +148,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=$INSTALL_DIR
-ExecStart=$INSTALL_DIR/superbackup-service
+ExecStart=$START
 Restart=on-failure
 RestartSec=10
 TimeoutStopSec=30

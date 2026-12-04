@@ -54,7 +54,7 @@ const addBtn = $("add-btn");
 
 let jobs = [];
 let machines = {};      // makine id'si -> makine adı (API'ye kayıtlı makineler)
-let machineList = [];   // makineler API'den geldiği sırayla: {id, name, created_at}
+let machineList = [];   // makineler API'den geldiği sırayla: {id, name, created_at, removal_requested_at, removal_warned_at}
 let statuses = {};      // makine id'si -> makinenin API'ye son gönderdiği durum
 let targetTypes = {};   // hedef türleri (API'deki targets.json): tür -> ad, alan yazısı, örnek yol
 let editIndex = null;   // düzenlenen işin sırası; yeni iş eklenirken null
@@ -88,8 +88,10 @@ function loadMachines() {
       data.forEach((m) => { machines[m.id] = m.name; });
       const select = $("machine");
       const current = select.value;
+      // İş formunda kaldırılmakta olan makineler seçilemez
       select.innerHTML = `<option value="">${esc(t("common.pick_machine"))}</option>` +
-        data.map((m) => `<option value="${esc(m.id)}">${esc(m.name)}</option>`).join("");
+        data.filter((m) => !m.removal_requested_at)
+          .map((m) => `<option value="${esc(m.id)}">${esc(m.name)}</option>`).join("");
       select.value = current in machines ? current : "";
       updateJobMachines();
       render();
@@ -485,6 +487,30 @@ function machineRequest(method, url, body) {
 }
 
 
+// Kaldırılan makine: 10 dakikadır kaldırılamadıysa makineye ulaşılamıyor (sarı not); 24 saatte kırmızı (API karar verir)
+const REMOVAL_NOTE_AFTER = 10 * 60 * 1000;
+
+// Satırın durum hücresi ve işlem butonları: kaldırılıyorsa "Kaldırılıyor…" (+ not), değilse çevrimiçi / değil
+function machineRow(m) {
+  const st = machineState(m.id);
+  if (m.removal_requested_at) {
+    const stuck = Boolean(m.removal_warned_at);
+    const late = apiNow() - new Date(m.removal_requested_at) >= REMOVAL_NOTE_AFTER;
+    const note = stuck ? `<span class="row-note stuck">${esc(t("machines.removal_stuck"))}</span>`
+      : late ? `<span class="row-note warn">${esc(t("machines.removing_offline"))}</span>` : "";
+    return {
+      cls: stuck ? "removing stuck" : "removing",
+      status: `<span class="dot off"></span> ${esc(t("machines.removing"))}${note}`,
+      acts: stuck ? `<button class="edit danger-link forget" type="button" data-id="${esc(m.id)}">${esc(t("machines.remove_anyway"))}</button>` : ""
+    };
+  }
+  return {
+    cls: "",
+    status: `<span class="dot ${st.online ? "" : "off"}"></span> ${esc(capitalize(st.online ? t("machines.online") : st.seen ? t("overview.offline") : t("overview.never_seen")))}`,
+    acts: `<button class="edit" type="button" data-id="${esc(m.id)}">${esc(t("machines.rename"))}</button><button class="trash" type="button" data-id="${esc(m.id)}" aria-label="${esc(t("machines.remove"))}" title="${esc(t("machines.remove"))}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6"/></svg></button>`
+  };
+}
+
 function renderMachines() {
   const list = machineList;
   $("machine-count").textContent = list.length ? t("machines.count", { n: list.length }) : "";
@@ -492,13 +518,13 @@ function renderMachines() {
     ? `<table class="tbl"><thead><tr><th>${esc(t("machines.col_name"))}</th><th>${esc(t("machines.col_status"))}</th>
         <th>${esc(t("machines.col_jobs"))}</th><th>${esc(t("machines.col_added"))}</th><th></th></tr></thead><tbody>` +
       list.map((m) => {
-        const st = machineState(m.id);
-        return `<tr>
+        const row = machineRow(m);
+        return `<tr class="${row.cls}">
         <td><b>${esc(m.name)}</b></td>
-        <td><span class="dot ${st.online ? "" : "off"}"></span> ${esc(capitalize(st.online ? t("machines.online") : st.seen ? t("overview.offline") : t("overview.never_seen")))}</td>
-        <td>${jobs.filter((j) => j.machine_id === m.id).length}</td>
+        <td>${row.status}</td>
+        <td>${m.removal_requested_at ? "—" : jobs.filter((j) => j.machine_id === m.id).length}</td>
         <td class="muted">${esc(m.created_at ? dateText(m.created_at) : "—")}</td>
-        <td class="acts"><button class="edit" type="button" data-id="${esc(m.id)}">${esc(t("machines.rename"))}</button><button class="trash" type="button" data-id="${esc(m.id)}" aria-label="${esc(t("machines.remove"))}" title="${esc(t("machines.remove"))}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6"/></svg></button></td>
+        <td class="acts">${row.acts}</td>
       </tr>`;
       }).join("") + `</tbody></table>`
     : `<div class="empty">${esc(t("machines.empty"))}</div>`;
@@ -595,11 +621,43 @@ document.addEventListener("click", (e) => {
   }).catch(() => {});
 });
 
+// Onay penceresi: tarayıcının confirm() kutusu yerine. Promise: Onayla -> true, Vazgeç / Esc / dışına tıklama -> false
+function askConfirm({ title, text, ok }) {
+  const dialog = $("dialog");
+  $("dialog-title").textContent = title;
+  $("dialog-text").textContent = text;
+  $("dialog-ok").textContent = ok;
+  $("dialog-cancel").textContent = t("common.cancel");
+  const opener = document.activeElement;
+  dialog.hidden = false;
+  $("dialog-cancel").focus();   // yanlışlıkla Enter'a basılırsa silinmesin
+  return new Promise((resolve) => {
+    const close = (answer) => {
+      dialog.hidden = true;
+      $("dialog-ok").removeEventListener("click", yes);
+      $("dialog-cancel").removeEventListener("click", no);
+      dialog.removeEventListener("click", outside);
+      document.removeEventListener("keydown", key, true);
+      if (opener && opener.focus) opener.focus();
+      resolve(answer);
+    };
+    const yes = () => close(true);
+    const no = () => close(false);
+    const outside = (e) => { if (e.target === dialog) close(false); };
+    const key = (e) => { if (e.key === "Escape") { e.stopPropagation(); close(false); } };
+    $("dialog-ok").addEventListener("click", yes);
+    $("dialog-cancel").addEventListener("click", no);
+    dialog.addEventListener("click", outside);
+    document.addEventListener("keydown", key, true);
+  });
+}
+
 $("machine-list").addEventListener("click", (e) => {
-  const editBtn = e.target.closest(".edit");
+  const forgetBtn = e.target.closest(".forget");
+  const editBtn = forgetBtn ? null : e.target.closest(".edit");
   const trashBtn = e.target.closest(".trash");
-  if (!editBtn && !trashBtn) return;
-  const id = (editBtn || trashBtn).dataset.id;
+  if (!editBtn && !trashBtn && !forgetBtn) return;
+  const id = (editBtn || trashBtn || forgetBtn).dataset.id;
   const name = machines[id];
   $("machine-error").hidden = true;
   const fail = (status) => {
@@ -615,11 +673,24 @@ $("machine-list").addEventListener("click", (e) => {
     return;
   }
 
-  if (!confirm(t("machines.remove_confirm", { name }))) return;
-  machineRequest("DELETE", "/machines/" + encodeURIComponent(id)).then((status) => {
-    if (status === 200) { loadMachines(); load(); } else fail(status);
-  });
+  // Yine de panelden kaldır (24 saattir kaldırılamayan makine): servis makinede kalmış olabilir
+  if (forgetBtn) {
+    askConfirm({ title: t("machines.forget_title", { name }), text: t("machines.forget_text"), ok: t("machines.forget_button") })
+      .then((yes) => yes && machineRequest("DELETE", "/machines/" + encodeURIComponent(id) + "/forget"))
+      .then((status) => { if (status === 200) { loadMachines(); load(); loadOverview(); } else if (status) fail(status); });
+    return;
+  }
+
+  // Çöp kutusu: makine "Kaldırılıyor" olur; servis kendini makineden kaldırınca listeden düşer
+  askConfirm({ title: t("machines.remove_title", { name }), text: t("machines.remove_text"), ok: t("machines.remove_button") })
+    .then((yes) => yes && machineRequest("DELETE", "/machines/" + encodeURIComponent(id)))
+    .then((status) => { if (status === 200) { loadMachines(); load(); } else if (status) fail(status); });
 });
+
+// Kaldırılmakta olan makine varken liste 5 saniyede bir yenilenir: servis kendini kaldırınca satır düşsün
+setInterval(() => {
+  if (loggedIn && machineList.some((m) => m.removal_requested_at)) loadMachines().then(load);
+}, 5000);
 $("log-client").addEventListener("change", loadLogs);
 $("log-level").addEventListener("change", loadLogs);
 $("log-since").addEventListener("change", loadLogs);
@@ -1721,7 +1792,7 @@ const EVENT_BAD = new Set(["problem", "run_failed"]);
 // Sorunun kısa açıklaması: dil dosyasındaki "problem.<tür>.detail" yazısı (varsa) + hatanın kendisi (varsa)
 function problemDetail(kind, params) {
   const values = { ...params };
-  for (const name of ["due", "last_seen"]) if (values[name]) values[name] = dateTimeText(new Date(values[name]));
+  for (const name of ["due", "last_seen", "requested"]) if (values[name]) values[name] = dateTimeText(new Date(values[name]));
   const key = "problem." + kind + ".detail";
   return [key in TEXTS ? t(key, values) : "", capitalize(errorText(params.error))].filter(Boolean).join(" · ");
 }

@@ -23,6 +23,8 @@ from types import SimpleNamespace
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import base64
+import glob
+import subprocess
 
 import servicemanager
 import win32crypt
@@ -1278,7 +1280,8 @@ def restore_loop():
 
 
 def report_status(data):
-    """Durumu API'ye gönderir; panel buradan okur."""
+    """Durumu API'ye gönderir; panel buradan okur. Cevapta "remove" varsa makine panelden kaldırılmıştır:
+    servis kendini makineden kaldırır."""
     if machine is None:
         return
     request = urllib.request.Request(
@@ -1288,10 +1291,12 @@ def report_status(data):
         method="POST"
     )
     try:
-        with urllib.request.urlopen(request, timeout=3, context=API_SSL):
-            pass
+        with urllib.request.urlopen(request, timeout=3, context=API_SSL) as response:
+            answer = json.loads(response.read().decode("utf-8") or "{}")
     except (OSError, ValueError):
-        pass   # API'ye ulaşılamıyorsa bu zaten sync_from_api() tarafından loglanıyor
+        return   # API'ye ulaşılamıyorsa bu zaten sync_from_api() tarafından loglanıyor
+    if isinstance(answer, dict) and answer.get("remove"):
+        start_self_removal()
 
 
 def load_history():
@@ -1385,10 +1390,60 @@ def load_api_url():
     API_URL = read_json(SERVER_PATH)["api_url"]
 
 
+# ---------------- Kendini kaldırma ----------------
+# Panelden kaldırılan makine: API durumun cevabında "remove" der (report_status), servis kendini makineden kaldırır.
+# Silmeden önce API'ye "kaldırıldım" der (tell_removed): makine hesaptan çıkar. Makinede elle kaldırılınca da söyler.
+removal_started = False
+
+
+def tell_removed():
+    """Kaldırılıyor: API'ye haber ver (makine hesaptan çıkar). İnternet yoksa olmaz; makine panelde ulaşılamıyor
+    görünür, oradan kaldırılır."""
+    global machine
+    try:
+        if API_URL is None:
+            load_api_url()
+        if machine is None:
+            machine = read_json(MACHINE_PATH)
+        request = urllib.request.Request(API_URL + "/machine/removed", data=b"{}", headers=machine_headers(),
+                                         method="POST")
+        with urllib.request.urlopen(request, timeout=5, context=API_SSL):
+            pass
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+
+
+def start_self_removal():
+    """Panelden kaldırıldı: kurulumun kaldırıcısını (unins000.exe) sessizce çalıştırır. Kaldırıcı servisi durdurur;
+    servis kapanırken API'ye haber verip verilerini siler (uninstalling), sonra kaldırıcı program dosyalarını siler."""
+    global removal_started
+    if removal_started:
+        return
+    removal_started = True
+    log.info("log.removal_started")
+    if not INSTALLED:
+        return   # geliştirirken (python service.py) kaldırılacak bir kurulum yok
+    uninstallers = sorted(glob.glob(os.path.join(BASE_DIR, "unins*.exe")))
+    if not uninstallers:
+        log.error("log.removal_failed", error="uninstaller not found")
+        return
+    command = [uninstallers[-1], "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]
+    # Servisten bağımsız çalışsın: servis durunca kaldırıcı da kapanmasın
+    flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+    try:
+        subprocess.Popen(command, creationflags=flags | subprocess.CREATE_BREAKAWAY_FROM_JOB, close_fds=True)
+    except OSError:
+        try:
+            subprocess.Popen(command, creationflags=flags, close_fds=True)
+        except OSError as error:
+            log.error("log.removal_failed", error=error_info(error))
+
+
 def uninstalling():
-    """Kaldırıcı not bıraktıysa: DATA_DIR'i (kimlik, ayarlar, loglar) sil. True: kaldırılıyor."""
+    """Kaldırıcı not bıraktıysa: API'ye haber ver, DATA_DIR'i (kimlik, ayarlar, loglar) sil. True: kaldırılıyor."""
     if not os.path.exists(UNINSTALL_FLAG):
         return False
+    tell_removed()       # silmeden önce: kimlik daha duruyor
     logging.shutdown()   # log dosyası kapansın, silinebilsin
     shutil.rmtree(DATA_DIR, ignore_errors=True)
     return True

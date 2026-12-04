@@ -464,6 +464,18 @@
   </main>
 </div>
 
+<!-- Onay penceresi (tarayıcının confirm() kutusu yerine): askConfirm() açar -->
+<div class="dialog-backdrop" id="dialog" hidden>
+  <div class="dialog" role="alertdialog" aria-modal="true" aria-labelledby="dialog-title" aria-describedby="dialog-text">
+    <h3 id="dialog-title"></h3>
+    <p id="dialog-text"></p>
+    <div class="dialog-acts">
+      <button class="btn" type="button" id="dialog-cancel"></button>
+      <button class="btn danger" type="button" id="dialog-ok"></button>
+    </div>
+  </div>
+</div>
+
 <script src="/assets/app.js"></script>
 </body>
 </html>

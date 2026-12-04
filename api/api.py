@@ -1,11 +1,13 @@
 import hashlib
 import hmac
 import html
+import io
 import json
 import logging
 import os
 import re
 import secrets
+import tarfile
 import threading
 import time
 import uuid
@@ -184,10 +186,23 @@ def linux_install_script(request: Request):
 def linux_service_package():
     # Linux servisi (install.sh indirir): derlenmiş program. Sunucuda linux-service/build.sh üretip downloads/
     # klasörüne koyar; makineye .py dosyası gitmez.
+    # Derlenmiş paket henüz yoksa (build.sh çalıştırılmadı) eskisi gibi .py dosyaları gönderilir; install.sh ikisini de
+    # kurabilir. Makineye özel dosyalar (machine.json, config.json, loglar) hiçbir zaman gönderilmez.
     path = os.path.join(DOWNLOADS_DIR, LINUX_PACKAGE)
-    if not os.path.exists(path):
-        raise HTTPException(404, "setup_not_available")
-    return FileResponse(path, filename=LINUX_PACKAGE)
+    if os.path.exists(path):
+        return FileResponse(path, filename=LINUX_PACKAGE)
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+        for name in ("service.py", "requirements.txt"):
+            archive.add(os.path.join(LINUX_SERVICE_DIR, name), arcname=name)
+        targets = os.path.join(LINUX_SERVICE_DIR, "targets")
+        for folder, _, files in os.walk(targets):
+            for name in sorted(files):
+                if name.endswith(".py"):
+                    path = os.path.join(folder, name)
+                    archive.add(path, arcname=os.path.relpath(path, LINUX_SERVICE_DIR))
+    return Response(buffer.getvalue(), media_type="application/gzip",
+                    headers={"Content-Disposition": 'attachment; filename="%s"' % LINUX_PACKAGE})
 
 
 @app.get("/downloads/" + WINDOWS_SETUP)
@@ -787,7 +802,9 @@ def get_machines(account_id: int = Depends(require_login)):
     # Panel: bu hesabın makineleri (id, adı ve API'ye ilk kaydolduğu zaman)
     with Session() as db:
         machines = db.scalars(select(Machine).where(Machine.account_id == account_id).order_by(Machine.name, Machine.id))
-        return [{"id": m.id, "name": m.name, "created_at": m.created_at} for m in machines]
+        # removal_requested_at: kaldırılıyor (servis kendini silene kadar); removal_warned_at: 24 saattir bekliyor
+        return [{"id": m.id, "name": m.name, "created_at": m.created_at, "removal_requested_at": m.removal_requested_at,
+                 "removal_warned_at": m.removal_warned_at} for m in machines]
 
 
 def machine_name_or_400(body):
@@ -818,22 +835,89 @@ def rename_machine(machine_id: str, body: dict = Body(), account_id: int = Depen
     return {"id": machine_id, "name": name}
 
 
+# ---------------- Makineyi kaldırma ----------------
+# - Panelde çöp kutusu (DELETE /machines/<id>): makine "kaldırılıyor" olur (removal_requested_at). İşleri artık
+#   servise gönderilmez. Servis bir sonraki haberinde (POST /status cevabında "remove") kendini makineden kaldırır,
+#   silmeden önce /machine/removed ile haber verir: makine hesaptan çıkar (finish_removal). Makine kapalıysa açılınca.
+# - Makinede elle kaldırılırsa (Windows: Uygulamalar; Linux: install.sh --uninstall) servis yine /machine/removed der.
+# - 24 saatte kaldırılamazsa (makine açılmadı): sorun açılır, bildirim gider (makinenin işlerinin bildirim
+#   kanallarına), panelde kırmızı (check_removals).
+#   O zaman panelden "yine de kaldır" (DELETE /machines/<id>/forget) denebilir: makine hesaptan çıkar; servis
+#   makinede kalmış olabilir, bir gün açılırsa yine kendini kaldırır.
+REMOVAL_WARN_AFTER = timedelta(hours=24)
+
+
 @app.delete("/machines/{machine_id}")
 def remove_machine(machine_id: str, account_id: int = Depends(require_login)):
-    # Panel: makineyi hesaptan çıkar. Makinenin işleri silinir; logları hesapta kalır.
-    # Makine kaydı silinmez ama hiçbir hesaba bağlı olmaz: tekrar eklemek için yeni kurulum koduyla kurulum yeniden çalıştırılır.
+    # Panel (çöp kutusu): makine "kaldırılıyor" olur; servis kendini kaldırınca hesaptan çıkar
     with Session() as db, db.begin():
         name = own_machine(db, machine_id, account_id)
-        # Bildirim, makinenin işlerinin kanallarına gider: işler silinmeden önce
-        notify(db, account_id, machine_id, name, "removed")
-        db.execute(delete(Job).where(Job.machine_id == machine_id))
-        db.execute(update(Machine).where(Machine.id == machine_id).values(account_id=None))
-        add_event_log(db, machine_id, account_id, "log.machine_removed", {"name": name})
-        add_event(db, account_id, machine_id, "machine_removed")
-        # Makinenin açık sorunları ve iş kayıtları sessizce silinir (hesapta değil artık)
-        db.execute(delete(Problem).where(Problem.machine_id == machine_id))
-        db.execute(delete(JobHealth).where(JobHealth.machine_id == machine_id))
+        machine = db.get(Machine, machine_id)
+        if machine.removal_requested_at is None:
+            machine.removal_requested_at = datetime.now().isoformat(timespec="seconds")
+            add_event_log(db, machine_id, account_id, "log.removal_requested", {"name": name})
+            add_event(db, account_id, machine_id, "removal_requested")
+            # Kaldırılan makinenin açık sorunları kapanır (artık yedek almayacak); "kaldırılamadı" sorunu ayrı açılır
+            db.execute(delete(Problem).where(Problem.machine_id == machine_id))
+    return {"removal": "pending"}
+
+
+@app.delete("/machines/{machine_id}/forget")
+def forget_machine(machine_id: str, account_id: int = Depends(require_login)):
+    # Panel ("yine de panelden kaldır"): sadece 24 saattir kaldırılamayan makinede. Makine hesaptan çıkar.
+    with Session() as db, db.begin():
+        own_machine(db, machine_id, account_id)
+        machine = db.get(Machine, machine_id)
+        if machine.removal_warned_at is None:
+            raise HTTPException(409, "removal_not_stuck")
+        finish_removal(db, machine, "forgotten")
     return {"removed": True}
+
+
+@app.post("/machine/removed")
+def machine_removed(machine_id: str = Depends(require_machine)):
+    # Servis: kendini makineden kaldırıyor (panelden istendi ya da makinede elle kaldırıldı). Silmeden önce çağırır.
+    with Session() as db, db.begin():
+        machine = db.get(Machine, machine_id)
+        if machine.account_id is not None:
+            finish_removal(db, machine, "removed" if machine.removal_requested_at else "uninstalled")
+    return {"removed": True}
+
+
+def finish_removal(db, machine, how):
+    # Makineyi hesaptan çıkar. how: removed (panelden kaldırıldı, servis kendini sildi) / uninstalled (makinede elle
+    # kaldırıldı) / forgotten (yine de panelden kaldırıldı; servis makinede kalmış olabilir)
+    # Makinenin işleri silinir, logları hesapta kalır. Makine kaydı silinmez ama hiçbir hesaba bağlı olmaz.
+    account_id, name = machine.account_id, machine.name
+    # Bildirim, makinenin işlerinin kanallarına gider: işler silinmeden önce
+    notify(db, account_id, machine.id, name, "removed" if how != "forgotten" else "removed_forgotten")
+    db.execute(delete(Job).where(Job.machine_id == machine.id))
+    machine.account_id = None
+    machine.removal_warned_at = None
+    add_event_log(db, machine.id, account_id, "log.machine_" + how, {"name": name})
+    add_event(db, account_id, machine.id, "machine_" + how)
+    # Makinenin açık sorunları ve iş kayıtları sessizce silinir (hesapta değil artık)
+    db.execute(delete(Problem).where(Problem.machine_id == machine.id))
+    db.execute(delete(JobHealth).where(JobHealth.machine_id == machine.id))
+
+
+def check_removals():
+    # 24 saattir kaldırılamayan makine (açılmadı): sorun açılır (Genel bakış), bildirim gider, panelde kırmızı
+    now = datetime.now()
+    limit = (now - REMOVAL_WARN_AFTER).isoformat(timespec="seconds")
+    with Session() as db, db.begin():
+        stuck = db.scalars(select(Machine).where(Machine.account_id.is_not(None), Machine.removal_warned_at.is_(None),
+                                                 Machine.removal_requested_at <= limit)).all()
+        for machine in stuck:
+            machine.removal_warned_at = now.isoformat(timespec="seconds")
+            status = db.get(MachineStatus, machine.id)
+            requested = datetime.fromisoformat(machine.removal_requested_at)
+            details = [("mail.row.requested", {"date": requested}, False)]
+            params = {"requested": machine.removal_requested_at}
+            if status is not None:
+                details.append(("mail.row.last_seen", {"date": datetime.fromisoformat(status.updated_at)}, False))
+                params["last_seen"] = status.updated_at
+            open_problem(db, machine.account_id, machine.id, machine.name, "removal_stuck", 0, "", details, params)
 
 
 @app.get("/targets")
@@ -858,9 +942,14 @@ def get_jobs(session: Optional[str] = Cookie(None), x_machine_id: Optional[str] 
         machine_id = None
     with Session() as db:
         if machine_id is not None:
+            if db.get(Machine, machine_id).removal_requested_at:
+                return []   # kaldırılıyor: servis yedek almaz (işler bildirim kanalları için sunucuda kalır)
             jobs = db.scalars(select(Job).where(Job.machine_id == machine_id).order_by(Job.id)).all()
             return [job_dict(job) for job in jobs]
-        jobs = db.scalars(select(Job).where(Job.machine_id.in_(own_machines(account_id))).order_by(Job.id)).all()
+        # Panel: kaldırılmakta olan makinelerin işleri gösterilmez
+        removing = select(Machine.id).where(Machine.removal_requested_at.is_not(None))
+        jobs = db.scalars(select(Job).where(Job.machine_id.in_(own_machines(account_id)), Job.machine_id.not_in(removing))
+                          .order_by(Job.id)).all()
         # Panel: her işin bildirim kanalları da gider (servislere gitmez, onlar bildirimle ilgilenmez)
         channels = {}
         for link in db.scalars(select(JobChannel).where(JobChannel.job_id.in_([job.id for job in jobs]))):
@@ -983,12 +1072,15 @@ def delete_job(job_id: int, account_id: int = Depends(require_login)):
 
 @app.post("/status")
 def save_status(status: dict = Body(), machine_id: str = Depends(require_machine)):
-    # Servis durumunu gönderir; makinenin eski durumunun yerine yazılır
+    # Servis durumunu gönderir; makinenin eski durumunun yerine yazılır.
+    # Cevaptaki "remove": makine panelden kaldırıldı, servis kendini makineden kaldırmalı.
     with Session() as db, db.begin():
         db.merge(MachineStatus(machine_id=machine_id, updated_at=datetime.now().isoformat(timespec="seconds"),
                                status=status))   # merge: satır varsa güncelle, yoksa ekle
-        check_status(db, machine_id, status)   # sorun açıldı / düzeldi mi? (bildirim)
-    return {"saved": True}
+        remove = db.get(Machine, machine_id).removal_requested_at is not None
+        if not remove:
+            check_status(db, machine_id, status)   # sorun açıldı / düzeldi mi? (bildirim)
+    return {"saved": True, "remove": remove}
 
 
 @app.get("/status")
@@ -1250,6 +1342,8 @@ def mail_title_code(kind):
     # Mesaj türünün başlığının kodu: panelin sorun ve olay başlıklarıyla aynı yazılar
     if kind == "removed":
         return "event.machine_removed"
+    if kind == "removed_forgotten":
+        return "event.machine_forgotten"
     if kind.endswith("_ok"):
         return "problem.%s.resolved" % kind[:-3]
     return "problem.%s.title" % kind
@@ -1259,7 +1353,7 @@ def build_mail(kind, machine_name, details, panel_url, params=None, lang=None):
     # Başlık, düz metin ve HTML hâli, hesabın dilinde (lang).
     # details: [(satır adının kodu, değer, yazı tipi sabit genişlikte mi)]; değer dile göre yazılabilir (localize)
     # params: açıklama cümlesindeki değerler ({days} gibi)
-    color = MAIL_BLUE if kind.endswith("_ok") or kind == "removed" else MAIL_GRAY
+    color = MAIL_BLUE if kind.endswith("_ok") or kind.startswith("removed") else MAIL_GRAY
     title = text(mail_title_code(kind), lang=lang)
     sentence = text("mail.%s.sentence" % kind, dict(params or {}, machine=machine_name), lang)
     tip = text("mail.%s.tip" % kind, lang=lang)
@@ -1537,7 +1631,7 @@ def check_offline():
     now = datetime.now()
     with Session() as db, db.begin():
         machines = db.execute(select(Machine, MachineStatus).join(MachineStatus, MachineStatus.machine_id == Machine.id)
-                              .where(Machine.account_id.is_not(None))).all()
+                              .where(Machine.account_id.is_not(None), Machine.removal_requested_at.is_(None))).all()
         for machine, status in machines:
             last_seen = datetime.fromisoformat(status.updated_at)
             last_runs = {job.get("id"): job.get("last_run") for job in (status.status or {}).get("jobs", [])}
@@ -1563,6 +1657,10 @@ def offline_loop():
             check_offline()
         except Exception:
             log.exception("Ulaşılamıyor kontrolü başarısız")
+        try:
+            check_removals()
+        except Exception:
+            log.exception("Kaldırma kontrolü başarısız")
         try:
             remove_expired()
         except Exception:

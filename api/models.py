@@ -105,6 +105,10 @@ class Machine(Base):
     # Makineler: servis kurulum koduyla (enroll_codes) kaydolur, bir kimlik (id) ve gizli anahtar alır.
     # Gizli anahtarın kendisi saklanmaz, sadece SHA-256 hash'i saklanır.
     # account_id: makinenin bağlı olduğu hesap (hesaptan çıkarılınca boş).
+    # removal_requested_at: panelden kaldırılma zamanı. Doluysa servis kendini makineden kaldırır (POST /status cevabı),
+    #   sonra /machine/removed ile haber verir ve makine hesaptan çıkar. Hesaptan çıktıktan sonra da dolu kalır:
+    #   "yine de panelden kaldır" denmiş makine bir gün açılırsa yine kendini kaldırsın.
+    # removal_warned_at: kaldırma 24 saattir bekliyor (sorun açıldı, bildirim gitti; panelde kırmızı)
     # Aynı hesapta iki makine aynı adı alamaz; farklı hesaplar aynı adı kullanabilir.
     __tablename__ = "machines"
     __table_args__ = (UniqueConstraint("account_id", "name"),)
@@ -113,6 +117,8 @@ class Machine(Base):
     name: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[str | None] = mapped_column(Text)
     account_id: Mapped[int | None] = mapped_column(Integer)
+    removal_requested_at: Mapped[str | None] = mapped_column(Text)
+    removal_warned_at: Mapped[str | None] = mapped_column(Text)
 
 
 class EnrollCode(Base):
