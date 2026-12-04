@@ -504,10 +504,14 @@ function machineRow(m) {
       acts: stuck ? `<button class="edit danger-link forget" type="button" data-id="${esc(m.id)}">${esc(t("machines.remove_anyway"))}</button>` : ""
     };
   }
+  // Servis makinede durdurulduysa (bilgisayar kapanırken değil): kırmızı not
+  const stopped = st.row && st.row.stopped;
   return {
     cls: "",
-    status: `<span class="dot ${st.online ? "" : "off"}"></span> ${esc(capitalize(st.online ? t("machines.online") : st.seen ? t("overview.offline") : t("overview.never_seen")))}`,
-    acts: `<button class="edit" type="button" data-id="${esc(m.id)}">${esc(t("machines.rename"))}</button><button class="trash" type="button" data-id="${esc(m.id)}" aria-label="${esc(t("machines.remove"))}" title="${esc(t("machines.remove"))}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6"/></svg></button>`
+    status: stopped
+      ? `<span class="dot off"></span> ${esc(t("machines.stopped"))}<span class="row-note stuck">${esc(t("machines.stopped_note"))}</span>`
+      : `<span class="dot ${st.online ? "" : "off"}"></span> ${esc(capitalize(st.online ? t("machines.online") : st.seen ? t("overview.offline") : t("overview.never_seen")))}`,
+    acts: `<button class="edit" type="button" data-id="${esc(m.id)}">${esc(t("machines.rename"))}</button><button class="edit removal-code" type="button" data-id="${esc(m.id)}">${esc(t("machines.removal_code"))}</button><button class="trash" type="button" data-id="${esc(m.id)}" aria-label="${esc(t("machines.remove"))}" title="${esc(t("machines.remove"))}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6"/></svg></button>`
   };
 }
 
@@ -621,16 +625,22 @@ document.addEventListener("click", (e) => {
   }).catch(() => {});
 });
 
-// Onay penceresi: tarayıcının confirm() kutusu yerine. Promise: Onayla -> true, Vazgeç / Esc / dışına tıklama -> false
-function askConfirm({ title, text, ok }) {
+// Pencere (tarayıcının confirm() kutusu yerine). Promise: Onayla -> true, Vazgeç / Esc / dışına tıklama -> false.
+// code verilirse kopyalanabilir bir kod gösterilir ve tek buton (Kapat) olur.
+function askConfirm({ title, text, ok, code = null }) {
   const dialog = $("dialog");
   $("dialog-title").textContent = title;
   $("dialog-text").textContent = text;
   $("dialog-ok").textContent = ok;
+  $("dialog-ok").className = code ? "btn primary" : "btn danger";
   $("dialog-cancel").textContent = t("common.cancel");
+  $("dialog-cancel").hidden = Boolean(code);
+  $("dialog-code").hidden = !code;
+  $("dialog-code-value").textContent = code || "";
+  $("dialog-copy").textContent = t("common.copy");
   const opener = document.activeElement;
   dialog.hidden = false;
-  $("dialog-cancel").focus();   // yanlışlıkla Enter'a basılırsa silinmesin
+  (code ? $("dialog-copy") : $("dialog-cancel")).focus();   // yanlışlıkla Enter'a basılırsa silinmesin
   return new Promise((resolve) => {
     const close = (answer) => {
       dialog.hidden = true;
@@ -652,12 +662,20 @@ function askConfirm({ title, text, ok }) {
   });
 }
 
+$("dialog-copy").addEventListener("click", () => {
+  navigator.clipboard.writeText($("dialog-code-value").textContent).then(() => {
+    $("dialog-copy").textContent = t("common.copied");
+    setTimeout(() => { $("dialog-copy").textContent = t("common.copy"); }, 1500);
+  }).catch(() => {});
+});
+
 $("machine-list").addEventListener("click", (e) => {
   const forgetBtn = e.target.closest(".forget");
-  const editBtn = forgetBtn ? null : e.target.closest(".edit");
+  const codeBtn = e.target.closest(".removal-code");
+  const editBtn = forgetBtn || codeBtn ? null : e.target.closest(".edit");
   const trashBtn = e.target.closest(".trash");
-  if (!editBtn && !trashBtn && !forgetBtn) return;
-  const id = (editBtn || trashBtn || forgetBtn).dataset.id;
+  if (!editBtn && !trashBtn && !forgetBtn && !codeBtn) return;
+  const id = (editBtn || trashBtn || forgetBtn || codeBtn).dataset.id;
   const name = machines[id];
   $("machine-error").hidden = true;
   const fail = (status) => {
@@ -670,6 +688,25 @@ $("machine-list").addEventListener("click", (e) => {
     if (newName === null || !newName.trim() || newName.trim() === name) return;
     machineRequest("PUT", "/machines/" + encodeURIComponent(id) + "/name", { name: newName.trim() })
       .then((status) => { if (status === 200) loadMachines(); else fail(status); });
+    return;
+  }
+
+  // Kaldırma kodu: servisi makinede elle kaldırmak için (Windows: Uygulamalar; Linux: install.sh --uninstall)
+  if (codeBtn) {
+    fetch(API_URL + "/machines/" + encodeURIComponent(id) + "/removal-code", { method: "POST" })
+      .then((response) => {
+        if (!response.ok) throw response.status;
+        return response.json();
+      })
+      .then((data) => askConfirm({
+        title: t("machines.code_title", { name }),
+        text: t("machines.code_text", {
+          time: new Date(data.expires_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+          command: "curl -fsSL " + location.origin + "/install.sh | sudo bash -s -- --uninstall " + data.code
+        }),
+        ok: t("common.close"), code: data.code
+      }))
+      .catch((status) => fail(status));
     return;
   }
 

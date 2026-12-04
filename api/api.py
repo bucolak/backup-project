@@ -25,7 +25,7 @@ from starlette.background import BackgroundTask
 
 # Veritabanı bağlantısı ve tablolar models.py'de (SQLAlchemy)
 from models import (Account, AuthCode, CloudAccount, EnrollCode, Event, Job, JobChannel, JobHealth, Log, LoginSession,
-                    Machine, MachineStatus, Problem, RestoreRequest, Run, Session, TrustedDevice)
+                    Machine, MachineStatus, Problem, RemovalCode, RestoreRequest, Run, Session, TrustedDevice)
 import cloud   # şirketlerin bulut hesaplarının token'ları (şifreli)
 
 LOG_RETENTION_DAYS = 30   # API'de kaç günlük log tutulacak
@@ -683,21 +683,34 @@ def format_code(code):
     return "-".join(code[i:i + 4] for i in range(0, len(code), 4))
 
 
-def valid_enroll_code(db, request, code):
-    # Kod geçerliyse kaydını döndürür; değilse 400 (yanlış denemeler IP başına sayılır, çoksa 429)
+def code_attempt_blocked(request):
+    # Kurulum ve kaldırma kodlarında yanlış denemeler IP başına sayılır: çoksa 429 (10 dakika)
     ip = request.client.host if request.client else ""
     now = now_utc()
     if ENROLL_BLOCKED.get(ip, now) > now:
         raise blocked(ENROLL_BLOCKED[ip], now)
-    code = str(code or "").upper().replace("-", "").replace(" ", "")
-    enroll = db.get(EnrollCode, code)
+    return ip, now
+
+
+def wrong_code(ip, now):
+    fails = [t for t in ENROLL_FAILS.get(ip, []) if now - t < ENROLL_FAIL_WINDOW] + [now]
+    if len(fails) >= ENROLL_MAX_FAILS:
+        ENROLL_BLOCKED[ip] = now + ENROLL_BLOCK
+        fails = []
+    ENROLL_FAILS[ip] = fails
+    raise HTTPException(400, "invalid_code")
+
+
+def clean_code(code):
+    return str(code or "").upper().replace("-", "").replace(" ", "")
+
+
+def valid_enroll_code(db, request, code):
+    # Kod geçerliyse kaydını döndürür; değilse 400 (yanlış denemeler IP başına sayılır, çoksa 429)
+    ip, now = code_attempt_blocked(request)
+    enroll = db.get(EnrollCode, clean_code(code))
     if enroll is None or datetime.fromisoformat(enroll.expires_at) <= now:
-        fails = [t for t in ENROLL_FAILS.get(ip, []) if now - t < ENROLL_FAIL_WINDOW] + [now]
-        if len(fails) >= ENROLL_MAX_FAILS:
-            ENROLL_BLOCKED[ip] = now + ENROLL_BLOCK
-            fails = []
-        ENROLL_FAILS[ip] = fails
-        raise HTTPException(400, "invalid_code")
+        wrong_code(ip, now)
     return enroll
 
 
@@ -845,6 +858,48 @@ def rename_machine(machine_id: str, body: dict = Body(), account_id: int = Depen
 #   O zaman panelden "yine de kaldır" (DELETE /machines/<id>/forget) denebilir: makine hesaptan çıkar; servis
 #   makinede kalmış olabilir, bir gün açılırsa yine kendini kaldırır.
 REMOVAL_WARN_AFTER = timedelta(hours=24)
+REMOVAL_CODE_LIFETIME = timedelta(hours=24)
+# - Makinede elle kaldırmak için panelden kaldırma kodu alınır (POST /machines/<id>/removal-code). Kaldırıcı kodu
+#   sunucuya sorar (/removal-codes/check; internet yoksa kaldırılamaz), servis "kaldırıldım" derken kodu da gönderir
+#   (harcanır). Kodsuz kaldırılırsa (kaldırıcı atlatıldı) makine yine hesaptan çıkar ama "kodsuz kaldırıldı" bildirimi
+#   gider. Servis zorla durdurulursa (kapanma ve güncelleme değil) /machine/stopped der: "servis durduruldu" sorunu.
+
+
+@app.post("/machines/{machine_id}/removal-code", status_code=201)
+def create_removal_code(machine_id: str, account_id: int = Depends(require_login)):
+    # Panel ("Removal code"): makinenin yeni kaldırma kodu; varsa eskisi silinir
+    with Session() as db, db.begin():
+        own_machine(db, machine_id, account_id)
+        db.execute(delete(RemovalCode).where(or_(RemovalCode.machine_id == machine_id,
+                                                 RemovalCode.expires_at <= now_utc().isoformat(timespec="seconds"))))
+        while True:
+            code = "".join(secrets.choice(CODE_ALPHABET) for _ in range(12))
+            if db.get(RemovalCode, code) is None and db.get(EnrollCode, code) is None:
+                break
+        removal = RemovalCode(code=code, machine_id=machine_id, created_at=now_utc().isoformat(timespec="seconds"),
+                              expires_at=(now_utc() + REMOVAL_CODE_LIFETIME).isoformat(timespec="seconds"))
+        db.add(removal)
+    return {"code": format_code(removal.code), "expires_at": removal.expires_at}
+
+
+def valid_removal_code(db, machine_id, code):
+    # Makinenin geçerli kaldırma kodu (yoksa None)
+    removal = db.get(RemovalCode, clean_code(code))
+    if removal is None or removal.machine_id != machine_id or datetime.fromisoformat(removal.expires_at) <= now_utc():
+        return None
+    return removal
+
+
+@app.post("/removal-codes/check")
+def check_removal_code(request: Request, body: dict = Body()):
+    # Kaldırıcı: Body {"machine_id", "code"} -> kod bu makinenin mi, geçerli mi? (kodu harcamaz; harcanması servis
+    # "kaldırıldım" deyince). Yanlış denemeler kurulum koduyla aynı sınırla sayılır.
+    ip, now = code_attempt_blocked(request)
+    with Session() as db:
+        if valid_removal_code(db, str(body.get("machine_id") or ""), body.get("code")) is None:
+            wrong_code(ip, now)
+        machine = db.get(Machine, body["machine_id"])
+        return {"name": machine.name}
 
 
 @app.delete("/machines/{machine_id}")
@@ -875,22 +930,43 @@ def forget_machine(machine_id: str, account_id: int = Depends(require_login)):
 
 
 @app.post("/machine/removed")
-def machine_removed(machine_id: str = Depends(require_machine)):
-    # Servis: kendini makineden kaldırıyor (panelden istendi ya da makinede elle kaldırıldı). Silmeden önce çağırır.
+def machine_removed(body: dict = Body(default={}), machine_id: str = Depends(require_machine)):
+    # Servis: kendini makineden kaldırıyor. Silmeden önce çağırır. Body {"code"}: elle kaldırmada kaldırma kodu.
+    # Panelden istendiyse kod gerekmez; elle kaldırmada kod geçerliyse harcanır, değilse "kodsuz kaldırıldı".
     with Session() as db, db.begin():
         machine = db.get(Machine, machine_id)
-        if machine.account_id is not None:
-            finish_removal(db, machine, "removed" if machine.removal_requested_at else "uninstalled")
+        if machine.account_id is None:
+            return {"removed": True}
+        if machine.removal_requested_at:
+            how = "removed"
+        else:
+            removal = valid_removal_code(db, machine_id, (body or {}).get("code"))
+            how = "uninstalled" if removal is not None else "forced"
+            if removal is not None:
+                db.delete(removal)
+        finish_removal(db, machine, how)
     return {"removed": True}
 
 
+@app.post("/machine/stopped")
+def machine_stopped(machine_id: str = Depends(require_machine)):
+    # Servis: biri servisi durdurdu (bilgisayar kapanırken, güncellemede ve kaldırmada değil). Sorun açılır, bildirim
+    # gider; servis tekrar durum gönderince kapanır (save_status).
+    with Session() as db, db.begin():
+        machine = db.get(Machine, machine_id)
+        if machine.account_id is not None and machine.removal_requested_at is None:
+            open_problem(db, machine.account_id, machine_id, machine.name, "stopped", 0, "", [], {})
+    return {"saved": True}
+
+
 def finish_removal(db, machine, how):
-    # Makineyi hesaptan çıkar. how: removed (panelden kaldırıldı, servis kendini sildi) / uninstalled (makinede elle
-    # kaldırıldı) / forgotten (yine de panelden kaldırıldı; servis makinede kalmış olabilir)
+    # Makineyi hesaptan çıkar. how: removed (panelden kaldırıldı, servis kendini sildi) / uninstalled (makinede kaldırma
+    # koduyla kaldırıldı) / forced (makinede kodsuz kaldırıldı) / forgotten (yine de panelden kaldırıldı; servis
+    # makinede kalmış olabilir)
     # Makinenin işleri silinir, logları hesapta kalır. Makine kaydı silinmez ama hiçbir hesaba bağlı olmaz.
     account_id, name = machine.account_id, machine.name
     # Bildirim, makinenin işlerinin kanallarına gider: işler silinmeden önce
-    notify(db, account_id, machine.id, name, "removed" if how != "forgotten" else "removed_forgotten")
+    notify(db, account_id, machine.id, name, "removed" if how in ("removed", "uninstalled") else "removed_" + how)
     db.execute(delete(Job).where(Job.machine_id == machine.id))
     machine.account_id = None
     machine.removal_warned_at = None
@@ -899,6 +975,7 @@ def finish_removal(db, machine, how):
     # Makinenin açık sorunları ve iş kayıtları sessizce silinir (hesapta değil artık)
     db.execute(delete(Problem).where(Problem.machine_id == machine.id))
     db.execute(delete(JobHealth).where(JobHealth.machine_id == machine.id))
+    db.execute(delete(RemovalCode).where(RemovalCode.machine_id == machine.id))
 
 
 def check_removals():
@@ -1077,8 +1154,11 @@ def save_status(status: dict = Body(), machine_id: str = Depends(require_machine
     with Session() as db, db.begin():
         db.merge(MachineStatus(machine_id=machine_id, updated_at=datetime.now().isoformat(timespec="seconds"),
                                status=status))   # merge: satır varsa güncelle, yoksa ekle
-        remove = db.get(Machine, machine_id).removal_requested_at is not None
+        machine = db.get(Machine, machine_id)
+        remove = machine.removal_requested_at is not None
         if not remove:
+            if machine.account_id is not None:   # servis yeniden çalışıyor: "durduruldu" sorunu (açıksa) kapanır
+                close_problem(db, machine.account_id, machine_id, machine.name, "stopped", 0, "", [])
             check_status(db, machine_id, status)   # sorun açıldı / düzeldi mi? (bildirim)
     return {"saved": True, "remove": remove}
 
@@ -1086,10 +1166,14 @@ def save_status(status: dict = Body(), machine_id: str = Depends(require_machine
 @app.get("/status")
 def get_status(account_id: int = Depends(require_login)):
     # Panel: bu hesabın makinelerinin son durumu
+    # stopped: biri servisi makinede durdurdu ("servis durduruldu" sorunu açık)
     with Session() as db:
         rows = db.scalars(select(MachineStatus).where(MachineStatus.machine_id.in_(own_machines(account_id)))
-                          .order_by(MachineStatus.machine_id))
-        return [{"machine_id": row.machine_id, "updated_at": row.updated_at, "status": row.status} for row in rows]
+                          .order_by(MachineStatus.machine_id)).all()
+        stopped = set(db.scalars(select(Problem.machine_id).where(Problem.kind == "stopped",
+                                                                   Problem.machine_id.in_(own_machines(account_id)))))
+        return [{"machine_id": row.machine_id, "updated_at": row.updated_at, "status": row.status,
+                 "stopped": row.machine_id in stopped} for row in rows]
 
 
 @app.post("/logs")
@@ -1342,8 +1426,8 @@ def mail_title_code(kind):
     # Mesaj türünün başlığının kodu: panelin sorun ve olay başlıklarıyla aynı yazılar
     if kind == "removed":
         return "event.machine_removed"
-    if kind == "removed_forgotten":
-        return "event.machine_forgotten"
+    if kind.startswith("removed_"):   # removed_forgotten, removed_forced
+        return "event.machine_" + kind[len("removed_"):]
     if kind.endswith("_ok"):
         return "problem.%s.resolved" % kind[:-3]
     return "problem.%s.title" % kind
@@ -1633,6 +1717,8 @@ def check_offline():
         machines = db.execute(select(Machine, MachineStatus).join(MachineStatus, MachineStatus.machine_id == Machine.id)
                               .where(Machine.account_id.is_not(None), Machine.removal_requested_at.is_(None))).all()
         for machine, status in machines:
+            if db.get(Problem, (machine.id, "stopped", 0)) is not None:
+                continue   # servis durduruldu: ayrı sorun açık, "ulaşılamıyor" ayrıca açılmaz
             last_seen = datetime.fromisoformat(status.updated_at)
             last_runs = {job.get("id"): job.get("last_run") for job in (status.status or {}).get("jobs", [])}
             missed = []

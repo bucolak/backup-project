@@ -51,14 +51,6 @@ Name: "en"; MessagesFile: "compiler:Default.isl"
 ; Nuitka'nın derlediği servis (exe ve gerekenler): build\nuitka\service.dist
 Source: "build\nuitka\service.dist\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
 
-[UninstallRun]
-; Kaldırıcı veri klasörüne (sadece SYSTEM) giremez: "kaldırılıyor" notu bırakır, servisi başlatıp durdurur; servis
-; notu görünce veri klasörünü kendisi siler. Sonra servis Windows'tan silinir.
-Filename: "{cmd}"; Parameters: "/c type nul > ""{app}\uninstall.flag"""; Flags: runhidden; RunOnceId: "UninstallFlag"
-Filename: "{sys}\net.exe"; Parameters: "start {#ServiceName}"; Flags: runhidden; RunOnceId: "StartForCleanup"
-Filename: "{sys}\net.exe"; Parameters: "stop {#ServiceName}"; Flags: runhidden; RunOnceId: "StopService"
-Filename: "{sys}\sc.exe"; Parameters: "delete {#ServiceName}"; Flags: runhidden; RunOnceId: "RemoveService"
-
 [UninstallDelete]
 ; Kurulumun kopyalamadığı ama {app}'ta oluşan dosyalar da (not, servise bırakılan dosyalar) silinsin
 Type: filesandordirs; Name: "{app}"
@@ -212,6 +204,9 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
 begin
+  // Güncelleme notu: servis durdurulurken bunu görür, "servis elle durduruldu" diye haber vermez
+  if DirExists(ServiceFolder) then
+    SaveStringToFile(ServiceFolder + 'update.flag', '', False);
   Exec(ExpandConstant('{sys}\net.exe'), 'stop {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   RemoveOldProgramFiles;
   MoveOldVersion;
@@ -263,4 +258,181 @@ begin
   end;
   MsgBox('The service was installed but it did not start. Check it in Services (SuperBackup Service) ' +
     'or in the Windows Event Viewer.', mbInformation, MB_OK);
+end;
+
+
+// ---------------- Kaldırma ----------------
+// Makinede elle kaldırma (Ayarlar > Uygulamalar) kaldırma kodu ister: panelde Settings > Machines > Removal code.
+// Kod sunucuya sorulur (/removal-codes/check); yanlışsa ya da sunucuya ulaşılamazsa kaldırma başlamaz.
+// Sessiz kaldırmada kod parametreyle verilir: unins000.exe /VERYSILENT /CODE=XXXX-XXXX-XXXX
+// Panelden kaldırmada (çöp kutusu) kaldırıcıyı servis çalıştırır, kod sorulmaz.
+var
+  RemovalCode: String;
+
+// Makinenin numarası: servis Windows kayıt defterine yazar (gizli değil; gizli anahtar veri klasöründe)
+function MachineId: String;
+var
+  Value: String;
+begin
+  Result := '';
+  if RegQueryStringValue(HKLM, 'SOFTWARE\SuperBackup', 'MachineId', Value) then
+    Result := Value;
+end;
+
+// Panelden kaldırma mı: servis kaldırıcıyı /PANELREMOVAL ile çalıştırır ve veri klasörüne not bırakır. Kaldırıcı
+// servisin altında SYSTEM olarak çalıştığı için o notu görebilir; elle çalıştıran yönetici göremez.
+function IsPanelRemoval: Boolean;
+begin
+  Result := (ExpandConstant('{param:PANELREMOVAL|0}') = '1') or
+    FileExists(ExpandConstant('{commonappdata}\SuperBackup\panel-removal'));
+end;
+
+// Kod sunucuya sorulur: 200 geçerli, 400 geçersiz, 429 çok yanlış deneme, -1 sunucuya ulaşılamadı
+function CheckRemovalCode(Id, Code: String): Integer;
+var
+  Http: Variant;
+begin
+  try
+    Http := CreateOleObject('WinHttp.WinHttpRequest.5.1');
+    Http.Open('POST', '{#ApiUrl}/removal-codes/check', False);
+    Http.SetRequestHeader('Content-Type', 'application/json');
+    Http.Send('{"machine_id": "' + Id + '", "code": "' + Code + '"}');
+    Result := Http.Status;
+  except
+    Result := -1;
+  end;
+end;
+
+// Kod sorulan küçük pencere. False: kullanıcı vazgeçti
+function AskRemovalCode(var Code: String): Boolean;
+var
+  Form: TSetupForm;
+  Info: TNewStaticText;
+  Edit: TNewEdit;
+  OkButton, CancelButton: TNewButton;
+begin
+  Form := CreateCustomForm;
+  try
+    Form.Caption := 'Uninstall {#AppName}';
+    Form.ClientWidth := ScaleX(400);
+    Form.ClientHeight := ScaleY(150);
+
+    Info := TNewStaticText.Create(Form);
+    Info.Parent := Form;
+    Info.AutoSize := False;
+    Info.WordWrap := True;
+    Info.Left := ScaleX(16);
+    Info.Top := ScaleY(16);
+    Info.Width := Form.ClientWidth - ScaleX(32);
+    Info.Height := ScaleY(48);
+    Info.Caption := 'Enter the removal code to uninstall {#AppName}. Get it in the SuperBackup panel: ' +
+      'Settings > Machines > Removal code (next to this computer).';
+
+    Edit := TNewEdit.Create(Form);
+    Edit.Parent := Form;
+    Edit.Left := ScaleX(16);
+    Edit.Top := ScaleY(70);
+    Edit.Width := Form.ClientWidth - ScaleX(32);
+
+    OkButton := TNewButton.Create(Form);
+    OkButton.Parent := Form;
+    OkButton.Caption := 'Uninstall';
+    OkButton.ModalResult := mrOk;
+    OkButton.Default := True;
+    OkButton.Width := ScaleX(88);
+    OkButton.Height := ScaleY(26);
+    OkButton.Top := ScaleY(110);
+    OkButton.Left := Form.ClientWidth - ScaleX(16 + 88 + 8 + 88);
+
+    CancelButton := TNewButton.Create(Form);
+    CancelButton.Parent := Form;
+    CancelButton.Caption := 'Cancel';
+    CancelButton.ModalResult := mrCancel;
+    CancelButton.Cancel := True;
+    CancelButton.Width := ScaleX(88);
+    CancelButton.Height := ScaleY(26);
+    CancelButton.Top := ScaleY(110);
+    CancelButton.Left := Form.ClientWidth - ScaleX(16 + 88);
+
+    Form.ActiveControl := Edit;
+    Result := Form.ShowModal = mrOk;
+    Code := CleanCode(Edit.Text);
+  finally
+    Form.Free;
+  end;
+end;
+
+// Kaldırma başlamadan: kod sorulur ve sunucuda doğrulanır. False: kaldırma yapılmaz
+function InitializeUninstall: Boolean;
+var
+  Id: String;
+  Status: Integer;
+begin
+  Result := True;
+  if IsPanelRemoval then
+    exit;
+  Id := MachineId;
+  if Id = '' then
+    exit;   // makine hiç kaydolmamış (kod girilmeden yarım kalan kurulum): kod sorulmaz
+  RemovalCode := CleanCode(ExpandConstant('{param:CODE|}'));
+  while True do
+  begin
+    if RemovalCode = '' then
+    begin
+      if UninstallSilent then
+      begin
+        Result := False;   // sessiz kaldırmada kod /CODE= ile verilmeli
+        exit;
+      end;
+      if not AskRemovalCode(RemovalCode) then
+      begin
+        Result := False;
+        exit;
+      end;
+      if RemovalCode = '' then
+        continue;
+    end;
+    Status := CheckRemovalCode(Id, RemovalCode);
+    if Status = 200 then
+      exit;
+    if Status = -1 then
+    begin
+      SuppressibleMsgBox('Cannot reach the server ({#ApiUrl}). Uninstalling needs an internet connection to check ' +
+        'the removal code. Connect to the internet and try again.', mbError, MB_OK, IDOK);
+      Result := False;
+      exit;
+    end;
+    if Status = 429 then
+    begin
+      SuppressibleMsgBox('Too many wrong codes. Try again in 10 minutes.', mbError, MB_OK, IDOK);
+      Result := False;
+      exit;
+    end;
+    SuppressibleMsgBox('This removal code is not valid: it is wrong, expired or already used. ' +
+      'Get a new code in the panel and try again.', mbError, MB_OK, IDOK);
+    if UninstallSilent then
+    begin
+      Result := False;
+      exit;
+    end;
+    RemovalCode := '';
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  ResultCode: Integer;
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    // Kaldırıcı veri klasörüne (sadece SYSTEM) giremez: "kaldırılıyor" notu bırakır (içinde kaldırma kodu), servisi
+    // başlatıp durdurur. Servis notu görünce sunucuya haber verir (kodla) ve veri klasörünü kendisi siler.
+    // Sonra servis Windows'tan silinir.
+    SaveStringToFile(ExpandConstant('{app}\uninstall.flag'), RemovalCode, False);
+    Exec(ExpandConstant('{sys}\net.exe'), 'start {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec(ExpandConstant('{sys}\net.exe'), 'stop {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec(ExpandConstant('{sys}\sc.exe'), 'delete {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  end;
+  if CurUninstallStep = usPostUninstall then
+    RegDeleteKeyIncludingSubkeys(HKLM, 'SOFTWARE\SuperBackup');   // servisin yazdığı makine numarası
 end;

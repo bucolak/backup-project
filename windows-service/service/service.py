@@ -25,6 +25,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 import base64
 import glob
 import subprocess
+import winreg
 
 import servicemanager
 import win32crypt
@@ -54,7 +55,9 @@ ENROLL_PATH = os.path.join(DATA_DIR, "enroll.json")   # kurulumun bıraktığı 
 # bırakılan bavul gibi). Taşınan dosya BASE_DIR'den silinir.
 HANDOFF_FILES = ("server.json", "enroll.json")
 # Kaldırıcının bıraktığı not: servis bunu görünce DATA_DIR'i siler (kaldırıcı oraya giremez)
-UNINSTALL_FLAG = os.path.join(BASE_DIR, "uninstall.flag")
+UNINSTALL_FLAG = os.path.join(BASE_DIR, "uninstall.flag")   # kaldırıcının notu (içinde kaldırma kodu)
+UPDATE_FLAG = os.path.join(BASE_DIR, "update.flag")         # kurulumun güncelleme notu: durdurma "elle" sayılmasın
+PANEL_REMOVAL_FLAG = os.path.join(DATA_DIR, "panel-removal")  # panelden kaldırma: kaldırıcı kod sormasın
 
 # Geliştirirken targets/ klasörü service.py'nin yanında; servis hangi klasörde çalışırsa çalışsın bulunabilsin.
 # Derlenmişte targets programın içinde; klasöre bakılmaz (oraya konan .py dosyası da yüklenmez).
@@ -678,6 +681,8 @@ def reload_config():
     try:
         mtime = os.stat(CONFIG_PATH).st_mtime_ns
     except OSError as error:
+        if config_mtime is None and isinstance(error, FileNotFoundError):
+            return   # ilk açılış: dosya henüz yok, sunucudan işler gelince oluşur (hata değil)
         if config_mtime != "missing":
             log.error("log.config_missing", error=error_info(error))
             config_errors = [err("error.config_missing", error=error_info(error))]
@@ -1396,21 +1401,38 @@ def load_api_url():
 removal_started = False
 
 
-def tell_removed():
-    """Kaldırılıyor: API'ye haber ver (makine hesaptan çıkar). İnternet yoksa olmaz; makine panelde ulaşılamıyor
-    görünür, oradan kaldırılır."""
+def tell_api(path, body=None):
+    """Servis kapanırken API'ye son bir haber (kaldırıldım / durduruldum). Kimlik ve adres henüz okunmadıysa okunur.
+    İnternet yoksa olmaz."""
     global machine
     try:
         if API_URL is None:
             load_api_url()
         if machine is None:
             machine = read_json(MACHINE_PATH)
-        request = urllib.request.Request(API_URL + "/machine/removed", data=b"{}", headers=machine_headers(),
-                                         method="POST")
+        request = urllib.request.Request(API_URL + path, data=json.dumps(body or {}).encode("utf-8"),
+                                         headers=machine_headers(), method="POST")
         with urllib.request.urlopen(request, timeout=5, context=API_SSL):
             pass
     except (OSError, ValueError, KeyError, TypeError):
         pass
+
+
+def tell_removed(code=None):
+    """Kaldırılıyor: API'ye haber ver (makine hesaptan çıkar). code: elle kaldırmada kaldırma kodu. İnternet yoksa
+    olmaz; makine panelde ulaşılamıyor görünür, oradan kaldırılır."""
+    tell_api("/machine/removed", {"code": code} if code else {})
+
+
+def publish_machine_id():
+    """Makinenin numarasını Windows kayıt defterine yazar: kaldırıcı kaldırma kodunu bu makine için sorar.
+    (Numara gizli değil; gizli anahtar veri klasöründe.)"""
+    try:
+        with winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\SuperBackup", 0,
+                                winreg.KEY_SET_VALUE | winreg.KEY_WOW64_64KEY) as key:
+            winreg.SetValueEx(key, "MachineId", 0, winreg.REG_SZ, machine["id"])
+    except OSError as error:
+        log.error("log.registry_failed", error=error_info(error))
 
 
 def start_self_removal():
@@ -1427,7 +1449,13 @@ def start_self_removal():
     if not uninstallers:
         log.error("log.removal_failed", error="uninstaller not found")
         return
-    command = [uninstallers[-1], "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]
+    # Kaldırıcı kod sormasın: panelden kaldırma notu (sadece SYSTEM görür) ve /PANELREMOVAL
+    try:
+        with open(PANEL_REMOVAL_FLAG, "w", encoding="utf-8"):
+            pass
+    except OSError:
+        pass
+    command = [uninstallers[-1], "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/PANELREMOVAL=1"]
     # Servisten bağımsız çalışsın: servis durunca kaldırıcı da kapanmasın
     flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
     try:
@@ -1443,7 +1471,12 @@ def uninstalling():
     """Kaldırıcı not bıraktıysa: API'ye haber ver, DATA_DIR'i (kimlik, ayarlar, loglar) sil. True: kaldırılıyor."""
     if not os.path.exists(UNINSTALL_FLAG):
         return False
-    tell_removed()       # silmeden önce: kimlik daha duruyor
+    try:
+        with open(UNINSTALL_FLAG, encoding="utf-8-sig") as f:
+            code = f.read().strip()   # elle kaldırmada kaldırıcı kodu buraya yazar
+    except OSError:
+        code = ""
+    tell_removed(code)   # silmeden önce: kimlik daha duruyor
     logging.shutdown()   # log dosyası kapansın, silinebilsin
     shutil.rmtree(DATA_DIR, ignore_errors=True)
     return True
@@ -1460,6 +1493,13 @@ class BackupService(win32serviceutil.ServiceFramework):
         super().__init__(args)
         self.stop_event = win32event.CreateEvent(None, 0, 0, None)
 
+    shutting_down = False   # bilgisayar kapanıyor (SvcShutdown): durdurma "elle" sayılmaz
+
+    def SvcShutdown(self):
+        # Bu fonksiyon tanımlı olunca Windows kapanırken servise ayrıca haber verir (normal durdurmadan ayrılsın)
+        self.shutting_down = True
+        self.SvcStop()
+
     def SvcStop(self):
         log.info("log.service_stopping")
         self.ReportServiceStatus(win32service.SERVICE_STOP_PENDING)
@@ -1472,6 +1512,11 @@ class BackupService(win32serviceutil.ServiceFramework):
         lock_data_dir()
         if uninstalling():
             return
+        for flag in (UPDATE_FLAG, PANEL_REMOVAL_FLAG):   # güncelleme bitti; yarım kalmış panel kaldırması notu
+            try:
+                os.remove(flag)
+            except OSError:
+                pass
         take_handoff()       # kurulumun bıraktıkları (sunucunun adresi, kod); eski token dosyaları silinir
         seal_files()         # şifresiz gelenler şifrelenir
         load_api_url()
@@ -1489,6 +1534,8 @@ class BackupService(win32serviceutil.ServiceFramework):
                     last_api_check = time.time()
                     if machine is None:
                         register_machine()   # ilk açılışta kurulum koduyla API'ye kaydol (kimlik yoksa)
+                        if machine is not None:
+                            publish_machine_id()
                     sync_from_api()
 
                 reload_config()
@@ -1603,7 +1650,10 @@ class BackupService(win32serviceutil.ServiceFramework):
             write_history()
 
         log.info("log.service_stopped")
-        uninstalling()   # kaldırıcı servisi durdurduysa veriler silinir
+        if not uninstalling():   # kaldırıcı servisi durdurduysa: haber verilir, veriler silinir
+            # Biri servisi durdurdu (bilgisayar kapanırken ve güncellemede değil): panelde "servis durduruldu"
+            if not self.shutting_down and not os.path.exists(UPDATE_FLAG) and not removal_started:
+                tell_api("/machine/stopped")
 
 
 if __name__ == "__main__":

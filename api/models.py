@@ -132,6 +132,17 @@ class EnrollCode(Base):
     expires_at: Mapped[str] = mapped_column(Text)
 
 
+class RemovalCode(Base):
+    # Kaldırma kodları: servisi makinede elle kaldırmak (Windows: Uygulamalar; Linux: install.sh --uninstall) için
+    # panelden alınır. Makine başına bir kod (yenisi alınınca eskisi silinir); tek kullanımlık, 24 saat geçerli.
+    # expires_at: UTC zamanı. Panelden kaldırmada (çöp kutusu) kod gerekmez.
+    __tablename__ = "removal_codes"
+    code: Mapped[str] = mapped_column(Text, primary_key=True)
+    machine_id: Mapped[str] = mapped_column(Text, ForeignKey("machines.id", ondelete="CASCADE"))
+    created_at: Mapped[str | None] = mapped_column(Text)
+    expires_at: Mapped[str] = mapped_column(Text)
+
+
 class Job(Base):
     # Yedekleme işleri. id: işin kalıcı numarası (iş düzenlense de değişmez)
     # schedule: {"type": "daily", "time": "03:00"} gibi

@@ -598,6 +598,8 @@ def reload_config():
     try:
         mtime = os.stat(CONFIG_PATH).st_mtime_ns
     except OSError as error:
+        if config_mtime is None and isinstance(error, FileNotFoundError):
+            return   # ilk açılış: dosya henüz yok, sunucudan işler gelince oluşur (hata değil)
         if config_mtime != "missing":
             log.error("log.config_missing", error=error_info(error))
             config_errors = [err("error.config_missing", error=error_info(error))]
@@ -826,19 +828,34 @@ def target_module(target_type):
 # Silmeden önce API'ye "kaldırıldım" der (tell_removed): makine hesaptan çıkar. install.sh --uninstall da söyler.
 SERVICE_NAME = "superbackup-service"
 INSTALL_DIR = "/opt/superbackup"   # install.sh'nin kurduğu yer: sadece oradan çalışan servis kendini kaldırır
+UPDATE_FLAG = os.path.join(BASE_DIR, "update.flag")   # install.sh'nin güncelleme notu: durdurma "elle" sayılmasın
 removal_started = False
 
 
-def tell_removed():
-    """Kaldırılıyor: API'ye haber ver (makine hesaptan çıkar)."""
+def tell_api(path):
+    """API'ye son bir haber (kaldırıldım / durduruldum). İnternet yoksa olmaz."""
     if machine is None:
         return
-    request = urllib.request.Request(API_URL + "/machine/removed", data=b"{}", headers=machine_headers(), method="POST")
+    request = urllib.request.Request(API_URL + path, data=b"{}", headers=machine_headers(), method="POST")
     try:
         with urllib.request.urlopen(request, timeout=5, context=API_SSL):
             pass
     except (OSError, ValueError):
         pass
+
+
+def tell_removed():
+    """Kaldırılıyor: API'ye haber ver (makine hesaptan çıkar)."""
+    tell_api("/machine/removed")
+
+
+def system_shutting_down():
+    """Bilgisayar kapanıyor / yeniden başlıyor mu? (systemd o sırada "stopping" der) Öyleyse durdurma "elle" değil."""
+    try:
+        answer = subprocess.run(["systemctl", "is-system-running"], capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return answer.stdout.strip() == "stopping"
 
 
 def start_self_removal():
@@ -1306,6 +1323,10 @@ def run():
     """Servisin ana döngüsü (Windows'taki SvcDoRun'ın karşılığı)."""
     global last_api_check, last_status_report
     remove_old_files(BASE_DIR)   # hedef türlerinin eski dosyaları (makinede tutulan eski token'lar)
+    try:
+        os.remove(UPDATE_FLAG)   # güncelleme bitti
+    except OSError:
+        pass
     reload_config()   # önce ayarları oku: loglar doğru klasöre gitsin
     log.info("log.service_started")
     load_state()
@@ -1435,6 +1456,10 @@ def run():
         write_history()
 
     log.info("log.service_stopped")
+    # Biri servisi durdurdu (bilgisayar kapanırken, güncellemede ve kaldırmada değil): panelde "servis durduruldu"
+    if (os.path.realpath(BASE_DIR) == INSTALL_DIR and not removal_started and not os.path.exists(UPDATE_FLAG)
+            and not system_shutting_down()):
+        tell_api("/machine/stopped")
 
 
 if __name__ == "__main__":

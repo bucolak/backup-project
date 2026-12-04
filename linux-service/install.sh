@@ -4,8 +4,10 @@
 #   curl -fsSL https://<sunucu>/install.sh | sudo bash -s <kurulum kodu>
 # Kod verilmeden çalıştırılırsa sadece güncelleme yapar (servis zaten kuruluysa): dosyalar yenilenir,
 # makinenin kimliği (machine.json) ve ayarları korunur.
-# Kaldırmak için: curl -fsSL https://<sunucu>/install.sh | sudo bash -s -- --uninstall
-#   (sunucuya "kaldırıldım" der, makine panelden düşer; servisi ve /opt/superbackup klasörünü siler)
+# Kaldırmak için kaldırma kodu gerekir (panel: Settings > Machines > Removal code):
+#   curl -fsSL https://<sunucu>/install.sh | sudo bash -s -- --uninstall <kaldırma kodu>
+#   Kod sunucuda doğrulanır (internet yoksa kaldırılamaz); sunucuya "kaldırıldım" der, makine panelden düşer;
+#   servisi ve /opt/superbackup klasörünü siler.
 # Bu dosyayı API sunar; __API_URL__ yerine API kendi adresini yazar.
 set -euo pipefail
 
@@ -18,13 +20,26 @@ fail() { echo "Error: $*" >&2; exit 1; }
 machine_field() { sed -n 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$2" | head -n 1; }
 
 uninstall() {
-    # Önce sunucuya haber (makine hesaptan çıkar), sonra servis ve klasör silinir
+    # Makine hesaba eklenmişse kaldırma kodu gerekir: önce kod sunucuda doğrulanır, sonra sunucuya haber verilir
+    # (kod harcanır, makine hesaptan çıkar), en son servis ve klasör silinir. Kod yanlışsa hiçbir şey silinmez.
+    REMOVAL_CODE=$(echo "${1:-}" | tr '[:lower:]' '[:upper:]' | tr -cd 'A-Z0-9-')
     if [ -f "$INSTALL_DIR/machine.json" ]; then
         ID=$(machine_field id "$INSTALL_DIR/machine.json")
         SECRET=$(machine_field secret "$INSTALL_DIR/machine.json")
+        [ -n "$REMOVAL_CODE" ] || fail "a removal code is needed. Get it in the panel: Settings > Machines > Removal code. Then run: ... | sudo bash -s -- --uninstall <code>"
+        printf "Checking removal code... "
+        STATUS=$(curl -sS -m 15 -o /dev/null -w "%{http_code}" -X POST "$API_URL/removal-codes/check" \
+                 -H "Content-Type: application/json" -d "{\"machine_id\": \"$ID\", \"code\": \"$REMOVAL_CODE\"}") \
+            || { echo; fail "cannot reach the server ($API_URL). Uninstalling needs an internet connection to check the code."; }
+        if [ "$STATUS" = "429" ]; then
+            echo "too many wrong codes"; fail "try again in 10 minutes."
+        elif [ "$STATUS" != "200" ]; then
+            echo "invalid code"; fail "the removal code is wrong, expired or already used. Get a new one in the panel. Nothing was removed."
+        fi
+        echo "ok"
         curl -fsS -m 10 -X POST "$API_URL/machine/removed" -H "X-Machine-Id: $ID" -H "X-Machine-Secret: $SECRET" \
-            -H "Content-Type: application/json" -d '{}' >/dev/null \
-            || echo "Warning: could not tell the server. Remove the machine in the panel."
+            -H "Content-Type: application/json" -d "{\"code\": \"$REMOVAL_CODE\"}" >/dev/null \
+            || fail "could not tell the server. Nothing was removed; try again."
     fi
     systemctl stop "$SERVICE" >/dev/null 2>&1 || true
     systemctl disable "$SERVICE" >/dev/null 2>&1 || true
@@ -44,7 +59,7 @@ main() {
     command -v curl >/dev/null || fail "curl not found"
 
     if [ "$CODE" = "--uninstall" ]; then
-        uninstall
+        uninstall "${2:-}"
         exit 0
     fi
 
@@ -102,12 +117,14 @@ main() {
     fi
     mkdir -p "$INSTALL_DIR"
     chmod 700 "$INSTALL_DIR"   # makinenin kimliği, ayarları ve program burada: sadece root girebilsin
+    # Güncelleme notu: servis durdurulurken bunu görür, "servis elle durduruldu" diye haber vermez (açılınca siler)
+    touch "$INSTALL_DIR/update.flag"
     systemctl stop "$SERVICE" >/dev/null 2>&1 || true
     # Önceki sürümün program dosyaları silinir; makineye özel dosyalar (.json: kimlik, ayarlar, durum, geçmiş) ve loglar
     # kalır. .py paketinde Python ortamı (venv) da kalır: paketler her güncellemede yeniden indirilmesin.
     if [ "$PYTHON_PACKAGE" = 1 ]; then KEEP_VENV=venv; else KEEP_VENV=.; fi
     find "$INSTALL_DIR" -mindepth 1 -maxdepth 1 ! -name '*.json' ! -name '*.json.old' ! -name 'logs' \
-        ! -name "$KEEP_VENV" -exec rm -rf {} +
+        ! -name 'update.flag' ! -name "$KEEP_VENV" -exec rm -rf {} +
     tar -xzf "$PACKAGE" -C "$INSTALL_DIR"
     rm -f "$PACKAGE"
     printf '{\n  "api_url": "%s"\n}\n' "$API_URL" > "$INSTALL_DIR/server.json"
