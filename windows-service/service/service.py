@@ -1201,12 +1201,39 @@ def build_status():
 
         data = {
             "updated": now_text(),
-            "os": platform.system(),   # "Windows" / "Linux": panelde makinenin yanında görünür
+            "os": platform.system(),   # "Windows" / "Linux"
+            "system": system_name(),   # "Windows 11 Pro 24H2": panelde makinenin adının altında görünür
+            "version": VERSION,        # servisin sürümü (panelde sistemin yanında)
             "config_errors": list(config_errors),
             "jobs": job_list,
             "active": [dict(info) for info in active.values()]
         }
     return data
+
+
+system_name_cache = None
+
+
+def system_name():
+    """İşletim sisteminin adı ve sürümü: "Windows 11 Pro 24H2". Windows 11 kayıt defterinde de "Windows 10" yazar;
+    yapı numarası 22000 ve üstüyse Windows 11'dir."""
+    global system_name_cache
+    if system_name_cache is None:
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", 0,
+                                winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
+                name = winreg.QueryValueEx(key, "ProductName")[0]
+                build = int(winreg.QueryValueEx(key, "CurrentBuildNumber")[0])
+                try:
+                    release = winreg.QueryValueEx(key, "DisplayVersion")[0]   # "24H2" (eski Windows'ta yok)
+                except OSError:
+                    release = ""
+            if build >= 22000:
+                name = name.replace("Windows 10", "Windows 11")
+            system_name_cache = (name + " " + release).strip()
+        except (OSError, ValueError):
+            system_name_cache = platform.platform(terse=True)
+    return system_name_cache
 
 
 def write_status(data):
@@ -1428,10 +1455,11 @@ def tell_api(path, body=None):
         return False
 
 
-def tell_removed(code=None):
-    """Kaldırılıyor: API'ye haber ver (makine hesaptan çıkar). code: elle kaldırmada kaldırma kodu. İnternet yoksa
-    olmaz; makine panelde ulaşılamıyor görünür, oradan kaldırılır."""
-    tell_api("/machine/removed", {"code": code} if code else {})
+def tell_removed(code=None, via=None):
+    """Kaldırılıyor: API'ye haber ver (makine hesaptan çıkar). code: elle kaldırmada kaldırma kodu; via: kod nereden
+    girildi (tray: tepsi ikonu, apps: Windows Uygulamalar). İnternet yoksa olmaz; makine panelde ulaşılamıyor
+    görünür, oradan kaldırılır."""
+    tell_api("/machine/removed", {"code": code, "via": via} if code else {})
 
 
 forced_removal_reported = False
@@ -1520,8 +1548,10 @@ def uninstalling():
             code = f.read().strip()   # elle kaldırmada kaldırıcı kodu buraya yazar
     except OSError:
         code = ""
-    code = code or tray_removal_code or ""   # tepsiden kaldırmada kodu servis doğruladı
-    tell_removed(code)   # silmeden önce: kimlik daha duruyor
+    via = "apps"   # kodu Uygulamalar'daki kaldırıcı sordu
+    if not code and tray_removal_code:
+        code, via = tray_removal_code, "tray"   # tepsiden kaldırmada kodu servis doğruladı
+    tell_removed(code, via)   # silmeden önce: kimlik daha duruyor
     wipe_data()
     return True
 
@@ -1687,10 +1717,15 @@ class BackupService(win32serviceutil.ServiceFramework):
         self.stop_event = win32event.CreateEvent(None, 0, 0, None)
 
     shutting_down = False   # bilgisayar kapanıyor (SvcShutdown): durdurma "elle" sayılmaz
+    shutdown_notice = None  # "bilgisayar kapanıyor" haberini gönderen thread (servis kapanmadan biter)
 
     def SvcShutdown(self):
         # Bu fonksiyon tanımlı olunca Windows kapanırken servise ayrıca haber verir (normal durdurmadan ayrılsın)
         self.shutting_down = True
+        # Panelde "Shut down" yazsın. Windows kapanırken servislere birkaç saniye verir: haber, işlerin durmasını
+        # beklemeden hemen ayrı thread'de gider
+        self.shutdown_notice = threading.Thread(target=tell_api, args=("/machine/shutdown",), daemon=True)
+        self.shutdown_notice.start()
         self.SvcStop()
 
     def SvcStop(self):
@@ -1860,6 +1895,8 @@ class BackupService(win32serviceutil.ServiceFramework):
             # Biri servisi durdurdu (bilgisayar kapanırken ve güncellemede değil): panelde "servis durduruldu"
             if not self.shutting_down and not os.path.exists(UPDATE_FLAG) and not removal_started:
                 tell_api("/machine/stopped")
+            if self.shutdown_notice is not None:
+                self.shutdown_notice.join(5)   # "bilgisayar kapanıyor" haberi gitmeden servis kapanmasın
 
 
 if __name__ == "__main__":

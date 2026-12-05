@@ -72,7 +72,10 @@ def icon_image(size=64):
     try:
         font = ImageFont.truetype("segoeuib.ttf", int(size * 0.62))
     except OSError:
-        font = ImageFont.load_default()
+        try:
+            font = ImageFont.load_default(size=int(size * 0.62))   # Segoe UI yoksa (Pillow 10.1+)
+        except TypeError:
+            font = ImageFont.load_default()
     draw.text((size / 2, size / 2), "S", fill="white", font=font, anchor="mm")
     return image
 

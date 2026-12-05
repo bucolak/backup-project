@@ -29,6 +29,7 @@ import signal
 # Derlenmiş mi: Nuitka derlediği koda __compiled__ koyar (kurulumda servis derlenmiş program: build.sh).
 # Derlenmişte programın klasörü çalışan dosyanın klasörü (/opt/superbackup); geliştirirken service.py'nin klasörü.
 INSTALLED = "__compiled__" in globals()
+VERSION = "1.0.0"   # servisin sürümü (panelde makinenin adının altında görünür)
 BASE_DIR = os.path.dirname(os.path.abspath(sys.argv[0] if INSTALLED else __file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 TARGETS_DIR = os.path.join(BASE_DIR, "targets")   # her hedef türü burada kendi klasöründe: local/, pcloud/, gdrive/ ...
@@ -1237,12 +1238,33 @@ def build_status():
 
         data = {
             "updated": now_text(),
-            "os": platform.system(),   # "Windows" / "Linux": panelde makinenin yanında görünür
+            "os": platform.system(),   # "Windows" / "Linux"
+            "system": system_name(),   # "Ubuntu 24.04.1 LTS": panelde makinenin adının altında görünür
+            "version": VERSION,        # servisin sürümü (panelde sistemin yanında)
             "config_errors": list(config_errors),
             "jobs": job_list,
             "active": [dict(info) for info in active.values()]
         }
     return data
+
+
+system_name_cache = None
+
+
+def system_name():
+    """Dağıtımın adı ve sürümü: "Ubuntu 24.04.1 LTS", "Debian GNU/Linux 12 (bookworm)" (/etc/os-release)"""
+    global system_name_cache
+    if system_name_cache is None:
+        system_name_cache = platform.platform(terse=True)
+        try:
+            with open("/etc/os-release", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("PRETTY_NAME="):
+                        system_name_cache = line.split("=", 1)[1].strip().strip('"') or system_name_cache
+                        break
+        except OSError:
+            pass
+    return system_name_cache
 
 
 def write_status(data):
@@ -1381,11 +1403,25 @@ def write_history():
 stop_event = threading.Event()   # ana döngüyü uyandırmak için (Windows'taki win32event'in karşılığı)
 
 
+shutdown_notice = None   # "bilgisayar kapanıyor" haberini gönderen thread (servis kapanmadan biter)
+
+
+def tell_shutdown():
+    """Bilgisayar kapanıyor / yeniden başlıyorsa API'ye haber verir: panelde "Shut down" yazar"""
+    if system_shutting_down():
+        tell_api("/machine/shutdown")
+
+
 def handle_stop(signum, frame):
     """systemd servisi durdururken SIGTERM gönderir; Ctrl+C ise SIGINT gönderir."""
+    global shutdown_notice
     log.info("log.service_stopping")
     stopping.set()     # thread'ler bir sonraki 1 MB'ta dursun
     stop_event.set()   # ana döngü beklemeden uyansın
+    # Bilgisayar kapanıyorsa haber hemen gitsin (işlerin durmasını beklemeden; ağ servisten sonra kapanır)
+    if shutdown_notice is None:
+        shutdown_notice = threading.Thread(target=tell_shutdown, daemon=True)
+        shutdown_notice.start()
 
 
 def run():
@@ -1538,6 +1574,8 @@ def run():
     if (os.path.realpath(BASE_DIR) == INSTALL_DIR and not removal_started and not forced_removal_reported
             and not os.path.exists(UPDATE_FLAG) and not system_shutting_down()):
         tell_api("/machine/stopped")
+    if shutdown_notice is not None:
+        shutdown_notice.join(10)   # "bilgisayar kapanıyor" haberi gitmeden servis kapanmasın
 
 
 if __name__ == "__main__":

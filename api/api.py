@@ -925,7 +925,7 @@ def use_removal_code(request: Request, body: dict = Body()):
         if removal is None:
             wrong_code(ip, now)
         db.delete(removal)
-        finish_removal(db, machine, "uninstalled")
+        finish_removal(db, machine, "uninstalled", "apps")   # bunu sadece Windows kaldırıcısı kullanır
     return {"removed": True}
 
 
@@ -989,6 +989,7 @@ def delete_all_removed_machines(account_id: int = Depends(require_login)):
 def machine_removed(body: dict = Body(default={}), machine_id: str = Depends(require_machine)):
     # Servis: kendini makineden kaldırıyor. Silmeden önce çağırır. Body {"code"}: elle kaldırmada kaldırma kodu.
     # Panelden istendiyse kod gerekmez; elle kaldırmada kod geçerliyse harcanır, değilse "kodsuz kaldırıldı".
+    # Body {"via"}: kod nereden girildi (tray / apps / command; Removed machines listesinde görünür)
     with Session() as db, db.begin():
         machine = db.get(Machine, machine_id)
         if machine.account_id is None:
@@ -1000,7 +1001,7 @@ def machine_removed(body: dict = Body(default={}), machine_id: str = Depends(req
             how = "uninstalled" if removal is not None else "forced"
             if removal is not None:
                 db.delete(removal)
-        finish_removal(db, machine, how)
+        finish_removal(db, machine, how, (body or {}).get("via"))
     return {"removed": True}
 
 
@@ -1027,6 +1028,19 @@ def machine_stopped(machine_id: str = Depends(require_machine)):
     return {"saved": True}
 
 
+@app.post("/machine/shutdown")
+def machine_shutdown(machine_id: str = Depends(require_machine)):
+    # Servis: bilgisayar normal kapatılıyor ya da yeniden başlatılıyor. Panelde "offline" yerine "Shut down" yazar;
+    # servis tekrar durum gönderince silinir (save_status). Kapalıyken zamanı gelen yedek için "ulaşılamıyor" sorunu
+    # yine açılır (check_offline): yedek alınmadı.
+    with Session() as db, db.begin():
+        machine = db.get(Machine, machine_id)
+        if machine.account_id is not None and machine.removal_requested_at is None:
+            machine.shutdown_at = datetime.now().isoformat(timespec="seconds")
+            add_event_log(db, machine_id, machine.account_id, "log.machine_shutdown", {"name": machine.name})
+    return {"saved": True}
+
+
 @app.post("/machine/unexpected-stop")
 def machine_unexpected_stop(body: dict = Body(default={}), machine_id: str = Depends(require_machine)):
     # Servis yeniden başladı ve önceki çalışmasının düzgün bitmediğini gördü. Body {"reason"}: crashed (bilgisayar
@@ -1042,7 +1056,11 @@ def machine_unexpected_stop(body: dict = Body(default={}), machine_id: str = Dep
     return {"saved": True}
 
 
-def finish_removal(db, machine, how):
+# Makinede kaldırma koduyla kaldırıldıysa nereden: tray (tepsi ikonu), apps (Windows Uygulamalar), command (Linux komutu)
+REMOVAL_VIA = ("tray", "apps", "command")
+
+
+def finish_removal(db, machine, how, via=None):
     # Makineyi hesaptan çıkar. how: removed (panelden kaldırıldı, servis kendini sildi) / uninstalled (makinede kaldırma
     # koduyla kaldırıldı) / forced (makinede kodsuz kaldırıldı) / forgotten (yine de panelden kaldırıldı; servis
     # makinede kalmış olabilir)
@@ -1056,7 +1074,8 @@ def finish_removal(db, machine, how):
     # Panelin "Removed machines" listesinde görünsün (hangi hesaptan, ne zaman, nasıl)
     machine.removed_account_id = account_id
     machine.removed_at = datetime.now().isoformat(timespec="seconds")
-    machine.removed_how = how
+    machine.removed_how = via if how == "uninstalled" and via in REMOVAL_VIA else how
+    machine.shutdown_at = None
     add_event_log(db, machine.id, account_id, "log.machine_" + how, {"name": name})
     add_event(db, account_id, machine.id, "machine_" + how)
     # Makinenin açık sorunları ve iş kayıtları sessizce silinir (hesapta değil artık)
@@ -1242,6 +1261,7 @@ def save_status(status: dict = Body(), machine_id: str = Depends(require_machine
         db.merge(MachineStatus(machine_id=machine_id, updated_at=datetime.now().isoformat(timespec="seconds"),
                                status=status))   # merge: satır varsa güncelle, yoksa ekle
         machine = db.get(Machine, machine_id)
+        machine.shutdown_at = None   # bilgisayar yeniden açıldı
         remove = machine.removal_requested_at is not None
         if not remove:
             if machine.account_id is not None and db.get(Problem, (machine_id, "stopped", 0)) is not None:
@@ -1256,13 +1276,15 @@ def save_status(status: dict = Body(), machine_id: str = Depends(require_machine
 def get_status(account_id: int = Depends(require_login)):
     # Panel: bu hesabın makinelerinin son durumu
     # stopped: biri servisi makinede durdurdu ("servis durduruldu" sorunu açık)
+    # shutdown_at: bilgisayar normal kapatıldı (boşsa kapatılmadı ya da tekrar açıldı)
+    # status içinde servisin gönderdikleri: system (işletim sistemi), version (servisin sürümü), işler...
     with Session() as db:
-        rows = db.scalars(select(MachineStatus).where(MachineStatus.machine_id.in_(own_machines(account_id)))
-                          .order_by(MachineStatus.machine_id)).all()
+        rows = db.execute(select(MachineStatus, Machine.shutdown_at).join(Machine, Machine.id == MachineStatus.machine_id)
+                          .where(Machine.account_id == account_id).order_by(MachineStatus.machine_id)).all()
         stopped = set(db.scalars(select(Problem.machine_id).where(Problem.kind == "stopped",
                                                                    Problem.machine_id.in_(own_machines(account_id)))))
         return [{"machine_id": row.machine_id, "updated_at": row.updated_at, "status": row.status,
-                 "stopped": row.machine_id in stopped} for row in rows]
+                 "stopped": row.machine_id in stopped, "shutdown_at": shutdown_at} for row, shutdown_at in rows]
 
 
 @app.post("/logs")

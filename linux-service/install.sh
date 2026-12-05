@@ -46,7 +46,7 @@ uninstall() {
         fi
         echo "ok"
         curl -fsS -m 10 -X POST "$API_URL/machine/removed" -H "X-Machine-Id: $ID" -H "X-Machine-Secret: $SECRET" \
-            -H "Content-Type: application/json" -d "{\"code\": \"$REMOVAL_CODE\"}" >/dev/null \
+            -H "Content-Type: application/json" -d "{\"code\": \"$REMOVAL_CODE\", \"via\": \"command\"}" >/dev/null \
             || fail "could not tell the server. Nothing was removed; try again."
     fi
     systemctl stop "$SERVICE" >/dev/null 2>&1 || true

@@ -515,11 +515,12 @@ function machineRow(m) {
   }
   // Servis makinede durdurulduysa (bilgisayar kapanırken değil): kırmızı not
   const stopped = st.row && st.row.stopped;
+  const shutdownNote = st.shutdown ? `<span class="row-note muted">${esc(t("machines.shutdown_note", { time: dateTimeText(new Date(st.shutdown)) }))}</span>` : "";
   return {
     cls: "",
     status: stopped
       ? `<span class="dot off"></span> ${esc(t("machines.stopped"))}<span class="row-note stuck">${esc(t("machines.stopped_note"))}</span>`
-      : `<span class="dot ${st.online ? "" : "off"}"></span> ${esc(capitalize(st.online ? t("machines.online") : st.seen ? t("overview.offline") : t("overview.never_seen")))}${st.online || !st.seen ? "" : offlineTip()}`,
+      : `<span class="dot ${st.online ? "" : "off"}"></span> ${esc(capitalize(st.online ? t("machines.online") : st.seen ? offlineWord(st) : t("overview.never_seen")))}${st.online || !st.seen || st.shutdown ? "" : offlineTip()}${shutdownNote}`,
     acts: `<button class="edit" type="button" data-id="${esc(m.id)}">${esc(t("machines.rename"))}</button><button class="edit removal-code" type="button" data-id="${esc(m.id)}">${esc(t("machines.removal_code"))}</button><button class="trash" type="button" data-id="${esc(m.id)}" aria-label="${esc(t("machines.remove"))}" title="${esc(t("machines.remove"))}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6"/></svg></button>`
   };
 }
@@ -533,10 +534,10 @@ function renderMachines() {
       list.map((m) => {
         const row = machineRow(m);
         return `<tr class="${row.cls}">
-        <td><b>${esc(m.name)}</b></td>
+        <td><b>${esc(m.name)}</b>${systemLine(m.id) ? `<span class="machine-sub">${esc(systemLine(m.id))}</span>` : ""}</td>
         <td>${row.status}</td>
         <td>${m.removal_requested_at ? "—" : jobs.filter((j) => j.machine_id === m.id).length}</td>
-        <td class="muted">${esc(m.created_at ? dateText(m.created_at) : "—")}</td>
+        <td class="muted nowrap">${esc(m.created_at ? dateText(m.created_at) : "—")}</td>
         <td class="acts">${row.acts}</td>
       </tr>`;
       }).join("") + `</tbody></table>`
@@ -561,10 +562,9 @@ function renderRemoved() {
     ? `<table class="tbl"><thead><tr><th>${esc(t("machines.col_name"))}</th><th>${esc(t("machines.removed_col_at"))}</th>
         <th>${esc(t("machines.removed_col_how"))}</th><th></th></tr></thead><tbody>` +
       removedList.map((m) => {
-        const d = m.removed_at ? new Date(m.removed_at) : null;
         return `<tr>
         <td><b>${esc(m.name || m.id)}</b></td>
-        <td class="muted">${esc(d ? dateText(m.removed_at) + " " + pad(d.getHours()) + ":" + pad(d.getMinutes()) : "—")}</td>
+        <td class="muted nowrap">${esc(m.removed_at ? dateTimeText(new Date(m.removed_at)) : "—")}</td>
         <td class="muted">${esc(m.how ? t("machines.how_" + m.how) : "—")}</td>
         <td class="acts"><button class="trash removed-delete" type="button" data-id="${esc(m.id)}" aria-label="${esc(t("machines.removed_delete"))}" title="${esc(t("machines.removed_delete"))}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></td>
       </tr>`;
@@ -1123,7 +1123,7 @@ function render() {
     const items = shown.filter(({ j }) => j.machine_id === id);
     return `<section class="box list">
       <div class="group-head"><span class="dot ${st.online ? "" : "off"}"></span><b>${esc(machineName(id))}</b>
-        <span class="muted">${esc([st.online ? t("machines.online") : t("overview.offline"), t("jobs.count", { n: jobs.filter((j) => j.machine_id === id).length })].join(" · "))}</span></div>
+        <span class="muted">${esc([st.online ? t("machines.online") : offlineWord(st), t("jobs.count", { n: jobs.filter((j) => j.machine_id === id).length })].join(" · "))}</span></div>
       ${items.map(({ j, i }) => `
       <div class="job${j.id === highlightJob && Date.now() < highlightUntil ? " hl" : ""}" data-job-id="${j.id}">
         <div class="route mono"><span>${esc(j.source)}</span><span class="to"><span class="type">${esc([t("mode." + (j.mode || "copy")), (j.compression || "none") === "zip" ? t("compression.zip_short") : "",
@@ -1752,7 +1752,21 @@ function machineState(id) {
   const online = seen && (apiNow() - seen) / 1000 < ONLINE_SECONDS;
   const offlineProblem = overview && overview.problems.some((p) => p.machine_id === id && p.kind === "offline");
   const running = row && online && row.status.jobs.some((j) => j.state === "running");
-  return { row, seen, online, offlineProblem, running };
+  // Bilgisayar normal kapatıldı (servis kapanırken haber verdi): "offline" yerine "shut down"
+  const shutdown = !online && row && row.shutdown_at ? row.shutdown_at : null;
+  return { row, seen, online, offlineProblem, running, shutdown };
+}
+
+// Çevrimiçi değilken yazan kelime: normal kapatıldıysa "shut down", değilse "offline"
+function offlineWord(st) {
+  return st.shutdown ? t("overview.shut_down") : t("overview.offline");
+}
+
+// Makinenin işletim sistemi ve servisin sürümü (servis durumla gönderir): "Windows 11 Pro 24H2 · v1.0.0"
+function systemLine(id) {
+  const s = statuses[id] && statuses[id].status;
+  if (!s) return "";
+  return [s.system || s.os, s.version ? "v" + s.version : ""].filter(Boolean).join(" · ");
 }
 
 function renderOverview() {
@@ -1809,8 +1823,8 @@ function renderOverview() {
         const st = machineState(id);
         const count = jobs.filter((j) => j.machine_id === id).length;
         const active = st.running ? st.row.status.active.length : 0;
-        const meta = [st.row && st.row.status.os, t("jobs.count", { n: count }),
-          st.offlineProblem ? t("overview.unreachable") : !st.online ? t("overview.offline") : active ? t("overview.copying", { n: active }) : ""]
+        const meta = [st.row && (st.row.status.system || st.row.status.os), t("jobs.count", { n: count }),
+          st.offlineProblem ? t("overview.unreachable") : !st.online ? offlineWord(st) : active ? t("overview.copying", { n: active }) : ""]
           .filter(Boolean).join(" · ");
         return `<div class="mach">
           <span class="dot ${st.online ? "" : "off"}"></span>

@@ -110,7 +110,8 @@ class Machine(Base):
     #   "yine de panelden kaldır" denmiş makine bir gün açılırsa yine kendini kaldırsın.
     # removal_warned_at: kaldırma 24 saattir bekliyor (sorun açıldı, bildirim gitti; panelde kırmızı)
     # removed_account_id / removed_at / removed_how: makine hesaptan çıkınca panelin "Removed machines" listesi için
-    #   hangi hesaptan, ne zaman, nasıl (removed / uninstalled / forced / forgotten) çıktığı. Listeden silinince
+    #   hangi hesaptan, ne zaman, nasıl çıktığı: removed (panelden) / tray, apps, command (makinede kaldırma koduyla:
+    #   tepsi ikonu, Windows Uygulamalar, Linux komutu; eski kayıtlarda uninstalled) / forced (kodsuz) / forgotten. Listeden silinince
     #   removed_account_id boşalır (makine kaydı ve logları kalır).
     # Aynı hesapta iki makine aynı adı alamaz; farklı hesaplar aynı adı kullanabilir.
     __tablename__ = "machines"
@@ -125,6 +126,9 @@ class Machine(Base):
     removed_account_id: Mapped[int | None] = mapped_column(Integer)
     removed_at: Mapped[str | None] = mapped_column(Text)
     removed_how: Mapped[str | None] = mapped_column(Text)
+    # shutdown_at: bilgisayar normal kapatıldı (servis kapanırken haber verdi; panelde "Shut down"). Servis tekrar
+    #   durum gönderince boşalır.
+    shutdown_at: Mapped[str | None] = mapped_column(Text)
 
 
 class EnrollCode(Base):

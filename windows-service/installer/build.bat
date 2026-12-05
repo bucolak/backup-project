@@ -5,6 +5,8 @@ cd /d "%~dp0"
 
 echo [1/4] Python paketleri kuruluyor...
 python -m pip install -q -r "%~dp0..\requirements.txt" || goto :error
+rem SuperBackup ikonu (build\superbackup.ico): kurulum dosyasi, servis ve tepsi programi ayni ikonu kullanir
+python "%~dp0make_icon.py" || goto :error
 
 echo [2/4] Servis derleniyor (Nuitka; ilk seferde uzun surer)...
 rem Once hedef turlerinin listesi (targets\__init__.py) klasorlere bakilip yazilir: derlenmis servis klasore bakamaz
@@ -13,6 +15,7 @@ rem Servis Nuitka ile C'ye cevrilip derlenir: makineye .py dosyasi gitmez. Hedef
 rem Gereken: Visual Studio Build Tools ("Desktop development with C++"). Nuitka eksik bir sey indirmek isterse kendisi indirir.
 python -m nuitka --standalone --assume-yes-for-downloads ^
   --output-dir=build\nuitka --output-filename=superbackup-service.exe ^
+  --windows-icon-from-ico=build\superbackup.ico ^
   --include-package=targets --include-module=win32timezone ^
   --company-name=SuperBackup --product-name="SuperBackup Service" ^
   --file-version=1.0.0 --product-version=1.0.0 --file-description="SuperBackup Service" ^
@@ -23,6 +26,7 @@ rem Saatin yanindaki SuperBackup ikonu (About, Remove): her kullanicinin oturumu
 python -m nuitka --standalone --assume-yes-for-downloads ^
   --enable-plugin=tk-inter --windows-console-mode=disable ^
   --output-dir=build\nuitka --output-filename=superbackup-tray.exe ^
+  --windows-icon-from-ico=build\superbackup.ico ^
   --company-name=SuperBackup --product-name="SuperBackup" ^
   --file-version=1.0.0 --product-version=1.0.0 --file-description="SuperBackup" ^
   "%~dp0..\tray\tray.py" || goto :error
