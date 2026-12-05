@@ -814,7 +814,9 @@ def add_event_log(db, machine_id, account_id, code, params):
 def get_machines(account_id: int = Depends(require_login)):
     # Panel: bu hesabın makineleri (id, adı ve API'ye ilk kaydolduğu zaman)
     with Session() as db:
-        machines = db.scalars(select(Machine).where(Machine.account_id == account_id).order_by(Machine.name, Machine.id))
+        # En yeni eklenen makine en üstte
+        machines = db.scalars(select(Machine).where(Machine.account_id == account_id)
+                              .order_by(Machine.created_at.desc(), Machine.name, Machine.id))
         # removal_requested_at: kaldırılıyor (servis kendini silene kadar); removal_warned_at: 24 saattir bekliyor
         return [{"id": m.id, "name": m.name, "created_at": m.created_at, "removal_requested_at": m.removal_requested_at,
                  "removal_warned_at": m.removal_warned_at} for m in machines]

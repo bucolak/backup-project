@@ -239,8 +239,13 @@ def error_info(error):
     (dil dosyasında karşılığı varsa o yazılır); geri kalanlar hatanın kendi yazısıyla gider."""
     if isinstance(getattr(error, "code", None), str) and isinstance(getattr(error, "params", None), dict):
         return {"code": error.code, "params": error.params}
-    if isinstance(error, OSError) and error.errno:
-        return {"code": "error.os", "params": {"errno": error.errno, "path": error.filename, "text": str(error)}}
+    if isinstance(error, urllib.error.URLError) and isinstance(error.reason, OSError):
+        # Bağlantı hatası: asıl sebebin numarası gider (Windows'un kendi dilindeki yazısı yerine panelin dilinde)
+        error = error.reason
+    # Windows ağ hataları (WinError 10000+) kendi numarasıyla (errno'su bazen farklı eşlenir)
+    number = error.winerror if getattr(error, "winerror", None) and error.winerror >= 10000 else getattr(error, "errno", None)
+    if isinstance(error, OSError) and number:
+        return {"code": "error.os", "params": {"errno": number, "path": error.filename, "text": str(error)}}
     return {"code": "error.text", "params": {"text": str(error)}}
 
 settings = dict(DEFAULT_SETTINGS)
@@ -1424,6 +1429,36 @@ def tell_removed(code=None):
     tell_api("/machine/removed", {"code": code} if code else {})
 
 
+forced_removal_reported = False
+
+
+def marked_for_deletion():
+    """Servis zorla siliniyor mu: biri çalışırken "sc delete" dedi (Windows servisi kayıt defterinde DeleteFlag ile
+    işaretler, servis durunca siler) ya da servis kaydı hiç kalmadı."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Services\\" + BackupService._svc_name_,
+                            0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
+            try:
+                return winreg.QueryValueEx(key, "DeleteFlag")[0] == 1
+            except FileNotFoundError:
+                return False
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
+def check_forced_removal():
+    """Servis kaldırma kodu olmadan zorla siliniyorsa hemen haber verir: makine hesaptan çıkar, "kodsuz kaldırıldı"
+    bildirimi gider. Kaldırıcının kendi silmesi servis durduktan sonra olur, buraya gelmez."""
+    global forced_removal_reported
+    if not INSTALLED or forced_removal_reported or removal_started or not marked_for_deletion():
+        return
+    forced_removal_reported = True
+    log.warning("log.forced_removal")
+    tell_removed()
+
+
 def publish_machine_id():
     """Makinenin numarasını Windows kayıt defterine yazar: kaldırıcı kaldırma kodunu bu makine için sorar.
     (Numara gizli değil; gizli anahtar veri klasöründe.)"""
@@ -1635,6 +1670,7 @@ class BackupService(win32serviceutil.ServiceFramework):
                     last_status_report = time.time()
                     report_status(status)
                     report_logs()
+                    check_forced_removal()   # servis zorla siliniyor mu (sc delete)?
                 write_history()
 
                 if win32event.WaitForSingleObject(self.stop_event, 1000) == win32event.WAIT_OBJECT_0:
@@ -1652,7 +1688,9 @@ class BackupService(win32serviceutil.ServiceFramework):
         log.info("log.service_stopped")
         if not uninstalling():   # kaldırıcı servisi durdurduysa: haber verilir, veriler silinir
             # Biri servisi durdurdu (bilgisayar kapanırken ve güncellemede değil): panelde "servis durduruldu"
-            if not self.shutting_down and not os.path.exists(UPDATE_FLAG) and not removal_started:
+            check_forced_removal()   # durdurulmadan hemen önce "sc delete" denmiş olabilir
+            if (not self.shutting_down and not os.path.exists(UPDATE_FLAG) and not removal_started
+                    and not forced_removal_reported):
                 tell_api("/machine/stopped")
 
 

@@ -311,11 +311,10 @@ var
   Edit: TNewEdit;
   OkButton, CancelButton: TNewButton;
 begin
-  Form := CreateCustomForm;
+  // Inno Setup 6.6+: genişlik ve yükseklik verilir (ölçeklemeyi kendisi yapar), pencere bu boyutta kalır
+  Form := CreateCustomForm(400, 150, True, True);
   try
     Form.Caption := 'Uninstall {#AppName}';
-    Form.ClientWidth := ScaleX(400);
-    Form.ClientHeight := ScaleY(150);
 
     Info := TNewStaticText.Create(Form);
     Info.Parent := Form;

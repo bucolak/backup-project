@@ -468,10 +468,12 @@ $("channel-list").addEventListener("click", (e) => {
   const used = jobs.filter((j) => (j.channel_ids || []).includes(channel.id)).length;
   const question = used ? t("channels.remove_confirm_used", { address: channel.name || channel.address, n: used })
     : t("channels.remove_confirm", { address: channel.name || channel.address });
-  if (!confirm(question)) return;
-  channelRequest("DELETE", "/notification/channels/" + encodeURIComponent(channel.id))
-    .then(() => { if (editChannel === channel.id) fillChannelForm(null); loadChannels(); load(); })
-    .catch((error) => { $("channel-error").textContent = error.message; $("channel-error").hidden = false; });
+  askConfirm({ title: t("channels.remove") + "?", text: question, ok: t("channels.remove") }).then((yes) => {
+    if (!yes) return;
+    channelRequest("DELETE", "/notification/channels/" + encodeURIComponent(channel.id))
+      .then(() => { if (editChannel === channel.id) fillChannelForm(null); loadChannels(); load(); })
+      .catch((error) => { $("channel-error").textContent = error.message; $("channel-error").hidden = false; });
+  });
 });
 
 // ---- Makineler ----
@@ -483,7 +485,8 @@ function machineRequest(method, url, body) {
     method,
     headers: { "Content-Type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body)
-  }).then((response) => response.status);
+  }).then((response) => response.status)
+    .catch(() => 0);   // sunucuya ulaşılamadı (internet yok): 0
 }
 
 
@@ -625,24 +628,31 @@ document.addEventListener("click", (e) => {
   }).catch(() => {});
 });
 
-// Pencere (tarayıcının confirm() kutusu yerine). Promise: Onayla -> true, Vazgeç / Esc / dışına tıklama -> false.
-// code verilirse kopyalanabilir bir kod gösterilir ve tek buton (Kapat) olur.
-function askConfirm({ title, text, ok, code = null }) {
+// Pencere (tarayıcının confirm() / prompt() kutuları yerine). Promise: Onayla -> true, Vazgeç / Esc / dışına
+// tıklama -> false. code verilirse kopyalanabilir bir kod gösterilir ve tek buton (Kapat) olur. input verilirse
+// (başlangıç değeri) bir yazı kutusu olur: Onayla -> yazılan, Vazgeç -> null. danger: false ise Onayla mavi.
+function askConfirm({ title, text, ok, code = null, input = null, danger = true }) {
   const dialog = $("dialog");
+  const field = $("dialog-input");
   $("dialog-title").textContent = title;
-  $("dialog-text").textContent = text;
+  $("dialog-text").textContent = text || "";
+  $("dialog-text").hidden = !text;
   $("dialog-ok").textContent = ok;
-  $("dialog-ok").className = code ? "btn primary" : "btn danger";
+  $("dialog-ok").className = code || input !== null || !danger ? "btn primary" : "btn danger";
   $("dialog-cancel").textContent = t("common.cancel");
   $("dialog-cancel").hidden = Boolean(code);
   $("dialog-code").hidden = !code;
   $("dialog-code-value").textContent = code || "";
   $("dialog-copy").textContent = t("common.copy");
+  field.hidden = input === null;
+  field.value = input === null ? "" : input;
   const opener = document.activeElement;
   dialog.hidden = false;
-  (code ? $("dialog-copy") : $("dialog-cancel")).focus();   // yanlışlıkla Enter'a basılırsa silinmesin
+  // Yanlışlıkla Enter'a basılırsa silinmesin: odak Vazgeç'te (yazı kutusu ve kod penceresinde onlarda)
+  if (input !== null) { field.focus(); field.select(); } else (code ? $("dialog-copy") : $("dialog-cancel")).focus();
   return new Promise((resolve) => {
-    const close = (answer) => {
+    const close = (yes) => {
+      const answer = input === null ? yes : (yes ? field.value : null);
       dialog.hidden = true;
       $("dialog-ok").removeEventListener("click", yes);
       $("dialog-cancel").removeEventListener("click", no);
@@ -654,7 +664,10 @@ function askConfirm({ title, text, ok, code = null }) {
     const yes = () => close(true);
     const no = () => close(false);
     const outside = (e) => { if (e.target === dialog) close(false); };
-    const key = (e) => { if (e.key === "Escape") { e.stopPropagation(); close(false); } };
+    const key = (e) => {
+      if (e.key === "Escape") { e.stopPropagation(); close(false); }
+      else if (e.key === "Enter" && e.target === field) { e.preventDefault(); close(true); }
+    };
     $("dialog-ok").addEventListener("click", yes);
     $("dialog-cancel").addEventListener("click", no);
     dialog.addEventListener("click", outside);
@@ -679,15 +692,18 @@ $("machine-list").addEventListener("click", (e) => {
   const name = machines[id];
   $("machine-error").hidden = true;
   const fail = (status) => {
-    $("machine-error").textContent = status === 409 ? t("machines.error_409") : t("machines.action_failed", { status });
+    $("machine-error").textContent = status === 409 ? t("machines.error_409")
+      : !status ? t("machines.network_failed") : t("machines.action_failed", { status });
     $("machine-error").hidden = false;
   };
 
   if (editBtn) {
-    const newName = prompt(t("machines.rename_prompt"), name);
-    if (newName === null || !newName.trim() || newName.trim() === name) return;
-    machineRequest("PUT", "/machines/" + encodeURIComponent(id) + "/name", { name: newName.trim() })
-      .then((status) => { if (status === 200) loadMachines(); else fail(status); });
+    askConfirm({ title: t("machines.rename"), text: t("machines.rename_prompt"), ok: t("common.save"), input: name })
+      .then((newName) => {
+        if (newName === null || !newName.trim() || newName.trim() === name) return;
+        machineRequest("PUT", "/machines/" + encodeURIComponent(id) + "/name", { name: newName.trim() })
+          .then((status) => { if (status === 200) loadMachines(); else fail(status); });
+      });
     return;
   }
 
@@ -695,7 +711,7 @@ $("machine-list").addEventListener("click", (e) => {
   if (codeBtn) {
     fetch(API_URL + "/machines/" + encodeURIComponent(id) + "/removal-code", { method: "POST" })
       .then((response) => {
-        if (!response.ok) throw response.status;
+        if (!response.ok) throw response.status;   // sunucuya hiç ulaşılamazsa fetch kendisi hata verir (status yok)
         return response.json();
       })
       .then((data) => askConfirm({
@@ -706,7 +722,7 @@ $("machine-list").addEventListener("click", (e) => {
         }),
         ok: t("common.close"), code: data.code
       }))
-      .catch((status) => fail(status));
+      .catch((status) => fail(typeof status === "number" ? status : 0));
     return;
   }
 
@@ -714,14 +730,14 @@ $("machine-list").addEventListener("click", (e) => {
   if (forgetBtn) {
     askConfirm({ title: t("machines.forget_title", { name }), text: t("machines.forget_text"), ok: t("machines.forget_button") })
       .then((yes) => yes && machineRequest("DELETE", "/machines/" + encodeURIComponent(id) + "/forget"))
-      .then((status) => { if (status === 200) { loadMachines(); load(); loadOverview(); } else if (status) fail(status); });
+      .then((status) => { if (status === 200) { loadMachines(); load(); loadOverview(); } else if (status !== false) fail(status); });   // false: vazgeçildi
     return;
   }
 
   // Çöp kutusu: makine "Kaldırılıyor" olur; servis kendini makineden kaldırınca listeden düşer
   askConfirm({ title: t("machines.remove_title", { name }), text: t("machines.remove_text"), ok: t("machines.remove_button") })
     .then((yes) => yes && machineRequest("DELETE", "/machines/" + encodeURIComponent(id)))
-    .then((status) => { if (status === 200) { loadMachines(); load(); } else if (status) fail(status); });
+    .then((status) => { if (status === 200) { loadMachines(); load(); } else if (status !== false) fail(status); });   // false: vazgeçildi
 });
 
 // Kaldırılmakta olan makine varken liste 5 saniyede bir yenilenir: servis kendini kaldırınca satır düşsün
@@ -1497,8 +1513,8 @@ $("account-language").addEventListener("change", () => {
 
 // Bütün cihazlardan çıkış: bu tarayıcı da çıkış yapar
 $("logout-all").addEventListener("click", () => {
-  if (!confirm(t("settings.logout_all_confirm"))) return;
-  fetch(API_URL + "/account/logout-all", { method: "POST" }).finally(() => location.reload());
+  askConfirm({ title: t("settings.logout_all") + "?", text: t("settings.logout_all_confirm"), ok: t("settings.logout_all") })
+    .then((yes) => { if (yes) fetch(API_URL + "/account/logout-all", { method: "POST" }).finally(() => location.reload()); });
 });
 
 // Kilit kullanıcı adına göre: başka bir kullanıcı adı yazılırsa (örn. yanlış yazılmıştı) düğme açılır

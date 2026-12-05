@@ -216,8 +216,13 @@ def error_info(error):
     (dil dosyasında karşılığı varsa o yazılır); geri kalanlar hatanın kendi yazısıyla gider."""
     if isinstance(getattr(error, "code", None), str) and isinstance(getattr(error, "params", None), dict):
         return {"code": error.code, "params": error.params}
-    if isinstance(error, OSError) and error.errno:
-        return {"code": "error.os", "params": {"errno": error.errno, "path": error.filename, "text": str(error)}}
+    if isinstance(error, urllib.error.URLError) and isinstance(error.reason, OSError):
+        # Bağlantı hatası: asıl sebebin numarası gider (Windows'un kendi dilindeki yazısı yerine panelin dilinde)
+        error = error.reason
+    # Windows ağ hataları (WinError 10000+) kendi numarasıyla (errno'su bazen farklı eşlenir)
+    number = error.winerror if getattr(error, "winerror", None) and error.winerror >= 10000 else getattr(error, "errno", None)
+    if isinstance(error, OSError) and number:
+        return {"code": "error.os", "params": {"errno": number, "path": error.filename, "text": str(error)}}
     return {"code": "error.text", "params": {"text": str(error)}}
 
 settings = dict(DEFAULT_SETTINGS)
@@ -849,6 +854,24 @@ def tell_removed():
     tell_api("/machine/removed")
 
 
+forced_removal_reported = False
+
+
+def check_forced_removal():
+    """Servis kaldırma kodu olmadan zorla siliniyorsa (çalışırken servis kaydı ya da kurulum klasörü silindi) hemen
+    haber verir: makine hesaptan çıkar, "kodsuz kaldırıldı" bildirimi gider. (install.sh --uninstall önce haber verir,
+    sonra siler; panelden kaldırmada removal_started.)"""
+    global forced_removal_reported
+    if os.path.realpath(BASE_DIR) != INSTALL_DIR or forced_removal_reported or removal_started:
+        return
+    unit = "/etc/systemd/system/%s.service" % SERVICE_NAME
+    if os.path.exists(unit) and os.path.isdir(INSTALL_DIR):
+        return
+    forced_removal_reported = True
+    log.warning("log.forced_removal")
+    tell_removed()
+
+
 def system_shutting_down():
     """Bilgisayar kapanıyor / yeniden başlıyor mu? (systemd o sırada "stopping" der) Öyleyse durdurma "elle" değil."""
     try:
@@ -1440,6 +1463,7 @@ def run():
                 last_status_report = time.time()
                 report_status(status)
                 report_logs()
+                check_forced_removal()   # servis zorla siliniyor mu (dosyaları / servis kaydı silindi mi)?
             write_history()
 
             # 1 saniye bekle; bu sırada durdurma sinyali gelirse hemen çık
@@ -1457,8 +1481,9 @@ def run():
 
     log.info("log.service_stopped")
     # Biri servisi durdurdu (bilgisayar kapanırken, güncellemede ve kaldırmada değil): panelde "servis durduruldu"
-    if (os.path.realpath(BASE_DIR) == INSTALL_DIR and not removal_started and not os.path.exists(UPDATE_FLAG)
-            and not system_shutting_down()):
+    check_forced_removal()   # durdurulmadan hemen önce dosyaları / servis kaydı silinmiş olabilir
+    if (os.path.realpath(BASE_DIR) == INSTALL_DIR and not removal_started and not forced_removal_reported
+            and not os.path.exists(UPDATE_FLAG) and not system_shutting_down()):
         tell_api("/machine/stopped")
 
 
