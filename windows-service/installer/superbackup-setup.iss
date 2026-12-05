@@ -219,6 +219,19 @@ var
   ResultCode, I: Integer;
   Exe: String;
 begin
+  if CurStep = ssDone then
+  begin
+    // Kaldırıcı herkes tarafından başlatılabilsin: Ayarlar > Uygulamalar onu önce normal kullanıcı olarak açar,
+    // kaldırıcı kendi dosyalarını (unins000.exe, .dat) okuyup sonra yönetici izni ister. Klasör kilitli olduğu için
+    // kullanıcılara (S-1-5-32-545): klasörün kendisine sadece içine girme / dosya adlarını görme (alt dosyalara
+    // geçmez) ve kaldırıcının dosyalarına okuma-çalıştırma izni verilir. Diğer dosyalar kilitli kalır.
+    // Kaldırıcı bu adımda kesin oluşmuş olur.
+    Exec(ExpandConstant('{sys}\icacls.exe'), '"' + ExpandConstant('{app}') + '" /grant *S-1-5-32-545:RX /q',
+      '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec(ExpandConstant('{sys}\icacls.exe'), '"' + ExpandConstant('{app}') + '\unins*.*" /grant *S-1-5-32-545:RX /q',
+      '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    exit;
+  end;
   if CurStep <> ssPostInstall then
     exit;
   // Program klasörüne sadece SYSTEM (servis) ve yöneticiler girebilsin; normal kullanıcılar klasörü açamaz.
@@ -268,6 +281,7 @@ end;
 // Panelden kaldırmada (çöp kutusu) kaldırıcıyı servis çalıştırır, kod sorulmaz.
 var
   RemovalCode: String;
+  HttpError: String;   // sunucuya ulaşılamadığında hatanın ayrıntısı (mesajda gösterilir)
 
 // Makinenin numarası: servis Windows kayıt defterine yazar (gizli değil; gizli anahtar veri klasöründe)
 function MachineId: String;
@@ -287,20 +301,28 @@ begin
     FileExists(ExpandConstant('{commonappdata}\SuperBackup\panel-removal'));
 end;
 
-// Kod sunucuya sorulur: 200 geçerli, 400 geçersiz, 429 çok yanlış deneme, -1 sunucuya ulaşılamadı
-function CheckRemovalCode(Id, Code: String): Integer;
+// Sunucuya kod gönderir (Path: /removal-codes/check ya da /removal-codes/use). Sonuç: HTTP durumu; -1 sunucuya
+// ulaşılamadı. check: 200 geçerli (kod boşken 200: bu makine için kod gerekmiyor), 400 geçersiz / kod gerekli,
+// 429 çok yanlış deneme.
+function SendRemovalCode(Path, Id, Code: String): Integer;
 var
   Http: Variant;
 begin
   try
     Http := CreateOleObject('WinHttp.WinHttpRequest.5.1');
-    Http.Open('POST', '{#ApiUrl}/removal-codes/check', False);
+    Http.Open('POST', '{#ApiUrl}' + Path, False);
     Http.SetRequestHeader('Content-Type', 'application/json');
     Http.Send('{"machine_id": "' + Id + '", "code": "' + Code + '"}');
     Result := Http.Status;
   except
+    HttpError := GetExceptionMessage;
     Result := -1;
   end;
+end;
+
+function CheckRemovalCode(Id, Code: String): Integer;
+begin
+  Result := SendRemovalCode('/removal-codes/check', Id, Code);
 end;
 
 // Kod sorulan küçük pencere. False: kullanıcı vazgeçti
@@ -374,6 +396,13 @@ begin
   if Id = '' then
     exit;   // makine hiç kaydolmamış (kod girilmeden yarım kalan kurulum): kod sorulmaz
   RemovalCode := CleanCode(ExpandConstant('{param:CODE|}'));
+  // Önce kodsuz sorulur: makine artık hiçbir hesapta değilse (panelden çıkmış) kod gerekmez
+  if RemovalCode = '' then
+  begin
+    Status := CheckRemovalCode(Id, '');
+    if Status = 200 then
+      exit;
+  end;
   while True do
   begin
     if RemovalCode = '' then
@@ -397,7 +426,8 @@ begin
     if Status = -1 then
     begin
       SuppressibleMsgBox('Cannot reach the server ({#ApiUrl}). Uninstalling needs an internet connection to check ' +
-        'the removal code. Connect to the internet and try again.', mbError, MB_OK, IDOK);
+        'the removal code. Connect to the internet and try again.' + #13#10#13#10 + 'Details: ' + HttpError,
+        mbError, MB_OK, IDOK);
       Result := False;
       exit;
     end;
@@ -427,10 +457,26 @@ begin
     // Kaldırıcı veri klasörüne (sadece SYSTEM) giremez: "kaldırılıyor" notu bırakır (içinde kaldırma kodu), servisi
     // başlatıp durdurur. Servis notu görünce sunucuya haber verir (kodla) ve veri klasörünü kendisi siler.
     // Sonra servis Windows'tan silinir.
-    SaveStringToFile(ExpandConstant('{app}\uninstall.flag'), RemovalCode, False);
-    Exec(ExpandConstant('{sys}\net.exe'), 'start {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec(ExpandConstant('{sys}\net.exe'), 'stop {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec(ExpandConstant('{sys}\sc.exe'), 'delete {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    if RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\{#ServiceName}') then
+    begin
+      SaveStringToFile(ExpandConstant('{app}\uninstall.flag'), RemovalCode, False);
+      Exec(ExpandConstant('{sys}\net.exe'), 'start {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      Exec(ExpandConstant('{sys}\net.exe'), 'stop {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      Exec(ExpandConstant('{sys}\sc.exe'), 'delete {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    end
+    else
+    begin
+      // Servis makinede yok (zorla silinmiş): haberi kaldırıcı verir (kod harcanır, makine hesaptan çıkar) ve veri
+      // klasörünü kendisi siler. Klasör sadece SYSTEM'e açık: önce sahibi yöneticiler yapılır, sonra onlara izin
+      // verilir (icacls; takeown'un "Y/N" sorusu Windows'un diline göre değiştiği için kullanılmaz).
+      if (RemovalCode <> '') and (MachineId <> '') then
+        SendRemovalCode('/removal-codes/use', MachineId, RemovalCode);
+      Exec(ExpandConstant('{sys}\icacls.exe'), '"' + ExpandConstant('{commonappdata}\SuperBackup') +
+        '" /setowner *S-1-5-32-544 /t /c /q', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      Exec(ExpandConstant('{sys}\icacls.exe'), '"' + ExpandConstant('{commonappdata}\SuperBackup') +
+        '" /grant *S-1-5-32-544:F /t /c /q', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      DelTree(ExpandConstant('{commonappdata}\SuperBackup'), True, True, True);
+    end;
   end;
   if CurUninstallStep = usPostUninstall then
     RegDeleteKeyIncludingSubkeys(HKLM, 'SOFTWARE\SuperBackup');   // servisin yazdığı makine numarası

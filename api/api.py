@@ -894,14 +894,39 @@ def valid_removal_code(db, machine_id, code):
 
 @app.post("/removal-codes/check")
 def check_removal_code(request: Request, body: dict = Body()):
-    # Kaldırıcı: Body {"machine_id", "code"} -> kod bu makinenin mi, geçerli mi? (kodu harcamaz; harcanması servis
-    # "kaldırıldım" deyince). Yanlış denemeler kurulum koduyla aynı sınırla sayılır.
+    # Kaldırıcı: Body {"machine_id", "code"} -> kaldırmak için kod gerekiyor mu, verilen kod bu makinenin mi?
+    # (kodu harcamaz; harcanması servis "kaldırıldım" deyince ya da /removal-codes/use). Makine hiçbir hesapta değilse
+    # (zaten panelden çıkmış: zorla kaldırılmış, yine de panelden kaldırılmış ...) kod gerekmez: {"required": false}.
+    # Kod boşsa 400 code_required (yanlış deneme sayılmaz); yanlış kodlar kurulum koduyla aynı sınırla sayılır.
     ip, now = code_attempt_blocked(request)
+    machine_id = str(body.get("machine_id") or "")
     with Session() as db:
-        if valid_removal_code(db, str(body.get("machine_id") or ""), body.get("code")) is None:
+        machine = db.get(Machine, machine_id)
+        if machine is None or machine.account_id is None:
+            return {"required": False}
+        if not clean_code(body.get("code")):
+            raise HTTPException(400, "code_required")
+        if valid_removal_code(db, machine_id, body.get("code")) is None:
             wrong_code(ip, now)
-        machine = db.get(Machine, body["machine_id"])
-        return {"name": machine.name}
+        return {"required": True, "name": machine.name}
+
+
+@app.post("/removal-codes/use")
+def use_removal_code(request: Request, body: dict = Body()):
+    # Kaldırıcı, servis makinede yoksa (zorla silinmiş): Body {"machine_id", "code"} -> kod harcanır, makine hesaptan
+    # çıkar (servis haber veremediği için kaldırıcı verir)
+    ip, now = code_attempt_blocked(request)
+    machine_id = str(body.get("machine_id") or "")
+    with Session() as db, db.begin():
+        machine = db.get(Machine, machine_id)
+        if machine is None or machine.account_id is None:
+            return {"removed": True}
+        removal = valid_removal_code(db, machine_id, body.get("code"))
+        if removal is None:
+            wrong_code(ip, now)
+        db.delete(removal)
+        finish_removal(db, machine, "uninstalled")
+    return {"removed": True}
 
 
 @app.delete("/machines/{machine_id}")
