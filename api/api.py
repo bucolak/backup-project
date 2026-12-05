@@ -997,7 +997,7 @@ def machine_unexpected_stop(body: dict = Body(default={}), machine_id: str = Dep
     with Session() as db, db.begin():
         machine = db.get(Machine, machine_id)
         if machine.account_id is not None and machine.removal_requested_at is None:
-            add_event_log(db, machine_id, machine.account_id, "log.service_" + reason, {"name": machine.name})
+            add_event_log(db, machine_id, machine.account_id, "log.unexpected_stop_" + reason, {"name": machine.name})
             add_event(db, machine.account_id, machine_id, "service_" + reason)
             notify(db, machine.account_id, machine_id, machine.name, "service_" + reason)
     return {"saved": True}
