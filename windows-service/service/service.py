@@ -23,6 +23,7 @@ from types import SimpleNamespace
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import base64
+import ctypes
 import glob
 import subprocess
 import winreg
@@ -58,6 +59,7 @@ HANDOFF_FILES = ("server.json", "enroll.json")
 UNINSTALL_FLAG = os.path.join(BASE_DIR, "uninstall.flag")   # kaldırıcının notu (içinde kaldırma kodu)
 UPDATE_FLAG = os.path.join(BASE_DIR, "update.flag")         # kurulumun güncelleme notu: durdurma "elle" sayılmasın
 PANEL_REMOVAL_FLAG = os.path.join(DATA_DIR, "panel-removal")  # panelden kaldırma: kaldırıcı kod sormasın
+RUNNING_FLAG = os.path.join(DATA_DIR, "running.flag")       # servis çalışıyor; düzgün kapanınca silinir
 
 # Geliştirirken targets/ klasörü service.py'nin yanında; servis hangi klasörde çalışırsa çalışsın bulunabilsin.
 # Derlenmişte targets programın içinde; klasöre bakılmaz (oraya konan .py dosyası da yüklenmez).
@@ -1419,8 +1421,9 @@ def tell_api(path, body=None):
                                          headers=machine_headers(), method="POST")
         with urllib.request.urlopen(request, timeout=5, context=API_SSL):
             pass
+        return True
     except (OSError, ValueError, KeyError, TypeError):
-        pass
+        return False
 
 
 def tell_removed(code=None):
@@ -1456,7 +1459,10 @@ def check_forced_removal():
         return
     forced_removal_reported = True
     log.warning("log.forced_removal")
-    tell_removed()
+    tell_removed()   # internet yoksa haber gidemez: makine panelde "offline" görünür
+    # Makinede yarım kurulum kalmasın: kaldırıcı sessizce çalıştırılır (program dosyaları, Uygulamalar'daki kayıt,
+    # veri klasörü silinir)
+    start_self_removal("log.forced_cleanup")
 
 
 def publish_machine_id():
@@ -1470,14 +1476,15 @@ def publish_machine_id():
         log.error("log.registry_failed", error=error_info(error))
 
 
-def start_self_removal():
-    """Panelden kaldırıldı: kurulumun kaldırıcısını (unins000.exe) sessizce çalıştırır. Kaldırıcı servisi durdurur;
-    servis kapanırken API'ye haber verip verilerini siler (uninstalling), sonra kaldırıcı program dosyalarını siler."""
+def start_self_removal(log_code="log.removal_started"):
+    """Panelden kaldırıldı (ya da servis zorla siliniyor): kurulumun kaldırıcısını (unins000.exe) sessizce çalıştırır.
+    Kaldırıcı servisi durdurur; servis kapanırken API'ye haber verip verilerini siler (uninstalling), sonra kaldırıcı
+    program dosyalarını siler."""
     global removal_started
     if removal_started:
         return
     removal_started = True
-    log.info("log.removal_started")
+    log.info(log_code)
     if not INSTALLED:
         return   # geliştirirken (python service.py) kaldırılacak bir kurulum yok
     uninstallers = sorted(glob.glob(os.path.join(BASE_DIR, "unins*.exe")))
@@ -1512,9 +1519,52 @@ def uninstalling():
     except OSError:
         code = ""
     tell_removed(code)   # silmeden önce: kimlik daha duruyor
+    wipe_data()
+    return True
+
+
+def wipe_data():
+    """Veri klasörünü (kimlik, ayarlar, loglar) siler: kaldırılırken"""
     logging.shutdown()   # log dosyası kapansın, silinebilsin
     shutil.rmtree(DATA_DIR, ignore_errors=True)
-    return True
+
+
+# ---------------- Beklenmedik kapanma ----------------
+# Servis çalışırken RUNNING_FLAG durur, düzgün kapanınca (durdurma, bilgisayarın kapanması, güncelleme) silinir.
+# Servis açılırken not hâlâ duruyorsa önceki çalışma düzgün bitmemiştir:
+# - bilgisayar o zamandan beri yeniden açıldıysa: düzgün kapanmadan yeniden başladı (elektrik kesintisi, donma,
+#   güç tuşuyla kapatma) -> power_loss
+# - açılmadıysa: servis bilgisayar açıkken kapandı (zorla öldürüldü ya da çöktü; Windows kurtarma ayarıyla yeniden
+#   başlattı) -> crashed
+# API'ye bildirilir (log, olay, bildirim); internet yoksa bağlantı gelince.
+unclean_stop = None   # bildirilecek sebep (crashed / power_loss); bildirilince None
+
+
+def check_previous_run():
+    global unclean_stop
+    if not INSTALLED:
+        return
+    try:
+        started = os.path.getmtime(RUNNING_FLAG)
+    except OSError:
+        started = None
+    if started is not None:
+        kernel32 = ctypes.windll.kernel32
+        kernel32.GetTickCount64.restype = ctypes.c_ulonglong
+        boot_time = time.time() - kernel32.GetTickCount64() / 1000   # bilgisayarın açılış zamanı
+        unclean_stop = "power_loss" if boot_time > started else "crashed"
+        log.warning("log.unclean_stop_" + unclean_stop)
+    try:
+        with open(RUNNING_FLAG, "w", encoding="utf-8"):
+            pass
+    except OSError:
+        pass
+
+
+def report_unclean_stop():
+    global unclean_stop
+    if unclean_stop and machine is not None and tell_api("/machine/unexpected-stop", {"reason": unclean_stop}):
+        unclean_stop = None
 
 
 class BackupService(win32serviceutil.ServiceFramework):
@@ -1557,6 +1607,7 @@ class BackupService(win32serviceutil.ServiceFramework):
         load_api_url()
         reload_config()   # önce ayarları oku: loglar doğru klasöre gitsin
         log.info("log.service_started")
+        check_previous_run()   # önceki çalışma düzgün bitti mi (zorla öldürme, çökme, elektrik kesintisi)?
         load_state()
         load_history()
         pool = ThreadPoolExecutor(WORKERS)
@@ -1671,6 +1722,7 @@ class BackupService(win32serviceutil.ServiceFramework):
                     report_status(status)
                     report_logs()
                     check_forced_removal()   # servis zorla siliniyor mu (sc delete)?
+                    report_unclean_stop()    # önceki çalışma düzgün bitmediyse (bildirilmediyse)
                 write_history()
 
                 if win32event.WaitForSingleObject(self.stop_event, 1000) == win32event.WAIT_OBJECT_0:
@@ -1687,10 +1739,16 @@ class BackupService(win32serviceutil.ServiceFramework):
 
         log.info("log.service_stopped")
         if not uninstalling():   # kaldırıcı servisi durdurduysa: haber verilir, veriler silinir
-            # Biri servisi durdurdu (bilgisayar kapanırken ve güncellemede değil): panelde "servis durduruldu"
             check_forced_removal()   # durdurulmadan hemen önce "sc delete" denmiş olabilir
-            if (not self.shutting_down and not os.path.exists(UPDATE_FLAG) and not removal_started
-                    and not forced_removal_reported):
+            if forced_removal_reported:
+                wipe_data()   # zorla silindi: veriler hemen silinir (program dosyalarını kaldırıcı siler)
+                return
+            try:
+                os.remove(RUNNING_FLAG)   # düzgün kapandı
+            except OSError:
+                pass
+            # Biri servisi durdurdu (bilgisayar kapanırken ve güncellemede değil): panelde "servis durduruldu"
+            if not self.shutting_down and not os.path.exists(UPDATE_FLAG) and not removal_started:
                 tell_api("/machine/stopped")
 
 

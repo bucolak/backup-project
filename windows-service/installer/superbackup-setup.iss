@@ -257,6 +257,10 @@ begin
   Sleep(2000);
   Exec(ExpandConstant('{sys}\sc.exe'), 'create {#ServiceName} binPath= "\"' + Exe + '\"" start= auto obj= LocalSystem ' +
     'DisplayName= "SuperBackup Service"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  // Servis beklenmedik şekilde kapanırsa (zorla öldürülme, çökme) Windows 1 dakika sonra yeniden başlatır; servis
+  // açılınca bunu fark edip panele bildirir. Hata sayacı 1 günde sıfırlanır.
+  Exec(ExpandConstant('{sys}\sc.exe'), 'failure {#ServiceName} reset= 86400 actions= restart/60000/restart/60000/restart/60000',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\sc.exe'), 'description {#ServiceName} "Backs up folders on this computer to the destinations ' +
     '(local disk, pCloud, Google Drive) set in the company''s SuperBackup panel. Backups run on the schedule set in the panel."',
     '', SW_HIDE, ewWaitUntilTerminated, ResultCode);

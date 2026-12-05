@@ -490,6 +490,11 @@ function machineRequest(method, url, body) {
 }
 
 
+// "Çevrimdışı" yanındaki bilgi: makine neden çevrimdışı olabilir, ne yapılır
+function offlineTip() {
+  return ` <button class="tip" type="button" aria-label="${esc(t("machines.offline_about"))}" data-tip="${esc(t("machines.offline_tip"))}">?</button>`;
+}
+
 // Kaldırılan makine: 10 dakikadır kaldırılamadıysa makineye ulaşılamıyor (sarı not); 24 saatte kırmızı (API karar verir)
 const REMOVAL_NOTE_AFTER = 10 * 60 * 1000;
 
@@ -513,7 +518,7 @@ function machineRow(m) {
     cls: "",
     status: stopped
       ? `<span class="dot off"></span> ${esc(t("machines.stopped"))}<span class="row-note stuck">${esc(t("machines.stopped_note"))}</span>`
-      : `<span class="dot ${st.online ? "" : "off"}"></span> ${esc(capitalize(st.online ? t("machines.online") : st.seen ? t("overview.offline") : t("overview.never_seen")))}`,
+      : `<span class="dot ${st.online ? "" : "off"}"></span> ${esc(capitalize(st.online ? t("machines.online") : st.seen ? t("overview.offline") : t("overview.never_seen")))}${st.online || !st.seen ? "" : offlineTip()}`,
     acts: `<button class="edit" type="button" data-id="${esc(m.id)}">${esc(t("machines.rename"))}</button><button class="edit removal-code" type="button" data-id="${esc(m.id)}">${esc(t("machines.removal_code"))}</button><button class="trash" type="button" data-id="${esc(m.id)}" aria-label="${esc(t("machines.remove"))}" title="${esc(t("machines.remove"))}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6"/></svg></button>`
   };
 }

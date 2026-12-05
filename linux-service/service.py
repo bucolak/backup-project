@@ -837,16 +837,19 @@ UPDATE_FLAG = os.path.join(BASE_DIR, "update.flag")   # install.sh'nin güncelle
 removal_started = False
 
 
-def tell_api(path):
-    """API'ye son bir haber (kaldırıldım / durduruldum). İnternet yoksa olmaz."""
+def tell_api(path, body=None):
+    """API'ye bir haber (kaldırıldım / durduruldum / beklenmedik şekilde kapandım). İnternet yoksa olmaz.
+    True: gitti."""
     if machine is None:
-        return
-    request = urllib.request.Request(API_URL + path, data=b"{}", headers=machine_headers(), method="POST")
+        return False
+    request = urllib.request.Request(API_URL + path, data=json.dumps(body or {}).encode("utf-8"),
+                                     headers=machine_headers(), method="POST")
     try:
         with urllib.request.urlopen(request, timeout=5, context=API_SSL):
             pass
+        return True
     except (OSError, ValueError):
-        pass
+        return False
 
 
 def tell_removed():
@@ -869,7 +872,49 @@ def check_forced_removal():
         return
     forced_removal_reported = True
     log.warning("log.forced_removal")
-    tell_removed()
+    # Haber verilir (internet yoksa gidemez: makine panelde "offline" görünür), sonra makinede yarım kurulum kalmasın
+    # diye servis ve klasör tamamen silinir
+    start_self_removal("log.forced_cleanup")
+
+
+# ---------------- Beklenmedik kapanma ----------------
+# Servis çalışırken RUNNING_FLAG durur, düzgün kapanınca (durdurma, bilgisayarın kapanması, güncelleme) silinir.
+# Servis açılırken not hâlâ duruyorsa önceki çalışma düzgün bitmemiştir:
+# - bilgisayar o zamandan beri yeniden açıldıysa: düzgün kapanmadan yeniden başladı (elektrik kesintisi, donma,
+#   güç tuşuyla kapatma) -> power_loss
+# - açılmadıysa: servis bilgisayar açıkken kapandı (zorla öldürüldü ya da çöktü; systemd yeniden başlattı) -> crashed
+# API'ye bildirilir (log, olay, bildirim); internet yoksa bağlantı gelince.
+RUNNING_FLAG = os.path.join(BASE_DIR, "running.flag")
+unclean_stop = None   # bildirilecek sebep (crashed / power_loss); bildirilince None
+
+
+def check_previous_run():
+    global unclean_stop
+    if os.path.realpath(BASE_DIR) != INSTALL_DIR:
+        return   # geliştirirken
+    try:
+        started = os.path.getmtime(RUNNING_FLAG)
+    except OSError:
+        started = None
+    if started is not None:
+        try:
+            with open("/proc/uptime", encoding="utf-8") as f:
+                boot_time = time.time() - float(f.read().split()[0])   # bilgisayarın açılış zamanı
+        except (OSError, ValueError, IndexError):
+            boot_time = 0
+        unclean_stop = "power_loss" if boot_time > started else "crashed"
+        log.warning("log.unclean_stop_" + unclean_stop)
+    try:
+        with open(RUNNING_FLAG, "w", encoding="utf-8"):
+            pass
+    except OSError:
+        pass
+
+
+def report_unclean_stop():
+    global unclean_stop
+    if unclean_stop and tell_api("/machine/unexpected-stop", {"reason": unclean_stop}):
+        unclean_stop = None
 
 
 def system_shutting_down():
@@ -881,14 +926,15 @@ def system_shutting_down():
     return answer.stdout.strip() == "stopping"
 
 
-def start_self_removal():
-    """Panelden kaldırıldı: API'ye haber verir, sonra servisi durdurup siler ve kurulum klasörünü (program, kimlik,
-    ayarlar, loglar) siler. Silme işi systemd-run ile servisten bağımsız çalışır (servis durunca o da kapanmasın)."""
+def start_self_removal(log_code="log.removal_started"):
+    """Panelden kaldırıldı (ya da servis zorla siliniyor): API'ye haber verir, sonra servisi durdurup siler ve kurulum
+    klasörünü (program, kimlik, ayarlar, loglar) siler. Silme işi systemd-run ile servisten bağımsız çalışır (servis
+    durunca o da kapanmasın)."""
     global removal_started
     if removal_started:
         return
     removal_started = True
-    log.info("log.removal_started")
+    log.info(log_code)
     if os.path.realpath(BASE_DIR) != INSTALL_DIR:
         return   # geliştirirken (python service.py) kaldırılacak bir kurulum yok
     tell_removed()
@@ -1352,6 +1398,7 @@ def run():
         pass
     reload_config()   # önce ayarları oku: loglar doğru klasöre gitsin
     log.info("log.service_started")
+    check_previous_run()   # önceki çalışma düzgün bitti mi (zorla öldürme, çökme, elektrik kesintisi)?
     load_state()
     load_history()
     pool = ThreadPoolExecutor(WORKERS)
@@ -1464,6 +1511,7 @@ def run():
                 report_status(status)
                 report_logs()
                 check_forced_removal()   # servis zorla siliniyor mu (dosyaları / servis kaydı silindi mi)?
+                report_unclean_stop()    # önceki çalışma düzgün bitmediyse (bildirilmediyse)
             write_history()
 
             # 1 saniye bekle; bu sırada durdurma sinyali gelirse hemen çık
@@ -1480,8 +1528,13 @@ def run():
         write_history()
 
     log.info("log.service_stopped")
-    # Biri servisi durdurdu (bilgisayar kapanırken, güncellemede ve kaldırmada değil): panelde "servis durduruldu"
     check_forced_removal()   # durdurulmadan hemen önce dosyaları / servis kaydı silinmiş olabilir
+    if not removal_started:
+        try:
+            os.remove(RUNNING_FLAG)   # düzgün kapandı
+        except OSError:
+            pass
+    # Biri servisi durdurdu (bilgisayar kapanırken, güncellemede ve kaldırmada değil): panelde "servis durduruldu"
     if (os.path.realpath(BASE_DIR) == INSTALL_DIR and not removal_started and not forced_removal_reported
             and not os.path.exists(UPDATE_FLAG) and not system_shutting_down()):
         tell_api("/machine/stopped")

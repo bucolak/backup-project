@@ -982,7 +982,24 @@ def machine_stopped(machine_id: str = Depends(require_machine)):
     with Session() as db, db.begin():
         machine = db.get(Machine, machine_id)
         if machine.account_id is not None and machine.removal_requested_at is None:
+            if db.get(Problem, (machine_id, "stopped", 0)) is None:
+                add_event_log(db, machine_id, machine.account_id, "log.service_stopped_manually", {"name": machine.name})
             open_problem(db, machine.account_id, machine_id, machine.name, "stopped", 0, "", [], {})
+    return {"saved": True}
+
+
+@app.post("/machine/unexpected-stop")
+def machine_unexpected_stop(body: dict = Body(default={}), machine_id: str = Depends(require_machine)):
+    # Servis yeniden başladı ve önceki çalışmasının düzgün bitmediğini gördü. Body {"reason"}: crashed (bilgisayar
+    # açıkken kapandı: zorla öldürüldü ya da çöktü; Windows / systemd yeniden başlattı) ya da power_loss (bilgisayar
+    # düzgün kapanmadan yeniden açıldı: elektrik kesintisi, donma, zorla kapatma). Log, olay ve bildirim.
+    reason = "power_loss" if (body or {}).get("reason") == "power_loss" else "crashed"
+    with Session() as db, db.begin():
+        machine = db.get(Machine, machine_id)
+        if machine.account_id is not None and machine.removal_requested_at is None:
+            add_event_log(db, machine_id, machine.account_id, "log.service_" + reason, {"name": machine.name})
+            add_event(db, machine.account_id, machine_id, "service_" + reason)
+            notify(db, machine.account_id, machine_id, machine.name, "service_" + reason)
     return {"saved": True}
 
 
@@ -1184,7 +1201,9 @@ def save_status(status: dict = Body(), machine_id: str = Depends(require_machine
         machine = db.get(Machine, machine_id)
         remove = machine.removal_requested_at is not None
         if not remove:
-            if machine.account_id is not None:   # servis yeniden çalışıyor: "durduruldu" sorunu (açıksa) kapanır
+            if machine.account_id is not None and db.get(Problem, (machine_id, "stopped", 0)) is not None:
+                # Servis yeniden çalışıyor: "durduruldu" sorunu kapanır, loga da yazılır
+                add_event_log(db, machine_id, machine.account_id, "log.service_running_again", {"name": machine.name})
                 close_problem(db, machine.account_id, machine_id, machine.name, "stopped", 0, "", [])
             check_status(db, machine_id, status)   # sorun açıldı / düzeldi mi? (bildirim)
     return {"saved": True, "remove": remove}
@@ -1455,6 +1474,8 @@ def mail_title_code(kind):
         return "event.machine_removed"
     if kind.startswith("removed_"):   # removed_forgotten, removed_forced
         return "event.machine_" + kind[len("removed_"):]
+    if kind.startswith("service_"):   # service_crashed, service_power_loss
+        return "event." + kind
     if kind.endswith("_ok"):
         return "problem.%s.resolved" % kind[:-3]
     return "problem.%s.title" % kind
