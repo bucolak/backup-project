@@ -26,7 +26,15 @@ uninstall() {
     if [ -f "$INSTALL_DIR/machine.json" ]; then
         ID=$(machine_field id "$INSTALL_DIR/machine.json")
         SECRET=$(machine_field secret "$INSTALL_DIR/machine.json")
-        [ -n "$REMOVAL_CODE" ] || fail "a removal code is needed. Get it in the panel: Settings > Machines > Removal code. Then run: ... | sudo bash -s -- --uninstall <code>"
+        if [ -z "$REMOVAL_CODE" ]; then
+            # Önce kodsuz sorulur: makine artık hiçbir hesapta değilse (panelden çıkmış) kod gerekmez
+            STATUS=$(curl -sS -m 15 -o /dev/null -w "%{http_code}" -X POST "$API_URL/removal-codes/check" \
+                     -H "Content-Type: application/json" -d "{\"machine_id\": \"$ID\", \"code\": \"\"}") \
+                || fail "cannot reach the server ($API_URL). Uninstalling needs an internet connection to check the code."
+            [ "$STATUS" = "200" ] || fail "a removal code is needed. Get it in the panel: Settings > Machines > Removal code. Then run: ... | sudo bash -s -- --uninstall <code>"
+        fi
+    fi
+    if [ -f "$INSTALL_DIR/machine.json" ] && [ -n "$REMOVAL_CODE" ]; then
         printf "Checking removal code... "
         STATUS=$(curl -sS -m 15 -o /dev/null -w "%{http_code}" -X POST "$API_URL/removal-codes/check" \
                  -H "Content-Type: application/json" -d "{\"machine_id\": \"$ID\", \"code\": \"$REMOVAL_CODE\"}") \
