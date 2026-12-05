@@ -109,6 +109,9 @@ class Machine(Base):
     #   sonra /machine/removed ile haber verir ve makine hesaptan çıkar. Hesaptan çıktıktan sonra da dolu kalır:
     #   "yine de panelden kaldır" denmiş makine bir gün açılırsa yine kendini kaldırsın.
     # removal_warned_at: kaldırma 24 saattir bekliyor (sorun açıldı, bildirim gitti; panelde kırmızı)
+    # removed_account_id / removed_at / removed_how: makine hesaptan çıkınca panelin "Removed machines" listesi için
+    #   hangi hesaptan, ne zaman, nasıl (removed / uninstalled / forced / forgotten) çıktığı. Listeden silinince
+    #   removed_account_id boşalır (makine kaydı ve logları kalır).
     # Aynı hesapta iki makine aynı adı alamaz; farklı hesaplar aynı adı kullanabilir.
     __tablename__ = "machines"
     __table_args__ = (UniqueConstraint("account_id", "name"),)
@@ -119,6 +122,9 @@ class Machine(Base):
     account_id: Mapped[int | None] = mapped_column(Integer)
     removal_requested_at: Mapped[str | None] = mapped_column(Text)
     removal_warned_at: Mapped[str | None] = mapped_column(Text)
+    removed_account_id: Mapped[int | None] = mapped_column(Integer)
+    removed_at: Mapped[str | None] = mapped_column(Text)
+    removed_how: Mapped[str | None] = mapped_column(Text)
 
 
 class EnrollCode(Base):

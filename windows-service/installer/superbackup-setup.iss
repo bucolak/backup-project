@@ -57,10 +57,6 @@ Source: "build\nuitka\tray.dist\*"; DestDir: "{app}\tray"; Flags: recursesubdirs
 ; Tepsi ikonu bilgisayara giriş yapan her kullanıcıda açılışta çalışsın (kaldırılınca bu kayıt da silinir)
 Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "SuperBackupTray"; ValueData: """{app}\tray\superbackup-tray.exe"""; Flags: uninsdeletevalue
 
-[Run]
-; Kurulumdan hemen sonra tepsi ikonu kurulumu yapan kullanıcıda da açılsın (sessiz kurulumda değil)
-Filename: "{app}\tray\superbackup-tray.exe"; Flags: nowait runasoriginaluser skipifsilent
-
 [UninstallDelete]
 ; Kurulumun kopyalamadığı ama {app}'ta oluşan dosyalar da (not, servise bırakılan dosyalar) silinsin
 Type: filesandordirs; Name: "{app}"
@@ -256,11 +252,15 @@ begin
     '*S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F /q', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   // Tepsi ikonu her kullanıcının kendi oturumunda çalışır: kullanıcılara (S-1-5-32-545) program klasörünün içinden
   // geçme (alt dosyalara geçmez) ve tray klasörüne (içindekilerle) okuma-çalıştırma izni. Diğer dosyalar kilitli kalır.
-  // (Kurulumun sonundaki [Run] tepsiyi kullanıcı olarak açar: izin ondan önce verilmeli.)
   Exec(ExpandConstant('{sys}\icacls.exe'), '"' + ExpandConstant('{app}') + '" /grant *S-1-5-32-545:RX /q',
     '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\icacls.exe'), '"' + ExpandConstant('{app}') + '\tray" /grant *S-1-5-32-545:(OI)(CI)RX /t /q',
     '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  // Tepsi ikonu kurulumu yapan kullanıcıda hemen açılsın (sessiz kurulumda değil; diğer kullanıcılarda girişte açılır).
+  // İzinler verildikten sonra açılmalı: [Run] bölümü bu adımdan önce çalıştığı için güncellemede yeni tray klasörüne
+  // kullanıcı izni henüz yoktu ("Access is denied"). Bu yüzden burada açılıyor.
+  if not WizardSilent then
+    ExecAsOriginalUser(ExpandConstant('{app}\tray\superbackup-tray.exe'), '', '', SW_SHOWNORMAL, ewNoWait, ResultCode);
 
   // Servise bırakılanlar: sunucunun adresi ve (yeni kurulumsa) kod. Servis açılınca veri klasörüne taşır;
   // kod verildiyse eski kimliği de siler (makine bu kodla yeni kimlik alır).

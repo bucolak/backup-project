@@ -359,6 +359,13 @@
             <p class="error" id="machine-error" role="alert" hidden></p>
             <div id="machine-list"></div>
           </section>
+          <!-- Kaldırılan makineler: hesaptan çıkmış makineler (çarpı: listeden sil; boşsa kart görünmez) -->
+          <section class="box" id="removed-box" hidden>
+            <div class="box-head"><h2 data-t="machines.removed_title"></h2>
+              <button class="edit" type="button" id="removed-delete-all" data-t="machines.delete_all"></button></div>
+            <p class="error" id="removed-error" role="alert" hidden></p>
+            <div id="removed-list"></div>
+          </section>
           <section class="box enroll">
             <div class="box-head"><h2 data-t="machines.add_title"></h2><span class="hint" data-t="machines.add_hint"></span></div>
             <form class="enroll-form" id="enroll-form" novalidate>

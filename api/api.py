@@ -956,6 +956,35 @@ def forget_machine(machine_id: str, account_id: int = Depends(require_login)):
     return {"removed": True}
 
 
+@app.get("/removed-machines")
+def get_removed_machines(account_id: int = Depends(require_login)):
+    # Panel ("Removed machines"): bu hesaptan çıkmış makineler, en son kaldırılan en üstte.
+    # how: removed / uninstalled / forced / forgotten (finish_removal)
+    with Session() as db:
+        machines = db.scalars(select(Machine).where(Machine.removed_account_id == account_id)
+                              .order_by(Machine.removed_at.desc(), Machine.id))
+        return [{"id": m.id, "name": m.name, "removed_at": m.removed_at, "how": m.removed_how} for m in machines]
+
+
+@app.delete("/removed-machines/{machine_id}")
+def delete_removed_machine(machine_id: str, account_id: int = Depends(require_login)):
+    # Panel (çarpı): makine listeden kalkar. Makine kaydı ve logları kalır.
+    with Session() as db, db.begin():
+        result = db.execute(update(Machine).where(Machine.id == machine_id, Machine.removed_account_id == account_id)
+                            .values(removed_account_id=None))
+        if result.rowcount == 0:
+            raise HTTPException(404, "machine_not_found")
+    return {"deleted": True}
+
+
+@app.delete("/removed-machines")
+def delete_all_removed_machines(account_id: int = Depends(require_login)):
+    # Panel ("Delete all"): listedeki bütün makineler listeden kalkar (kayıtları ve logları kalır)
+    with Session() as db, db.begin():
+        db.execute(update(Machine).where(Machine.removed_account_id == account_id).values(removed_account_id=None))
+    return {"deleted": True}
+
+
 @app.post("/machine/removed")
 def machine_removed(body: dict = Body(default={}), machine_id: str = Depends(require_machine)):
     # Servis: kendini makineden kaldırıyor. Silmeden önce çağırır. Body {"code"}: elle kaldırmada kaldırma kodu.
@@ -1024,6 +1053,10 @@ def finish_removal(db, machine, how):
     db.execute(delete(Job).where(Job.machine_id == machine.id))
     machine.account_id = None
     machine.removal_warned_at = None
+    # Panelin "Removed machines" listesinde görünsün (hangi hesaptan, ne zaman, nasıl)
+    machine.removed_account_id = account_id
+    machine.removed_at = datetime.now().isoformat(timespec="seconds")
+    machine.removed_how = how
     add_event_log(db, machine.id, account_id, "log.machine_" + how, {"name": name})
     add_event(db, account_id, machine.id, "machine_" + how)
     # Makinenin açık sorunları ve iş kayıtları sessizce silinir (hesapta değil artık)

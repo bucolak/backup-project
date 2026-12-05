@@ -96,6 +96,7 @@ function loadMachines() {
       updateJobMachines();
       render();
       renderMachines();
+      loadRemoved();   // kaldırma bitince makine "Removed machines" listesine geçer
     })
     .catch((error) => showApiError(t("machines.load_failed", { error: error.message })));
 }
@@ -541,6 +542,55 @@ function renderMachines() {
       }).join("") + `</tbody></table>`
     : `<div class="empty">${esc(t("machines.empty"))}</div>`;
 }
+
+// ---- Kaldırılan makineler ----
+// Hesaptan çıkmış makineler (en son kaldırılan en üstte): ne zaman, nasıl. Çarpı: listeden silinir (onay sorulmaz);
+// "Delete all": hepsi (onay sorulur). Makinelerin geçmiş logları kalır. Liste boşsa kart görünmez.
+let removedList = [];
+
+function loadRemoved() {
+  return fetch(API_URL + "/removed-machines")
+    .then((response) => (response.ok ? response.json() : Promise.reject()))
+    .then((data) => { removedList = data; renderRemoved(); })
+    .catch(() => {});
+}
+
+function renderRemoved() {
+  $("removed-box").hidden = !removedList.length;
+  $("removed-list").innerHTML = removedList.length
+    ? `<table class="tbl"><thead><tr><th>${esc(t("machines.col_name"))}</th><th>${esc(t("machines.removed_col_at"))}</th>
+        <th>${esc(t("machines.removed_col_how"))}</th><th></th></tr></thead><tbody>` +
+      removedList.map((m) => {
+        const d = m.removed_at ? new Date(m.removed_at) : null;
+        return `<tr>
+        <td><b>${esc(m.name || m.id)}</b></td>
+        <td class="muted">${esc(d ? dateText(m.removed_at) + " " + pad(d.getHours()) + ":" + pad(d.getMinutes()) : "—")}</td>
+        <td class="muted">${esc(m.how ? t("machines.how_" + m.how) : "—")}</td>
+        <td class="acts"><button class="trash removed-delete" type="button" data-id="${esc(m.id)}" aria-label="${esc(t("machines.removed_delete"))}" title="${esc(t("machines.removed_delete"))}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></td>
+      </tr>`;
+      }).join("") + `</tbody></table>`
+    : "";
+}
+
+function removedFail(status) {
+  $("removed-error").textContent = !status ? t("machines.network_failed") : t("machines.action_failed", { status });
+  $("removed-error").hidden = false;
+}
+
+$("removed-list").addEventListener("click", (e) => {
+  const btn = e.target.closest(".removed-delete");
+  if (!btn) return;
+  $("removed-error").hidden = true;
+  machineRequest("DELETE", "/removed-machines/" + encodeURIComponent(btn.dataset.id))
+    .then((status) => { if (status === 200 || status === 404) loadRemoved(); else removedFail(status); });
+});
+
+$("removed-delete-all").addEventListener("click", () => {
+  $("removed-error").hidden = true;
+  askConfirm({ title: t("machines.delete_all_title"), text: t("machines.delete_all_text"), ok: t("machines.delete_all_button") })
+    .then((yes) => yes && machineRequest("DELETE", "/removed-machines"))
+    .then((status) => { if (status === 200) loadRemoved(); else if (status !== false) removedFail(status); });   // false: vazgeçildi
+});
 
 // "2026-11-29T20:30:40" -> "29.11.2026" (dil dosyasındaki tarih biçimiyle)
 function dateText(iso) {
