@@ -651,8 +651,8 @@ function askConfirm({ title, text, ok, code = null, input = null, danger = true 
   // Yanlışlıkla Enter'a basılırsa silinmesin: odak Vazgeç'te (yazı kutusu ve kod penceresinde onlarda)
   if (input !== null) { field.focus(); field.select(); } else (code ? $("dialog-copy") : $("dialog-cancel")).focus();
   return new Promise((resolve) => {
-    const close = (yes) => {
-      const answer = input === null ? yes : (yes ? field.value : null);
+    const close = (confirmed) => {
+      const answer = input === null ? confirmed : (confirmed ? field.value : null);
       dialog.hidden = true;
       $("dialog-ok").removeEventListener("click", yes);
       $("dialog-cancel").removeEventListener("click", no);
