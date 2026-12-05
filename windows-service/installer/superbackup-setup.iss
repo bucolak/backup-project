@@ -50,6 +50,16 @@ Name: "en"; MessagesFile: "compiler:Default.isl"
 [Files]
 ; Nuitka'nın derlediği servis (exe ve gerekenler): build\nuitka\service.dist
 Source: "build\nuitka\service.dist\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
+; Tepsi ikonu (saatin yanında: About, Remove): build\nuitka\tray.dist
+Source: "build\nuitka\tray.dist\*"; DestDir: "{app}\tray"; Flags: recursesubdirs ignoreversion
+
+[Registry]
+; Tepsi ikonu bilgisayara giriş yapan her kullanıcıda açılışta çalışsın (kaldırılınca bu kayıt da silinir)
+Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "SuperBackupTray"; ValueData: """{app}\tray\superbackup-tray.exe"""; Flags: uninsdeletevalue
+
+[Run]
+; Kurulumdan hemen sonra tepsi ikonu kurulumu yapan kullanıcıda da açılsın (sessiz kurulumda değil)
+Filename: "{app}\tray\superbackup-tray.exe"; Flags: nowait runasoriginaluser skipifsilent
 
 [UninstallDelete]
 ; Kurulumun kopyalamadığı ama {app}'ta oluşan dosyalar da (not, servise bırakılan dosyalar) silinsin
@@ -208,6 +218,8 @@ begin
   if DirExists(ServiceFolder) then
     SaveStringToFile(ServiceFolder + 'update.flag', '', False);
   Exec(ExpandConstant('{sys}\net.exe'), 'stop {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  // Açık tepsi ikonları kapatılır (bütün kullanıcılarda): dosyaları kullanımdayken üzerine yazılamaz
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM superbackup-tray.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   RemoveOldProgramFiles;
   MoveOldVersion;
   Result := '';
@@ -242,6 +254,13 @@ begin
     ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\icacls.exe'), '"' + ExpandConstant('{app}') + '" /inheritance:r /grant:r ' +
     '*S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F /q', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  // Tepsi ikonu her kullanıcının kendi oturumunda çalışır: kullanıcılara (S-1-5-32-545) program klasörünün içinden
+  // geçme (alt dosyalara geçmez) ve tray klasörüne (içindekilerle) okuma-çalıştırma izni. Diğer dosyalar kilitli kalır.
+  // (Kurulumun sonundaki [Run] tepsiyi kullanıcı olarak açar: izin ondan önce verilmeli.)
+  Exec(ExpandConstant('{sys}\icacls.exe'), '"' + ExpandConstant('{app}') + '" /grant *S-1-5-32-545:RX /q',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\icacls.exe'), '"' + ExpandConstant('{app}') + '\tray" /grant *S-1-5-32-545:(OI)(CI)RX /t /q',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 
   // Servise bırakılanlar: sunucunun adresi ve (yeni kurulumsa) kod. Servis açılınca veri klasörüne taşır;
   // kod verildiyse eski kimliği de siler (makine bu kodla yeni kimlik alır).
@@ -458,6 +477,8 @@ var
 begin
   if CurUninstallStep = usUninstall then
   begin
+    // Açık tepsi ikonları kapatılır (bütün kullanıcılarda)
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM superbackup-tray.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     // Kaldırıcı veri klasörüne (sadece SYSTEM) giremez: "kaldırılıyor" notu bırakır (içinde kaldırma kodu), servisi
     // başlatıp durdurur. Servis notu görünce sunucuya haber verir (kodla) ve veri klasörünü kendisi siler.
     // Sonra servis Windows'tan silinir.

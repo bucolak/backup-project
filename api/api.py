@@ -975,6 +975,16 @@ def machine_removed(body: dict = Body(default={}), machine_id: str = Depends(req
     return {"removed": True}
 
 
+@app.get("/machine/info")
+def machine_info(machine_id: str = Depends(require_machine)):
+    # Servis (tepsi ikonunun About penceresi): makinenin paneldeki adı, bağlı olduğu hesap, eklenme zamanı
+    with Session() as db:
+        machine = db.get(Machine, machine_id)
+        account = db.get(Account, machine.account_id) if machine.account_id else None
+        return {"name": machine.name, "account": (account.company or account.username) if account else None,
+                "created_at": machine.created_at}
+
+
 @app.post("/machine/stopped")
 def machine_stopped(machine_id: str = Depends(require_machine)):
     # Servis: biri servisi durdurdu (bilgisayar kapanırken, güncellemede ve kaldırmada değil). Sorun açılır, bildirim

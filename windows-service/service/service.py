@@ -400,6 +400,8 @@ def sync_from_api():
             api_error = True
         return
 
+    global last_contact
+    last_contact = now_text()   # tepsi ikonunun About penceresinde "son bağlantı"
     if api_error:
         log.info("log.api_reachable")
         api_error = False
@@ -1518,6 +1520,7 @@ def uninstalling():
             code = f.read().strip()   # elle kaldırmada kaldırıcı kodu buraya yazar
     except OSError:
         code = ""
+    code = code or tray_removal_code or ""   # tepsiden kaldırmada kodu servis doğruladı
     tell_removed(code)   # silmeden önce: kimlik daha duruyor
     wipe_data()
     return True
@@ -1527,6 +1530,111 @@ def wipe_data():
     """Veri klasörünü (kimlik, ayarlar, loglar) siler: kaldırılırken"""
     logging.shutdown()   # log dosyası kapansın, silinebilsin
     shutil.rmtree(DATA_DIR, ignore_errors=True)
+
+
+# ---------------- Tepsi ikonu (saatin yanında) ----------------
+# Bilgisayara giriş yapan her kullanıcıda superbackup-tray.exe çalışır (kurulum Windows'un açılışta çalıştır
+# listesine ekler). Tepsi programı dosyalara ve sunucuya kendisi dokunmaz (veri klasörü sadece SYSTEM'e açık): her
+# şeyi bu servise sorar (named pipe). İstekler: {"cmd": "about"} ve {"cmd": "remove", "code": "..."}.
+# Remove: kod sunucuda kontrol edilir, doğruysa kaldırmayı servis yapar (SYSTEM: Windows yönetici izni sorulmaz;
+# yetkiyi paneldeki kaldırma kodu veriyor). Kod, servis "kaldırıldım" derken sunucuya gider ve harcanır.
+PIPE_NAME = r"\\.\pipe\superbackup"
+VERSION = "1.0.0"
+last_contact = None   # sunucuyla en son ne zaman konuşuldu
+tray_removal_code = None   # tepsiden kaldırmada doğrulanmış kod (servis kapanırken sunucuya gönderilir)
+info_cache = {"at": 0, "data": None}   # sunucudan alınan makine bilgisi; 60 saniye saklanır
+
+
+def api_call(path, body=None, timeout=10):
+    """Servisin kimliğiyle API'ye istek (body varsa POST, yoksa GET): (durum kodu, cevap). Ağ hatasında OSError."""
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    request = urllib.request.Request(API_URL + path, data=data, headers=machine_headers(),
+                                     method="POST" if body is not None else "GET")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout, context=API_SSL) as response:
+            return response.status, json.loads(response.read().decode("utf-8") or "{}")
+    except urllib.error.HTTPError as error:
+        try:
+            answer = json.loads(error.read().decode("utf-8") or "{}")
+        except ValueError:
+            answer = {}
+        return error.code, answer
+
+
+def about():
+    """Tepsideki About penceresinin bilgileri"""
+    if machine is not None and time.time() - info_cache["at"] > 60:
+        try:
+            status, answer = api_call("/machine/info", timeout=5)
+            if status == 200:
+                info_cache.update(at=time.time(), data=answer)
+        except (OSError, ValueError):
+            pass
+    info = info_cache["data"] or {}
+    return {"version": VERSION, "service": "removing" if removal_started else "running", "server": API_URL,
+            "account": info.get("account"), "name": info.get("name") or socket.gethostname(),
+            "installed": info.get("created_at"), "linked": machine is not None and bool(info.get("account")),
+            "last_contact": last_contact}
+
+
+def remove_with_code(code):
+    """Tepsiden Remove: kod sunucuda kontrol edilir; doğruysa (ya da makine artık hiçbir hesapta değilse) kaldırma
+    başlar. Cevap: {"ok": true} ya da {"error": "invalid_code" | "blocked" | "unreachable"}."""
+    global tray_removal_code
+    if removal_started:
+        return {"ok": True}
+    code = "".join(ch for ch in str(code).upper() if ch.isalnum() or ch == "-")
+    if machine is not None:
+        try:
+            status, answer = api_call("/removal-codes/check", {"machine_id": machine["id"], "code": code})
+        except (OSError, ValueError):
+            return {"error": "unreachable"}
+        if status == 429:
+            return {"error": "blocked"}
+        if status != 200:
+            return {"error": "invalid_code"}
+        if answer.get("required", True):
+            tray_removal_code = code
+    log.info("log.tray_removal")
+    # Pencere "kaldırıldı" yazabilsin diye kaldırıcı 2 saniye sonra başlar
+    threading.Timer(2, start_self_removal, args=("log.removal_by_code",)).start()
+    return {"ok": True}
+
+
+def pipe_server():
+    """Ayrı thread: tepsi programının isteklerini dinler. Bilgisayara giriş yapmış her kullanıcı bağlanabilir."""
+    import win32file
+    import win32pipe
+    import win32security
+    security = win32security.SECURITY_ATTRIBUTES()
+    # SY: SYSTEM, BA: yöneticiler (tam yetki); AU: giriş yapmış kullanıcılar (okuma + yazma)
+    security.SECURITY_DESCRIPTOR = win32security.ConvertStringSecurityDescriptorToSecurityDescriptor(
+        "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)", win32security.SDDL_REVISION_1)
+    while not stopping.is_set():
+        try:
+            pipe = win32pipe.CreateNamedPipe(
+                PIPE_NAME, win32pipe.PIPE_ACCESS_DUPLEX,
+                win32pipe.PIPE_TYPE_MESSAGE | win32pipe.PIPE_READMODE_MESSAGE | win32pipe.PIPE_WAIT,
+                win32pipe.PIPE_UNLIMITED_INSTANCES, 65536, 65536, 0, security)
+        except Exception:
+            log.exception("log.pipe_failed")
+            time.sleep(5)
+            continue
+        try:
+            win32pipe.ConnectNamedPipe(pipe, None)
+            _, data = win32file.ReadFile(pipe, 65536)
+            request = json.loads(data.decode("utf-8"))
+            answer = remove_with_code(request.get("code") or "") if request.get("cmd") == "remove" else about()
+            win32file.WriteFile(pipe, json.dumps(answer).encode("utf-8"))
+            win32file.FlushFileBuffers(pipe)
+        except Exception:
+            pass   # tepsi bağlantıyı yarıda kesti: bir sonrakini bekle
+        finally:
+            try:
+                win32pipe.DisconnectNamedPipe(pipe)
+            except Exception:
+                pass
+            win32file.CloseHandle(pipe)
 
 
 # ---------------- Beklenmedik kapanma ----------------
@@ -1608,6 +1716,8 @@ class BackupService(win32serviceutil.ServiceFramework):
         reload_config()   # önce ayarları oku: loglar doğru klasöre gitsin
         log.info("log.service_started")
         check_previous_run()   # önceki çalışma düzgün bitti mi (zorla öldürme, çökme, elektrik kesintisi)?
+        if INSTALLED:
+            threading.Thread(target=pipe_server, daemon=True).start()   # tepsi ikonunun istekleri (About, Remove)
         load_state()
         load_history()
         pool = ThreadPoolExecutor(WORKERS)
