@@ -306,6 +306,7 @@ retries = {}                      # (source, target) -> {"paths", "at", "left"}:
 catalog_sent = {}                 # (source, target) -> {kaynağa göre yol: [tarih klasörü, zip'li mi, boyut, değişme zamanı]}:
                                   #   katalogda (sunucuda) kaynağın son bilinen hali; yeni yedekte farkı gönderilir
 catalog_queue = {}                # (source, target) -> [katalog kaydı]: henüz sunucuya gönderilemeyenler (sırayla gider)
+retention_checks = set()          # (source, target): yedek bitti ama kaynakta değişiklik yok -> "son N yedek" yine sorulsun
 backed_up = {}                    # (source, target) -> {dosya yolu: [boyut, değişme zamanı, tarih klasörü, zip'li mi,
                                   #   kaynağın SHA-256'sı, hedefteki dosyanın hash'i (türü hedefe göre)]}: başarıyla yedeklenen dosyalar
 active = {}                       # (iş, dosya yolu) -> şu an kopyalanan dosyanın bilgisi
@@ -1084,6 +1085,8 @@ def record_catalog(job, key, folder, paths, full):
         if full and job.get("mode", "copy") != "move":
             deleted = [rel for rel in previous if rel not in current]
         if not changed and not deleted:
+            # Yeni yedek yok, katalog gönderilmeyecek: saklama sayısı düşürüldüyse yine uygulansın diye sunucuya sorulur
+            retention_checks.add(key)
             return
         gone = set(deleted)
         catalog_sent[key] = {rel: value for rel, value in previous.items() if rel not in gone}
@@ -1120,6 +1123,24 @@ def send_catalog():
             sent = True
     if sent:
         save_state()
+
+    # Değişiklik olmayan yedekler: "son N yedek" sayısı aşıldı mı (ayar düşürüldüyse)
+    with running_lock:
+        checks = list(retention_checks)
+        retention_checks.clear()
+    for key in checks:
+        job = next((j for j in jobs if (j["source"], j["target"]) == key and j.get("id") is not None), None)
+        if job is None:
+            continue
+        try:
+            status, answer = api_call("/machine/retention/check", {"job_id": job["id"], "source": job["source"],
+                                                                   "target": job["target"]})
+        except (OSError, ValueError):
+            with running_lock:
+                retention_checks.update(checks)   # internet yok: sonra tekrar
+            return
+        if status == 200 and answer.get("retention"):
+            start_retention(answer["retention"])
 
 
 retention_lock = threading.Lock()   # aynı anda tek silme işi

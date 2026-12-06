@@ -1464,6 +1464,17 @@ def save_catalog(body: dict = Body(), machine_id: str = Depends(require_machine)
         return {"saved": True, "retention": retention_plan(db, job)}
 
 
+@app.post("/machine/retention/check")
+def retention_check(body: dict = Body(), machine_id: str = Depends(require_machine)):
+    # Servis: yedek bitti ama kaynakta değişiklik yoktu (katalog gönderilmedi). "Son N yedek" ayarı düşürüldüyse
+    # fazlalar yine silinsin diye plan sorulur. Body: {job_id, source, target}
+    with Session() as db:
+        job = db.get(Job, body.get("job_id")) if isinstance(body.get("job_id"), int) else None
+        if job is None or job.machine_id != machine_id or (job.source, job.target) != (body.get("source"), body.get("target")):
+            return {"retention": None}
+        return {"retention": retention_plan(db, job)}
+
+
 @app.post("/machine/retention/done")
 def retention_done(body: dict = Body(), machine_id: str = Depends(require_machine)):
     # Servis: en eski yedeğin klasörü silindi, gereken dosyalar bir sonrakine taşındı. Body: {job_id, source, target,
