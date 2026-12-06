@@ -9,6 +9,8 @@ __pycache__/
 # Bulut hesaplarının gizli bilgileri: asla Git'e girmesin
 pcloud_token.json
 pcloud_credentials.json
+token_my.json
+credentials_my.json
 token.json
 credentials.json
 
@@ -17,3 +19,6 @@ api_ca.crt
 config.json
 machine.json
 enroll.json
+
+token*.json
+credentials*.json

@@ -43,9 +43,11 @@ SolidCompression=yes
 OutputDir=output
 OutputBaseFilename=superbackup-setup
 UninstallDisplayName={#AppName}
-; İkon (build.bat'te make_icon.py üretir): kurulum dosyası ve Ayarlar > Uygulamalar'daki kayıt
+; İkon (build.bat'te make_icon.py üretir): kurulum dosyası ve Ayarlar > Uygulamalar'daki kayıt.
+; Uygulamalar listesi ikonu kullanıcının hesabıyla okur: program klasörü kilitli olduğu için servis exe'si değil,
+; kullanıcıların okuyabildiği tepsi programı gösterilir (aynı ikon).
 SetupIconFile=build\superbackup.ico
-UninstallDisplayIcon={app}\{#ServiceExe}
+UninstallDisplayIcon={app}\tray\superbackup-tray.exe
 
 [Languages]
 Name: "en"; MessagesFile: "compiler:Default.isl"

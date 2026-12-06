@@ -272,6 +272,18 @@
         </div>
       </fieldset>
       </div>
+      <!-- Son kaç yedek saklansın: Hepsi / Son N. Taşı'da hep Hepsi (dosyaların tek kopyası yedekte) -->
+      <fieldset class="field">
+        <div class="legend-row"><legend data-t="form.keep"></legend><button class="tip" type="button" data-t-aria-label="form.keep_about" data-t-tip="form.keep_tip">!</button></div>
+        <div class="keep-row">
+          <div class="seg" role="radiogroup" data-t-aria-label="form.keep">
+            <label><input type="radio" name="keep" value="all" checked><span data-t="keep.all"></span></label>
+            <label><input type="radio" name="keep" value="last"><span data-t="keep.last"></span></label>
+          </div>
+          <input type="number" id="keep-count" min="1" max="1000" step="1" value="7" data-t-aria-label="form.keep_count">
+        </div>
+        <p class="hint" id="keep-move" data-t="form.keep_move" hidden></p>
+      </fieldset>
     </details>
 
     <fieldset class="field">

@@ -24,8 +24,8 @@ from sqlalchemy.exc import IntegrityError
 from starlette.background import BackgroundTask
 
 # Veritabanı bağlantısı ve tablolar models.py'de (SQLAlchemy)
-from models import (Account, AuthCode, CloudAccount, EnrollCode, Event, Job, JobChannel, JobHealth, Log, LoginSession,
-                    Machine, MachineStatus, Problem, RemovalCode, RestoreRequest, Run, Session, TrustedDevice)
+from models import (Account, AuthCode, CatalogRun, CloudAccount, EnrollCode, Event, Job, JobChannel, JobHealth, Log,
+                    LoginSession, Machine, MachineStatus, Problem, RemovalCode, RestoreRequest, Run, Session, TrustedDevice)
 import cloud   # şirketlerin bulut hesaplarının token'ları (şifreli)
 
 LOG_RETENTION_DAYS = 30   # API'de kaç günlük log tutulacak
@@ -1170,7 +1170,7 @@ def job_dict(job):
     # İş -> panele ve servise giden biçim
     return {"id": job.id, "machine_id": job.machine_id, "source": job.source, "target_type": job.target_type,
             "target": job.target, "schedule": job.schedule, "mode": job.mode, "compression": job.compression,
-            "backup_type": job.backup_type}
+            "backup_type": job.backup_type, "keep": job.keep}
 
 
 def check_job_body(db, job, account_id):
@@ -1184,6 +1184,12 @@ def check_job_body(db, job, account_id):
             select(CloudAccount.id).where(CloudAccount.account_id == account_id,
                                           CloudAccount.kind == job["target_type"])) is None:
         raise HTTPException(400, "job_cloud_account_missing")
+    # Son kaç yedek: boş (hepsi) ya da 1-1000. Taşı'da dosyanın tek kopyası yedekte: hep hepsi saklanır
+    keep = job.get("keep")
+    if keep is not None and (not isinstance(keep, int) or isinstance(keep, bool) or not 1 <= keep <= KEEP_MAX):
+        raise HTTPException(400, "job_keep_invalid")
+    if keep is not None and job.get("mode", "copy") == "move":
+        raise HTTPException(400, "job_keep_move")
 
 
 def own_job(db, job_id, account_id):
@@ -1204,6 +1210,7 @@ def fill_job(job, body):
     job.mode = body.get("mode", "copy")
     job.compression = body.get("compression", "none")
     job.backup_type = body.get("backup_type", "full")
+    job.keep = body.get("keep")
 
 
 def write_job_channels(db, job_id, body):
@@ -1232,13 +1239,16 @@ def update_job(job_id: int, body: dict = Body(), account_id: int = Depends(requi
     with Session() as db, db.begin():
         job = own_job(db, job_id, account_id)
         check_job_body(db, body, account_id)
-        old_machine = job.machine_id
+        old_machine, old_source, old_target = job.machine_id, job.source, (job.target_type, job.target)
         fill_job(job, body)
         if job.machine_id != old_machine:
             # İş başka makineye taşındı: eski makinedeki sorunları, sağlık kaydı ve geçmişi silinir
             db.execute(delete(Problem).where(Problem.job_id == job_id))
             db.execute(delete(JobHealth).where(JobHealth.job_id == job_id))
             db.execute(delete(Run).where(Run.job_id == job_id))
+        if (job.machine_id, job.source, (job.target_type, job.target)) != (old_machine, old_source, old_target):
+            # Kaynak ya da hedef değişti: katalog eski klasörleri anlatıyor, yeni yedeklerle uyuşmaz
+            db.execute(delete(CatalogRun).where(CatalogRun.job_id == job_id))
         write_job_channels(db, job_id, body)
     return {"saved": True}
 
@@ -1378,6 +1388,125 @@ def account_restore(request_id, account_id):
     if own is None:
         raise HTTPException(404, "restore_request_not_found")
     return r
+
+
+# ---------------- Katalog ("o tarihteki hali") ----------------
+BACKUP_FOLDER = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}$")   # servisin tarih klasörü: 2026-12-07_02-00-00
+
+
+KEEP_MAX = 1000   # "son kaç yedek saklansın" en fazla
+
+
+def catalog_state(db, job_id, run_id):
+    """Kaynağın o yedekteki hali: o yedeğe kadarki kayıtlar sırayla uygulanır -> {yol: [klasör, zip'li mi, boyut, zaman]}"""
+    files = {}
+    for changed, deleted in db.execute(select(CatalogRun.changed, CatalogRun.deleted)
+                                       .where(CatalogRun.job_id == job_id, CatalogRun.id <= run_id)
+                                       .order_by(CatalogRun.id)):
+        for path in deleted or []:
+            files.pop(path, None)
+        files.update(changed or {})
+    return files
+
+
+def copy_path(folder, path, zipped):
+    # Dosyanın hedefteki kopyasının yolu: "2026-12-07_02-00-00/alt/a.txt" (zip'li saklandıysa .zip)
+    return folder + "/" + path + (".zip" if zipped else "")
+
+
+def retention_plan(db, job):
+    """Son N yedek: fazlaysa en eski yedeğin silinme planı. Saklanan en eski yedeğin (next) halinde olup kopyası
+    silinecek klasörde (oldest) duran dosyalar önce next'in klasörüne taşınır; böylece kalan yedekler eksiksiz kalır.
+    Full'da liste boş çıkar (next'te zaten hepsi var). Gerek yoksa None."""
+    if not job.keep or job.mode == "move":
+        return None
+    runs = db.scalars(select(CatalogRun).where(CatalogRun.job_id == job.id).order_by(CatalogRun.id).limit(2)).all()
+    count = db.scalar(select(func.count()).select_from(CatalogRun).where(CatalogRun.job_id == job.id))
+    if count <= job.keep or len(runs) < 2:
+        return None
+    oldest, following = runs
+    move = [[copy_path(oldest.folder, path, zipped), copy_path(following.folder, path, zipped)]
+            for path, (folder, zipped, _, _) in sorted(catalog_state(db, job.id, following.id).items())
+            if folder == oldest.folder]
+    return {"job_id": job.id, "oldest": oldest.folder, "next": following.folder, "move": move}
+
+
+def catalog_entry(value):
+    # changed içindeki bir kayıt: [tarih klasörü, zip'li mi, boyut, değişme zamanı]
+    return (isinstance(value, list) and len(value) == 4 and isinstance(value[0], str)
+            and BACKUP_FOLDER.match(value[0]) is not None)
+
+
+@app.post("/machine/catalog")
+def save_catalog(body: dict = Body(), machine_id: str = Depends(require_machine)):
+    # Servis: bir yedek bitti, kaynakta şunlar değişti. Body: {job_id, source, target, folder, changed, deleted}
+    # İş bu arada silinmiş ya da kaynağı/hedefi değişmişse kayıt eskidir: alınmaz ama servis tekrar göndermesin diye
+    # "saved" döner.
+    changed, deleted, folder = body.get("changed") or {}, body.get("deleted") or [], body.get("folder")
+    if (not isinstance(changed, dict) or not isinstance(deleted, list) or not isinstance(folder, str)
+            or not BACKUP_FOLDER.match(folder) or not all(catalog_entry(v) for v in changed.values())
+            or not all(isinstance(p, str) for p in deleted)):
+        raise HTTPException(400, "bad_catalog")
+    with Session() as db, db.begin():
+        job = db.get(Job, body.get("job_id")) if isinstance(body.get("job_id"), int) else None
+        if job is None or job.machine_id != machine_id or (job.source, job.target) != (body.get("source"), body.get("target")):
+            return {"saved": False}
+        last = db.scalar(select(CatalogRun).where(CatalogRun.job_id == job.id).order_by(CatalogRun.id.desc()).limit(1))
+        if last is not None and last.folder == folder:
+            # Aynı yedeğin yeniden denemesi (hatalı dosyalar aynı tarih klasörüne): ayrı tarih olarak görünmesin, birleşir
+            last.deleted = [p for p in (last.deleted or []) if p not in changed] + deleted
+            last.changed = {p: v for p, v in (last.changed or {}).items() if p not in deleted} | changed
+        else:
+            db.add(CatalogRun(job_id=job.id, folder=folder, created_at=datetime.now().isoformat(timespec="seconds"),
+                              changed=changed, deleted=deleted))
+        db.flush()
+        # retention: son N yedek aşıldıysa en eski yedeğin silinme planı (servis uygular, /machine/retention/done)
+        return {"saved": True, "retention": retention_plan(db, job)}
+
+
+@app.post("/machine/retention/done")
+def retention_done(body: dict = Body(), machine_id: str = Depends(require_machine)):
+    # Servis: en eski yedeğin klasörü silindi, gereken dosyalar bir sonrakine taşındı. Body: {job_id, source, target,
+    # oldest, next}. Katalogda iki yedek birleşir: next kaynağın o andaki halini tek başına anlatır, oldest kalkar
+    # (Geri yükle'deki tarih listesinden de). Hâlâ fazla yedek varsa sıradaki plan döner.
+    with Session() as db, db.begin():
+        job = db.get(Job, body.get("job_id")) if isinstance(body.get("job_id"), int) else None
+        if job is None or job.machine_id != machine_id or (job.source, job.target) != (body.get("source"), body.get("target")):
+            return {"saved": False}
+        runs = db.scalars(select(CatalogRun).where(CatalogRun.job_id == job.id).order_by(CatalogRun.id).limit(2)).all()
+        if len(runs) < 2 or (runs[0].folder, runs[1].folder) != (body.get("oldest"), body.get("next")):
+            return {"saved": False, "retention": retention_plan(db, job)}   # katalog bu arada değişmiş
+        oldest, following = runs
+        state = catalog_state(db, job.id, following.id)
+        following.changed = {path: [following.folder if folder == oldest.folder else folder, zipped, size, modified]
+                             for path, (folder, zipped, size, modified) in state.items()}
+        following.deleted = []
+        db.delete(oldest)
+        db.flush()
+        return {"saved": True, "retention": retention_plan(db, job)}
+
+
+@app.get("/jobs/{job_id}/catalog")
+def get_catalog_runs(job_id: int, account_id: int = Depends(require_login)):
+    # Panel (Geri yükle): katalogdaki yedekler, en yenisi en üstte -> tarih seçicide listelenir
+    with Session() as db:
+        own_job(db, job_id, account_id)
+        rows = db.execute(select(CatalogRun.id, CatalogRun.folder).where(CatalogRun.job_id == job_id)
+                          .order_by(CatalogRun.id.desc())).all()
+        return [{"id": row.id, "folder": row.folder} for row in rows]
+
+
+@app.get("/jobs/{job_id}/catalog/{run_id}")
+def get_catalog_state(job_id: int, run_id: int, account_id: int = Depends(require_login)):
+    # Panel (Geri yükle): kaynağın o yedekteki hali. O yedeğe kadarki kayıtlar sırayla uygulanır.
+    # path: kaynağa göre yol; copy: hedefteki kopyanın yolu (indirme isteği bunu kullanır); folder: kopyanın klasörü
+    with Session() as db:
+        own_job(db, job_id, account_id)
+        if db.scalar(select(CatalogRun.id).where(CatalogRun.id == run_id, CatalogRun.job_id == job_id)) is None:
+            raise HTTPException(404, "catalog_not_found")
+        files = catalog_state(db, job_id, run_id)
+    return [{"path": path, "folder": folder, "size": size, "modified": modified, "copy": copy_path(folder, path, zipped)}
+            for path, (folder, zipped, size, modified) in sorted(files.items())]
 
 
 @app.post("/restore/list")

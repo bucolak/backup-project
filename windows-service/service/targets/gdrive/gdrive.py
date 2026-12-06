@@ -152,3 +152,24 @@ class Target:
             done = False
             while not done:
                 _, done = downloader.next_chunk()
+
+    def move(self, src, dst):
+        storage = self.storage()
+        file_id = self.find(self.parts[1:] + src.split("/"))
+        if not file_id:
+            if self.find(self.parts[1:] + dst.split("/")):
+                return   # önceki denemede taşınmış
+            raise self.svc.ServiceError("target.gdrive.not_found", path=src)
+        parent = storage.root_id
+        for name in self.parts[1:] + dst.split("/")[:-1]:
+            parent = storage.get_or_create_folder(name, parent)
+        old = storage.service.files().get(fileId=file_id, fields="parents").execute().get("parents", [])
+        storage.service.files().update(fileId=file_id, addParents=parent, removeParents=",".join(old),
+                                       fields="id").execute()
+
+    def remove_folder(self, name):
+        folder_id = self.find(self.parts[1:] + [name])
+        if folder_id:
+            # Klasör içindekilerle kalıcı silinir (çöp kutusuna gitmez: yer açılsın). drive.file izniyle sadece
+            # SuperBackup'ın oluşturduğu klasörler silinebilir.
+            self.storage().service.files().delete(fileId=folder_id).execute()

@@ -10,6 +10,9 @@ Her hedef dosyası aynı şeyleri sağlar (servis hangi hedef olduğunu bilmeden
         .exists(rel)             hedefte rel'de dosya var mı?
         .list()                  geri yükleme için hedefteki dosyalar: [{"path", "size", "modified"}]
         .download(rel, dest)     geri yükleme için hedefteki dosyayı dest'e alır
+        .move(src, dst)          "son N yedek": dosyayı hedefin içinde başka yedeğin klasörüne taşır
+                                 (src yoksa ama dst varsa önceden taşınmış sayılır)
+        .remove_folder(name)     "son N yedek": bir yedeğin tarih klasörünü içindekilerle siler (yoksa bir şey yapmaz)
 rel: hedefin içindeki yol, "/" ile ayrılmış: "2026-11-23_02-00-00/alt/a.txt"
 svc: servisin ortak yardımcıları (lp, calculate_hash, CHUNK_SIZE, TEMP_SUFFIX, stopping, ...)
 """
@@ -17,6 +20,7 @@ import hashlib
 import os
 import secrets
 import shutil
+import stat
 from datetime import datetime
 
 
@@ -152,3 +156,18 @@ class Target:
 
     def download(self, rel, dest):
         shutil.copyfile(self.svc.lp(self.full(rel)), self.svc.lp(dest))
+
+    def move(self, src, dst):
+        source, target = self.svc.lp(self.full(src)), self.svc.lp(self.full(dst))
+        if not os.path.exists(source) and os.path.exists(target):
+            return   # önceki denemede taşınmış
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        os.replace(source, target)
+
+    def remove_folder(self, name):
+        def writable(func, path, _):
+            os.chmod(path, stat.S_IWRITE)   # salt okunur dosya Windows'ta silinemez
+            func(path)
+        folder = self.svc.lp(self.full(name))
+        if os.path.isdir(folder):
+            shutil.rmtree(folder, onerror=writable)

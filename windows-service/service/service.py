@@ -290,6 +290,7 @@ SCHEDULE_TYPES = ["daily", "weekly", "interval"]
 MODES = ["copy", "move"]
 COMPRESSIONS = ["none", "zip"]   # none: dosyalar olduğu gibi; zip: zip olmayan her dosya ayrı ayrı ziplenir   # copy: kaynak kalır; move: dosya hedefte doğrulandıktan sonra kaynaktan silinir
 BACKUP_TYPES = ["full", "incremental"]   # full: her çalışmada bütün dosyalar; incremental: daha önce yedeklenmemiş (yeni/değişmiş) dosyalar
+FOLDER_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}$")   # FOLDER_FORMAT'ın ürettiği ad
 FOLDER_FORMAT = "%Y-%m-%d_%H-%M-%S"   # her çalışma hedefte bu adla bir klasöre yazılır, örn. 2026-11-23_02-00-00
 TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")   # HH:MM, örn. 03:00
 
@@ -302,6 +303,9 @@ last_schedules = {}   # (source, target) -> iş son çalıştığında zamanlama
 
 running = {}                      # (source, target) -> {"pending", "failed_paths", "retries_left"}
 retries = {}                      # (source, target) -> {"paths", "at", "left"}: bekleyen yeniden denemeler
+catalog_sent = {}                 # (source, target) -> {kaynağa göre yol: [tarih klasörü, zip'li mi, boyut, değişme zamanı]}:
+                                  #   katalogda (sunucuda) kaynağın son bilinen hali; yeni yedekte farkı gönderilir
+catalog_queue = {}                # (source, target) -> [katalog kaydı]: henüz sunucuya gönderilemeyenler (sırayla gider)
 backed_up = {}                    # (source, target) -> {dosya yolu: [boyut, değişme zamanı, tarih klasörü, zip'li mi,
                                   #   kaynağın SHA-256'sı, hedefteki dosyanın hash'i (türü hedefe göre)]}: başarıyla yedeklenen dosyalar
 active = {}                       # (iş, dosya yolu) -> şu an kopyalanan dosyanın bilgisi
@@ -526,6 +530,10 @@ def load_state():
                 last_schedules[key] = entry["schedule"]
             if entry.get("files"):
                 backed_up[key] = {path: list(value) for path, value in entry["files"].items()}
+            if entry.get("catalog"):
+                catalog_sent[key] = {path: list(value) for path, value in entry["catalog"].items()}
+            if entry.get("catalog_queue"):
+                catalog_queue[key] = list(entry["catalog_queue"])
 
             retry = entry.get("retry")
             if retry:
@@ -543,13 +551,15 @@ def save_state():
     """Son çalışma zamanlarını ve bekleyen yeniden denemeleri state.json'a yazar."""
     with running_lock:
         data = {}
-        for key in set(last_runs) | set(retries) | set(backed_up):
+        for key in set(last_runs) | set(retries) | set(backed_up) | set(catalog_sent) | set(catalog_queue):
             last_run = last_runs.get(key)
             retry = retries.get(key)
             data[state_key(key)] = {
                 "last_run": last_run.isoformat(timespec="seconds") if last_run else None,
                 "schedule": last_schedules.get(key),
                 "files": backed_up.get(key),
+                "catalog": catalog_sent.get(key),
+                "catalog_queue": catalog_queue.get(key) or None,
                 "retry": {
                     "paths": list(retry["paths"]),
                     "at": datetime.fromtimestamp(retry["at"]).isoformat(timespec="seconds"),
@@ -1054,12 +1064,146 @@ def is_due(job, key, now):
     return False
 
 
-def start_job(pool, job, key, paths, retries_left, folder, verify=None):
-    """folder: bu çalışmanın tarih klasörü. verify: Taşı + incremental'da önce doğrulanacak dosyalar {dosya: kaydı}."""
+def record_catalog(job, key, folder, paths, full):
+    """Yedek bitti: kaynağın şimdiki halini katalogdaki son haliyle karşılaştırır, farkı gönderilmek üzere sıraya koyar.
+    paths: bakılacak dosyalar. full: paths kaynaktaki bütün dosyalar mı (öyleyse listede olmayanlar silinmiştir).
+    Her dosya için son başarılı kopyası kaydedilir (backed_up): hiç yedeklenememiş dosya katalogda yer almaz.
+    Taşı işlerinde dosyayı servis kendisi siliyor: silinmiş sayılmaz (katalog o güne kadar taşınan her şeyi gösterir)."""
+    with running_lock:
+        records = backed_up.get(key, {})
+        previous = catalog_sent.get(key, {})
+        current = {}
+        for path in paths:
+            record = records.get(path)
+            if record and len(record) >= 4:
+                rel = os.path.relpath(path, job["source"]).replace(os.sep, "/")
+                current[rel] = [record[2], bool(record[3]), record[0],
+                                datetime.fromtimestamp(record[1] / 1e9).isoformat(timespec="seconds")]
+        changed = {rel: value for rel, value in current.items() if previous.get(rel) != value}
+        deleted = []
+        if full and job.get("mode", "copy") != "move":
+            deleted = [rel for rel in previous if rel not in current]
+        if not changed and not deleted:
+            return
+        gone = set(deleted)
+        catalog_sent[key] = {rel: value for rel, value in previous.items() if rel not in gone}
+        catalog_sent[key].update(changed)
+        catalog_queue.setdefault(key, []).append({"job_id": job.get("id"), "source": job["source"],
+                                                  "target": job["target"], "folder": folder,
+                                                  "changed": changed, "deleted": deleted})
+
+
+def send_catalog():
+    """Sıradaki katalog kayıtlarını sunucuya sırayla gönderir. İnternet yoksa sonra tekrar denenir (sıra state.json'da
+    kalır). Sunucu kaydı reddederse (bozuk) atılır, sıra tıkanmasın."""
+    sent = False
+    with running_lock:
+        queues = [(key, list(queue)) for key, queue in catalog_queue.items() if queue]
+    for key, queue in queues:
+        for item in queue:
+            try:
+                status, answer = api_call("/machine/catalog", item, timeout=60)
+            except (OSError, ValueError):
+                return   # internet yok: sonra
+            if status >= 500:
+                return
+            if status >= 400:
+                log.error("log.catalog_rejected", status=status)
+            elif answer.get("retention"):
+                start_retention(answer["retention"])   # "son N yedek" aşıldı: en eski yedeği sil
+            with running_lock:
+                queue_now = catalog_queue.get(key)
+                if queue_now and queue_now[0] is item:
+                    queue_now.pop(0)
+                    if not queue_now:
+                        del catalog_queue[key]
+            sent = True
+    if sent:
+        save_state()
+
+
+retention_lock = threading.Lock()   # aynı anda tek silme işi
+
+
+def start_retention(plan):
+    """Sunucunun "son N yedek" planını ayrı thread'de uygular (taşıma bulutta sürebilir; durum raporları beklemesin).
+    Başka bir silme sürüyorsa bu plan atlanır: sunucu bir sonraki yedekten sonra tekrar önerir."""
+    def worker():
+        if not retention_lock.acquire(blocking=False):
+            return
+        try:
+            apply_retention(plan)
+        finally:
+            retention_lock.release()
+    threading.Thread(target=worker, daemon=True).start()
+
+
+def apply_retention(plan):
+    """"Son N yedek": sunucunun planına göre en eski yedeğin klasöründeki gerekli dosyaları bir sonraki yedeğin
+    klasörüne taşır, sonra en eski klasörü siler ve sunucuya bildirir (katalogda iki yedek birleşir). Bir adım
+    yarıda kalırsa klasör silinmez; sunucu bir sonraki yedekten sonra planı tekrar verir (taşınmış dosyalar atlanır).
+    Hâlâ fazla yedek varsa sunucu sıradaki planı döndürür."""
+    while plan:
+        job = next((j for j in jobs if j.get("id") == plan.get("job_id")), None)
+        if job is None:
+            return
+        key = (job["source"], job["target"])
+        oldest, following, moves = plan.get("oldest", ""), plan.get("next", ""), plan.get("move") or []
+        # Sadece servisin kendi tarih klasörleri, ve sadece o iki klasör arasında taşıma
+        if (not FOLDER_PATTERN.match(oldest) or not FOLDER_PATTERN.match(following)
+                or any(not src.startswith(oldest + "/") or not dst.startswith(following + "/") or ".." in src.split("/")
+                       or ".." in dst.split("/") for src, dst in moves)):
+            log.error("log.retention_bad_plan", source=job["source"], target=job["target"])
+            return
+        with running_lock:
+            if key in running:
+                return   # iş çalışıyor: bir sonraki yedekten sonra
+        try:
+            target = get_target(job)
+            for src, dst in moves:
+                target.move(src, dst)
+            target.remove_folder(oldest)
+        except Exception:
+            log.exception("log.retention_failed", folder=oldest, source=job["source"], target=job["target"])
+            return
+        log.info("log.retention_removed", folder=oldest, moved=len(moves), source=job["source"], target=job["target"])
+
+        # Makinedeki kayıtlar: taşınan dosyaların kopyası artık sonraki klasörde; silinen klasördeki diğer kopyalar yok
+        moved = {src for src, _ in moves}
+        with running_lock:
+            files = backed_up.get(key, {})
+            for path, record in list(files.items()):
+                if len(record) >= 4 and record[2] == oldest:
+                    rel = os.path.relpath(path, job["source"]).replace(os.sep, "/")
+                    if oldest + "/" + rel + (".zip" if record[3] else "") in moved:
+                        record[2] = following
+                    else:
+                        del files[path]
+            entries = catalog_sent.get(key, {})
+            for rel, value in list(entries.items()):
+                if value[0] == oldest:
+                    if oldest + "/" + rel + (".zip" if value[1] else "") in moved:
+                        value[0] = following
+                    else:
+                        del entries[rel]
+        save_state()
+
+        try:
+            status, answer = api_call("/machine/retention/done", {"job_id": job.get("id"), "source": job["source"],
+                                                                  "target": job["target"], "oldest": oldest,
+                                                                  "next": following}, timeout=60)
+        except (OSError, ValueError):
+            return   # sunucu sonra tekrar plan verir; klasör zaten silindi, taşımalar atlanır
+        plan = answer.get("retention") if status == 200 else None
+
+
+def start_job(pool, job, key, paths, retries_left, folder, verify=None, listed=None):
+    """folder: bu çalışmanın tarih klasörü. verify: Taşı + incremental'da önce doğrulanacak dosyalar {dosya: kaydı}.
+    listed: normal çalışmada kaynaktaki bütün dosyalar (katalog için; yeniden denemede None)."""
     verify = verify or {}
     with running_lock:
         running[key] = {"pending": len(paths), "total": len(paths), "failed_paths": [], "retries_left": retries_left,
-                        "folder": folder}
+                        "folder": folder, "paths": list(paths), "listed": listed}
 
     # Her dosya ayrı bir görev: boştaki thread hangisiyse o alır
     for path in paths:
@@ -1153,6 +1297,9 @@ def run_file(path, job, key, folder, verify_record=None):
                     retries.pop(key, None)   # biten yeniden denemenin kaydını sil
 
         if done:
+            # Katalog: kaynakta ne değişti (normal çalışmada bütün liste, yeniden denemede sadece denenenler)
+            listed = state["listed"]
+            record_catalog(job, key, state["folder"], listed if listed is not None else state["paths"], listed is not None)
             save_state()   # yeni yeniden deneme (ya da silinen kayıt) servis yeniden başlasa da kaybolmasın
             failed_count = len(state["failed_paths"])
             if failed_count == 0:
@@ -1822,6 +1969,7 @@ class BackupService(win32serviceutil.ServiceFramework):
                                      source=job["source"], target=job["target"])
                             folder = now.strftime(FOLDER_FORMAT)   # bu çalışmanın hedefteki tarih klasörü
                             paths = list_files(job["source"])
+                            listed = list(paths)   # kaynaktaki bütün dosyalar (katalog: kaynağın bu andaki hali)
                             verify = {}
                             if job.get("backup_type", "full") == "incremental":
                                 # Her dosya için tek soru: tam bu hali daha önce yedeklendi mi? (kayıttan; yedeklendiyse hangi klasörde)
@@ -1840,10 +1988,12 @@ class BackupService(win32serviceutil.ServiceFramework):
                                     paths = [p for p in paths if p not in done]
                             if not paths:
                                 log.info("log.job_nothing_to_copy", source=job["source"], target=job["target"])
+                                record_catalog(job, key, folder, listed, True)   # kopyalanacak yok ama silinen olabilir
+                                save_state()
                                 continue
                             if len(paths) > len(verify):   # klasör sadece en az bir dosya kopyalanacaksa oluşur
                                 log.info("log.job_folder", folder=folder)
-                            start_job(pool, job, key, paths, get_retry(job)["count"], folder, verify)
+                            start_job(pool, job, key, paths, get_retry(job)["count"], folder, verify, listed)
 
                         else:
                             # Sadece hatalı dosyaları tekrar kopyala. Kayıt, deneme bitene kadar
@@ -1866,6 +2016,7 @@ class BackupService(win32serviceutil.ServiceFramework):
                     last_status_report = time.time()
                     report_status(status)
                     report_logs()
+                    send_catalog()           # yedeklerde kaynakta ne değişti (Geri yükle: "o tarihteki hali")
                     check_forced_removal()   # servis zorla siliniyor mu (sc delete)?
                     report_unclean_stop()    # önceki çalışma düzgün bitmediyse (bildirilmediyse)
                 write_history()

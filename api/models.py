@@ -167,6 +167,26 @@ class Job(Base):
     mode: Mapped[str | None] = mapped_column(Text, server_default="copy")
     compression: Mapped[str | None] = mapped_column(Text, server_default="none")
     backup_type: Mapped[str | None] = mapped_column(Text, server_default="full")
+    # keep: son kaç yedek saklansın (boş: hepsi). Fazlası en eskiden başlayarak silinir; silinmeden önce kalan
+    # yedeklerin ihtiyaç duyduğu dosyalar bir sonraki yedeğin klasörüne taşınır. Taşı işlerinde hep boş.
+    keep: Mapped[int | None] = mapped_column(Integer)
+
+
+class CatalogRun(Base):
+    # Katalog: her yedekten sonra kaynaktaki dosyalarda ne değişti. Geri yükle'deki "o tarihteki hali" görünümü bu
+    # kayıtları sırayla uygulayarak kaynağın o andaki halini bulur (hedefe ek dosya koymadan).
+    # folder: o çalışmanın hedefteki tarih klasörü (2026-12-07_02-00-00)
+    # changed: {kaynağa göre yol: [kopyanın durduğu tarih klasörü, zip'li mi, boyut, değişme zamanı]} (yeni/değişen)
+    # deleted: [kaynağa göre yol] (kaynaktan silinenler; Taşı işlerinde boş: taşınan dosya silinmiş sayılmaz)
+    # İş silinince ya da kaynağı/hedefi değişince silinir. Hedefteki klasörler durdukça tutulur (süreyle silinmez).
+    __tablename__ = "catalog_runs"
+    __table_args__ = {"sqlite_autoincrement": True}
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    job_id: Mapped[int] = mapped_column(Integer, ForeignKey("jobs.id", ondelete="CASCADE"), index=True)
+    folder: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[str] = mapped_column(Text)
+    changed: Mapped[dict | None] = mapped_column(Json)
+    deleted: Mapped[list | None] = mapped_column(Json)
 
 
 class CloudAccount(Base):

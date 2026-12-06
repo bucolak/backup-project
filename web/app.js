@@ -871,31 +871,108 @@ function groupByFolder(files) {
     .map((folder) => ({ folder, files: groups[folder].sort((x, y) => x.name.localeCompare(y.name)) }));
 }
 
+// Geri yükle: her iş için iki görünüm.
+// "O tarihteki hali": sunucudaki katalogdan kaynağın seçilen yedekteki hali (her dosyanın o ana kadarki son kopyası).
+// "O gün yedeklenenler": hedefteki tarih klasörleri, servisten istenir (makine çevrimiçi olmalı).
+// Katalog bu sürümden sonraki yedeklerle dolar: işin katalogu yoksa doğrudan ikinci görünüm açılır.
+let restoreViews = [];   // iş sırasına göre: {runs: katalogdaki yedekler, list: hedefteki dosyalar (bir kez istenir)}
+
+function folderTime(folder) {
+  // "2026-12-07_02-00-00" -> "07.12.2026 02:00"
+  const m = folder.match(/^(\d{4}-\d{2}-\d{2})_(\d{2})-(\d{2})-(\d{2})$/);
+  return m ? dateTimeText(new Date(m[1] + "T" + m[2] + ":" + m[3] + ":" + m[4])) : folder;
+}
+
 function loadRestore(list) {
   const run = ++restoreRun;
   restoreJobs = list;
+  restoreViews = list.map(() => ({ runs: [], list: null }));
   $("restore-foot").hidden = true;
   updateRestoreCount();
   $("restore-jobs").innerHTML = restoreJobs.map((j, n) => `
-    <div class="box rjob" id="rjob-${n}">
+    <div class="box rjob" id="rjob-${n}" data-n="${n}">
       <div class="rjob-head mono"><span class="client">${esc(j.source)}</span> → ${esc(typeLabel(j.target_type))} · ${esc(j.target)}</div>
-      <p class="hint msg">${esc(t("restore.waiting"))}</p>
+      <div class="rjob-bar" hidden>
+        <div class="seg small" role="radiogroup" aria-label="${esc(t("restore.view"))}">
+          <label><input type="radio" name="rview-${n}" value="state" checked><span>${esc(t("restore.view_state"))}</span></label>
+          <label><input type="radio" name="rview-${n}" value="runs"><span>${esc(t("restore.view_runs"))}</span></label>
+        </div>
+        <select class="rdate" aria-label="${esc(t("restore.date"))}"></select>
+      </div>
+      <div class="rbody"><p class="hint msg">${esc(t("restore.loading"))}</p></div>
     </div>`).join("");
 
   restoreJobs.forEach((j, n) => {
     const box = $("rjob-" + n);
-    postJson("/restore/list", { job_id: j.id })
+    apiJson("/jobs/" + j.id + "/catalog")
+      .catch(() => [])
+      .then((runs) => {
+        if (run !== restoreRun) return;
+        restoreViews[n].runs = runs;
+        if (!runs.length) { showRestoreRuns(n, run, true); return; }
+        box.querySelector(".rdate").innerHTML = runs.map((r) =>
+          `<option value="${r.id}">${esc(folderTime(r.folder))}</option>`).join("");
+        box.querySelector(".rjob-bar").hidden = false;
+        showRestoreState(n, run);
+      });
+  });
+}
+
+function restoreBody(n, html) {
+  $("rjob-" + n).querySelector(".rbody").innerHTML = html;
+}
+
+// "O tarihteki hali": seçili yedekteki kaynak, dosya dosya (her biri hangi yedekten geldiğiyle)
+function showRestoreState(n, run) {
+  const box = $("rjob-" + n);
+  const runId = box.querySelector(".rdate").value;
+  restoreBody(n, `<p class="hint msg">${esc(t("restore.loading"))}</p>`);
+  apiJson("/jobs/" + restoreJobs[n].id + "/catalog/" + runId)
+    .then((files) => {
+      if (run !== restoreRun || box.querySelector(".rdate").value !== runId || !box.querySelector('input[value="state"]').checked) return;
+      if (!files.length) { restoreBody(n, `<p class="hint msg">${esc(t("restore.state_empty"))}</p>`); return; }
+      restoreBody(n, `<p class="hint msg">${esc(t("restore.state_hint", { n: files.length }))}</p>
+        <div class="rf-files flat">${files.map((f) => `
+          <label class="rfile">
+            <input type="checkbox" data-job="${n}" data-path="${esc(f.copy)}">
+            <span class="name">${esc(f.path)}</span>
+            <span class="meta">${esc(sizeText(f.size))} · ${esc(timeText(f.modified))} · ${esc(t("restore.from", { date: folderTime(f.folder) }))}</span>
+            <span class="rstate"></span>
+          </label>`).join("")}
+        </div>`);
+      $("restore-foot").hidden = false;
+      updateRestoreCount();
+    })
+    .catch((error) => {
+      if (run !== restoreRun) return;
+      restoreBody(n, `<p class="hint msg">${esc(t("restore.list_failed", { error: error.message }))}</p>`);
+    });
+}
+
+// "O gün yedeklenenler": hedefteki tarih klasörleri (servisten istenir; liste bir kez alınır)
+function showRestoreRuns(n, run, noCatalog) {
+  const view = restoreViews[n];
+  const note = noCatalog ? `<p class="hint msg">${esc(t("restore.no_catalog"))}</p>` : "";
+  restoreBody(n, note + `<p class="hint msg">${esc(t("restore.waiting"))}</p>`);
+  if (!view.list) {
+    view.list = postJson("/restore/list", { job_id: restoreJobs[n].id })
       .then((r) => waitRequest(r.id, run))
       .then((r) => {
         if (r.status === "error") throw new Error(errorText(r.error));
-        const groups = groupByFolder(r.files);
-        if (!groups.length) { box.querySelector(".msg").textContent = t("restore.empty"); return; }
-        box.querySelector(".msg").remove();
-        box.insertAdjacentHTML("beforeend", groups.map((g) => `
+        return r.files;
+      });
+    view.list.catch(() => { view.list = null; });   // hata olursa bir sonraki seçişte tekrar istensin
+  }
+  view.list
+    .then((files) => {
+      if (run !== restoreRun || (!noCatalog && !$("rjob-" + n).querySelector('input[value="runs"]').checked)) return;
+      const groups = groupByFolder(files);
+      if (!groups.length) { restoreBody(n, note + `<p class="hint msg">${esc(t("restore.empty"))}</p>`); return; }
+      restoreBody(n, note + groups.map((g) => `
           <div class="rfolder">
             <button class="rf-toggle" type="button" aria-expanded="false">
               <span class="arrow">▸</span>
-              <span class="fname">${esc(g.folder || t("restore.no_folder"))}</span>
+              <span class="fname">${esc(g.folder ? folderTime(g.folder) : t("restore.no_folder"))}</span>
               <span class="meta">${esc(t("restore.files", { n: g.files.length }))}</span>
             </button>
             <div class="rf-files" hidden>${g.files.map((f) => `
@@ -907,17 +984,29 @@ function loadRestore(list) {
               </label>`).join("")}
             </div>
           </div>`).join(""));
-        $("restore-foot").hidden = false;
-      })
-      .catch((error) => {
-        if (error.message === "cancelled") return;
-        box.querySelector(".msg").textContent = t("restore.list_failed", { error: error.message });
-      });
-  });
+      $("restore-foot").hidden = false;
+      updateRestoreCount();
+    })
+    .catch((error) => {
+      if (error.message === "cancelled" || run !== restoreRun) return;
+      restoreBody(n, note + `<p class="hint msg">${esc(t("restore.list_failed", { error: error.message }))}</p>`);
+    });
 }
 
+// Görünüm ya da tarih değişince listeyi yenile (o görünümde işaretlenenler de gider)
+$("restore-jobs").addEventListener("change", (e) => {
+  const box = e.target.closest(".rjob");
+  if (!box || !e.target.closest(".rjob-bar")) return;
+  const n = Number(box.dataset.n);
+  const state = box.querySelector('input[value="state"]').checked;
+  box.querySelector(".rdate").hidden = !state;
+  if (state) showRestoreState(n, restoreRun);
+  else showRestoreRuns(n, restoreRun, false);
+  updateRestoreCount();
+});
+
 function updateRestoreCount() {
-  const count = $("restore-jobs").querySelectorAll("input:checked").length;
+  const count = $("restore-jobs").querySelectorAll(".rfile input:checked").length;
   $("restore-count").textContent = t("restore.selected", { n: count });
 }
 
@@ -956,7 +1045,7 @@ $("restore-jobs").addEventListener("click", (e) => {
 $("restore-jobs").addEventListener("change", updateRestoreCount);
 $("restore-download").addEventListener("click", () => {
   const run = restoreRun;
-  $("restore-jobs").querySelectorAll("input:checked").forEach((box) => downloadOne(box, run));
+  $("restore-jobs").querySelectorAll(".rfile input:checked").forEach((box) => downloadOne(box, run));
 });
 
 function showApiError(message) {
@@ -1044,6 +1133,7 @@ function validate(job) {
   if (s.type !== "interval" && !/^([01]\d|2[0-3]):[0-5]\d$/.test(s.time || "")) return t("form.error_time");
   if (s.type === "weekly" && !s.days.length) return t("form.error_days");
   if (s.type === "interval" && !(Number.isInteger(s.minutes) && s.minutes > 0)) return t("form.error_minutes");
+  if (job.keep !== null && !(Number.isInteger(job.keep) && job.keep >= 1 && job.keep <= 1000)) return t("form.error_keep");
   return null;
 }
 
@@ -1067,6 +1157,7 @@ function readForm() {
     mode: getSeg("mode"),
     compression: getSeg("compression"),
     backup_type: getSeg("backup-type"),
+    keep: getSeg("keep") === "last" ? Number($("keep-count").value) : null,   // null: hepsi
     // Kanallar alınamadıysa seçim yapılamadı: düzenlenen işin kanalları olduğu gibi kalır
     channel_ids: channelsLoaded
       ? channels.filter((c) => $("job-channel-" + c.id).checked).map((c) => c.id)
@@ -1127,7 +1218,7 @@ function render() {
       ${items.map(({ j, i }) => `
       <div class="job${j.id === highlightJob && Date.now() < highlightUntil ? " hl" : ""}" data-job-id="${j.id}">
         <div class="route mono"><span>${esc(j.source)}</span><span class="to"><span class="type">${esc([t("mode." + (j.mode || "copy")), (j.compression || "none") === "zip" ? t("compression.zip_short") : "",
-          t("backup_type." + (j.backup_type || "full")), typeLabel(j.target_type)].filter(Boolean).join(" · "))}</span>${esc(j.target)}</span></div>
+          t("backup_type." + (j.backup_type || "full")), j.keep ? t("jobs.keep", { n: j.keep }) : "", typeLabel(j.target_type)].filter(Boolean).join(" · "))}</span>${esc(j.target)}</span></div>
         <span class="chip">${esc(scheduleText(j.schedule))}</span>
         <span class="chans" title="${esc(t("form.channels"))}">🔔 ${esc(jobChannelsText(j))}</span>
         <button class="edit" type="button" data-i="${i}">${esc(t("jobs.edit"))}</button>
@@ -1167,6 +1258,9 @@ function fillForm(job) {
   setSeg("mode", job.mode || "copy");
   setSeg("compression", job.compression || "none");
   setSeg("backup-type", job.backup_type || "full");
+  setSeg("keep", job.keep ? "last" : "all");
+  if (job.keep) $("keep-count").value = job.keep;
+  updateKeepField();
   updateTargetField();
   $("type").value = job.schedule.type;
   if (job.schedule.time) $("time").value = job.schedule.time;
@@ -1191,9 +1285,22 @@ function refreshTargetTypes() {
     .catch(() => {});   // alınamazsa eldeki liste kalır
 }
 
+// "Yedekleri sakla": sayı sadece "Son" seçiliyken; Taşı'da hep Hepsi (kilitli, nedeni altta yazar)
+function updateKeepField() {
+  const move = getSeg("mode") === "move";
+  if (move) setSeg("keep", "all");
+  form.querySelector('input[name="keep"][value="last"]').disabled = move;
+  $("keep-count").disabled = move || getSeg("keep") !== "last";
+  $("keep-move").hidden = !move;
+}
+form.addEventListener("change", (e) => {
+  if (e.target.name === "mode" || e.target.name === "keep") updateKeepField();
+});
+
 function openForm(open, index = null) {
   editIndex = open ? index : null;
   form.reset();
+  updateKeepField();
   if (open) loadMachines();   // form açılırken yeni kaydolan makineler de listede olsun
   if (open) refreshTargetTypes();
   renderJobChannels();

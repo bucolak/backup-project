@@ -127,3 +127,35 @@ class Target:
             with open(self.svc.lp(dest), "wb") as f:
                 for chunk in response.iter_content(self.svc.CHUNK_SIZE):
                     f.write(chunk)
+
+    def folder_id(self, names):
+        """Kök klasörün altındaki klasörü (yoksa oluşturarak) bulur"""
+        storage = self.storage()
+        parent = storage.root_id
+        for name in names:
+            parent = storage.get_or_create_folder(name, parent)
+        return parent
+
+    def move(self, src, dst):
+        from .pcloud_storage import PCloudError
+        names = dst.split("/")
+        try:
+            self.storage().call("renamefile", {"path": self.remote(src), "tofolderid": self.folder_id(self.parts[1:] + names[:-1]),
+                                               "toname": names[-1]})
+        except PCloudError as error:
+            try:
+                self.storage().call("stat", {"path": self.remote(dst)})
+            except PCloudError:
+                raise error from None
+            # dst var: önceki denemede taşınmış
+
+    def remove_folder(self, name):
+        from .pcloud_storage import PCloudError
+        try:
+            self.storage().call("deletefolderrecursive", {"path": self.remote(name)})
+        except PCloudError:
+            try:
+                self.storage().call("listfolder", {"path": self.remote(name)})
+            except PCloudError:
+                return   # klasör zaten yok
+            raise
