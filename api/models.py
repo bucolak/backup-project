@@ -213,6 +213,18 @@ class JobChannel(Base):
     channel_id: Mapped[str] = mapped_column(Text, primary_key=True)
 
 
+class NotificationRule(Base):
+    # Hesabın genel bildirim kuralları (Ayarlar > Notifications). Her satır bir kural:
+    #   general: makine olayları ve kendi kanalı seçilmemiş işlerin bildirimleri bu kanallara gider
+    #   weekly_report: haftalık rapor; settings = {"weekday": 0-6 (pazartesi 0), "time": "09:00", "last_sent": zaman}
+    # channel_ids: bildirim sistemindeki kanalların kimlikleri. Yeni bir kural türü yeni bir satırdır.
+    __tablename__ = "notification_rules"
+    account_id: Mapped[int] = mapped_column(Integer, ForeignKey("accounts.id", ondelete="CASCADE"), primary_key=True)
+    kind: Mapped[str] = mapped_column(Text, primary_key=True)
+    channel_ids: Mapped[list | None] = mapped_column(Json)
+    settings: Mapped[dict | None] = mapped_column(Json)
+
+
 class MachineStatus(Base):
     # Her makinenin son gönderdiği durum (sonuçlar ve ilerleme); makine başına tek satır
     __tablename__ = "machine_status"

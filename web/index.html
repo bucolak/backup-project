@@ -406,7 +406,7 @@
 
         <div id="pane-channels" class="pane" hidden>
           <section class="box">
-            <div class="box-head"><h2 data-t="settings.nav_channels"></h2><span class="hint" data-t="settings.channels_hint"></span></div>
+            <div class="box-head"><h2 data-t="settings.channels_title"></h2><span class="hint" data-t="settings.channels_hint"></span></div>
             <p class="error" id="channel-error" role="alert" hidden></p>
             <div id="channel-list"></div>
           </section>
@@ -433,6 +433,34 @@
               <button class="btn" type="button" id="channel-cancel" data-t="form.cancel" hidden></button>
               <button class="btn primary" type="submit" id="channel-submit"></button>
             </div>
+          </form>
+          <!-- Genel bildirimler: makine olayları ve kendi kanalı seçilmemiş işler bu kanallara -->
+          <form class="box pair-form rule-form" id="rule-general" novalidate>
+            <h2 data-t="rules.general"></h2>
+            <p class="hint" data-t="rules.general_hint"></p>
+            <div class="days rule-channels"></div>
+            <p class="error" role="alert" hidden></p>
+            <p class="ok-msg" role="status" hidden></p>
+            <div class="actions"><button class="btn primary" type="submit" data-t="common.save"></button></div>
+          </form>
+          <!-- Haftalık rapor: gün, saat ve kanallar (kanal seçilmezse kapalı) -->
+          <form class="box pair-form rule-form" id="rule-weekly_report" novalidate>
+            <h2 data-t="rules.report"></h2>
+            <p class="hint" data-t="rules.report_hint"></p>
+            <div class="filters">
+              <div class="field">
+                <label for="report-weekday" data-t="rules.weekday"></label>
+                <select id="report-weekday"></select>
+              </div>
+              <div class="field">
+                <label for="report-time" data-t="rules.time"></label>
+                <input type="time" id="report-time" value="09:00">
+              </div>
+            </div>
+            <div class="days rule-channels"></div>
+            <p class="error" role="alert" hidden></p>
+            <p class="ok-msg" role="status" hidden></p>
+            <div class="actions"><button class="btn primary" type="submit" data-t="common.save"></button></div>
           </form>
         </div>
 

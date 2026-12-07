@@ -61,6 +61,8 @@ let editIndex = null;   // düzenlenen işin sırası; yeni iş eklenirken null
 let channels = [];      // hesabın bildirim kanalları (bildirim sisteminden, API üzerinden): {id, type, address}
 let channelsLoaded = false;   // kanallar alınamadıysa formdaki seçim kaydedilmez, işin eski kanalları korunur
 let channelsError = "";
+// Genel bildirim kuralları (Ayarlar > Notifications): general (makine olayları + kanalı seçilmemiş işler), weekly_report
+let rules = { general: { channel_ids: [] }, weekly_report: { channel_ids: [], weekday: 0, time: "09:00" } };
 let channelTypes = [];  // bildirim sisteminde açık kanal türleri
 let editChannel = null; // düzenlenen kanalın id'si; yeni kanal eklenirken null
 
@@ -352,6 +354,7 @@ function loadChannels() {
     .catch((error) => { channelsLoaded = false; channelsError = t("channels.load_failed", { error: error.message }); })
     .finally(() => {
       renderChannels();
+      renderRules();
       // Form açıksa kutular yenilenir, formdaki seçim korunur (kutular yoksa düzenlenen işin kanalları)
       const checked = [...$("job-channels").querySelectorAll("input:checked")].map((input) => input.value);
       const selected = $("job-channels").children.length ? checked : (editIndex !== null ? jobs[editIndex].channel_ids || [] : []);
@@ -369,6 +372,49 @@ function renderJobChannels(selected = []) {
   $("job-channels-hint").textContent = !channelsLoaded ? channelsError
     : channels.length ? t("form.channels_hint") : t("form.channels_empty");
 }
+
+// Kanal id'lerinden adlar (silinmiş kanallar atlanır)
+function channelNames(ids) {
+  return (ids || []).map((id) => channels.find((c) => c.id === id)).filter(Boolean).map(channelLabel);
+}
+
+// ---- Genel bildirim kuralları ----
+function loadRules() {
+  return apiJson("/notification/rules").then((data) => { rules = data; renderRules(); render(); }).catch(() => {});
+}
+
+// İki form da aynı yapıda: kanal kutuları (+ raporda gün ve saat); kayıtlı hâli gösterilir
+function renderRules() {
+  ["general", "weekly_report"].forEach((kind) => {
+    const box = $("rule-" + kind).querySelector(".rule-channels");
+    box.innerHTML = channels.length
+      ? channels.map((c) => `<label><input type="checkbox" value="${esc(c.id)}"${(rules[kind].channel_ids || []).includes(c.id) ? " checked" : ""}><span>${esc(channelLabel(c))}</span></label>`).join("")
+      : `<p class="hint">${esc(t("rules.no_channels"))}</p>`;
+  });
+  $("report-weekday").innerHTML = [0, 1, 2, 3, 4, 5, 6].map((d) => `<option value="${d}">${esc(t("weekday." + d))}</option>`).join("");
+  $("report-weekday").value = String(rules.weekly_report.weekday ?? 0);
+  $("report-time").value = rules.weekly_report.time || "09:00";
+}
+
+document.querySelectorAll(".rule-form").forEach((ruleForm) => ruleForm.addEventListener("submit", (e) => {
+  e.preventDefault();
+  const kind = ruleForm.id.slice("rule-".length);
+  const error = ruleForm.querySelector(".error");
+  const ok = ruleForm.querySelector(".ok-msg");
+  error.hidden = true;
+  ok.hidden = true;
+  const body = { channel_ids: [...ruleForm.querySelectorAll(".rule-channels input:checked")].map((input) => input.value) };
+  if (kind === "weekly_report") Object.assign(body, { weekday: Number($("report-weekday").value), time: $("report-time").value });
+  fetch(API_URL + "/notification/rules/" + kind, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
+    .then((response) => {
+      if (!response.ok) throw new Error(t("rules.failed", { status: response.status }));
+      rules[kind] = body;
+      ok.textContent = t("rules.saved");
+      ok.hidden = false;
+      render();   // iş kartlarında "genel: ..." yazısı
+    })
+    .catch((failure) => { error.textContent = failure.message; error.hidden = false; });
+}));
 
 // Kaç iş bu kanala bildirim gönderiyor
 function channelUse(id) {
@@ -420,6 +466,7 @@ function initChannels() {
     .then((data) => { channelTypes = data; if (editChannel === null) fillChannelForm(null); })
     .catch((error) => { $("channel-form-error").textContent = error.message; $("channel-form-error").hidden = false; });
   loadChannels();
+  loadRules();
 }
 
 $("channel-type").addEventListener("change", updateChannelPlaceholder);
@@ -686,7 +733,7 @@ document.addEventListener("click", (e) => {
 // Pencere (tarayıcının confirm() / prompt() kutuları yerine). Promise: Onayla -> true, Vazgeç / Esc / dışına
 // tıklama -> false. code verilirse kopyalanabilir bir kod gösterilir ve tek buton (Kapat) olur. input verilirse
 // (başlangıç değeri) bir yazı kutusu olur: Onayla -> yazılan, Vazgeç -> null. danger: false ise Onayla mavi.
-function askConfirm({ title, text, ok, code = null, input = null, danger = true }) {
+function askConfirm({ title, text, ok, cancel = null, code = null, input = null, danger = true }) {
   const dialog = $("dialog");
   const field = $("dialog-input");
   $("dialog-title").textContent = title;
@@ -694,7 +741,7 @@ function askConfirm({ title, text, ok, code = null, input = null, danger = true 
   $("dialog-text").hidden = !text;
   $("dialog-ok").textContent = ok;
   $("dialog-ok").className = code || input !== null || !danger ? "btn primary" : "btn danger";
-  $("dialog-cancel").textContent = t("common.cancel");
+  $("dialog-cancel").textContent = cancel || t("common.cancel");
   $("dialog-cancel").hidden = Boolean(code);
   $("dialog-code").hidden = !code;
   $("dialog-code-value").textContent = code || "";
@@ -1185,8 +1232,11 @@ function jobState(j) {
 
 // İşin bildirim kanallarının adları (silinmiş kanallar görünmez)
 function jobChannelsText(j) {
-  const names = (j.channel_ids || []).map((id) => channels.find((c) => c.id === id)).filter(Boolean).map(channelLabel);
-  return names.length ? names.join(", ") : t("jobs.no_channels");
+  const names = channelNames(j.channel_ids);
+  if (names.length) return names.join(", ");
+  // Kanal seçilmemiş iş genel bildirim kanallarını kullanır
+  const general = (j.channel_ids || []).length ? [] : channelNames(rules.general.channel_ids);
+  return general.length ? t("jobs.general_channels", { names: general.join(", ") }) : t("jobs.no_channels");
 }
 
 function render() {
@@ -1334,12 +1384,32 @@ form.addEventListener("submit", (e) => {
     $("form-error").hidden = false;
     return;
   }
-  if (editIndex !== null) {
-    saveJob("PUT", "/jobs/" + jobs[editIndex].id, job);   // numarası aynı kalır
-  } else {
-    saveJob("POST", "/jobs", job);
+  const save = () => {
+    if (editIndex !== null) {
+      saveJob("PUT", "/jobs/" + jobs[editIndex].id, job);   // numarası aynı kalır
+    } else {
+      saveJob("POST", "/jobs", job);
+    }
+    openForm(false);
+  };
+  // Kanal seçilmeden kaydediliyorsa (yeni işte ya da kanallar kaldırıldıysa) önce sorulur: genel kanallar kullanılacak
+  // ya da hiç bildirim gitmeyecek. Zaten genel kanalları kullanan bir işi düzenlerken tekrar sorulmaz.
+  const before = editIndex !== null ? jobs[editIndex].channel_ids || [] : null;
+  if (channelsLoaded && !job.channel_ids.length && (before === null || before.length)) {
+    const general = channelNames(rules.general.channel_ids);
+    askConfirm({
+      title: t("form.no_channel_title"),
+      text: general.length ? t("form.no_channel_general", { names: general.join(", ") }) : t("form.no_channel_none"),
+      ok: general.length ? t("form.use_general") : t("form.save_anyway"),
+      cancel: t("form.select_channels"),
+      danger: false
+    }).then((yes) => {
+      if (yes) save();
+      else { const first = $("job-channels").querySelector("input"); if (first) first.focus(); }
+    });
+    return;
   }
-  openForm(false);
+  save();
 });
 
 $("list").addEventListener("click", (e) => {
@@ -1638,6 +1708,7 @@ function showApp(firstSettings) {
   loadMachines();
   loadTargets();
   loadChannels();
+  loadRules();
   load();
   loadStatus();
   if (firstSettings) {

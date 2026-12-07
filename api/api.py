@@ -25,7 +25,7 @@ from starlette.background import BackgroundTask
 
 # Veritabanı bağlantısı ve tablolar models.py'de (SQLAlchemy)
 from models import (Account, AuthCode, CatalogRun, CloudAccount, EnrollCode, Event, Job, JobChannel, JobHealth, Log,
-                    LoginSession, Machine, MachineStatus, Problem, RemovalCode, RestoreRequest, Run, Session, TrustedDevice)
+                    LoginSession, Machine, NotificationRule, MachineStatus, Problem, RemovalCode, RestoreRequest, Run, Session, TrustedDevice)
 import cloud   # şirketlerin bulut hesaplarının token'ları (şifreli)
 
 LOG_RETENTION_DAYS = 30   # API'de kaç günlük log tutulacak
@@ -1735,6 +1735,147 @@ def build_mail(kind, machine_name, details, panel_url, params=None, lang=None):
     return text("mail.subject", {"machine": machine_name, "title": title}, lang), "\n".join(lines), body
 
 
+# ---------------- Haftalık rapor ----------------
+REPORT_DAYS = 7   # raporun kapsadığı süre
+
+
+def report_data(db, account_id, now):
+    """Haftalık raporun içeriği: açık sorunlar, bu hafta hiç yedek almamış makineler ve iş iş özet
+    (bu haftaki başarılı ve başarısız çalışma sayısı, son başarılı yedek). Çalışmalar runs tablosundan (30 gün)."""
+    start = (now - timedelta(days=REPORT_DAYS)).isoformat(timespec="seconds")
+    machines = db.scalars(select(Machine).where(Machine.account_id == account_id).order_by(Machine.name)).all()
+    names = {m.id: m.name for m in machines}
+    jobs = db.scalars(select(Job).where(Job.machine_id.in_(list(names))).order_by(Job.id)).all()
+    rows, active = [], set()
+    for job in jobs:
+        runs = db.execute(select(Run.finished, Run.failed).where(Run.job_id == job.id)).all()
+        week = [run for run in runs if run.finished and run.finished >= start]
+        ok = sum(1 for run in week if not run.failed)
+        last = max((run.finished for run in runs if run.finished and not run.failed), default=None)
+        if week:
+            active.add(job.machine_id)
+        rows.append({"machine": names[job.machine_id], "source": job.source, "target": job.target,
+                     "type": job.target_type, "ok": ok, "failed": len(week) - ok, "last": last})
+    problems = []
+    for problem in db.scalars(select(Problem).where(Problem.machine_id.in_(list(names)))
+                              .order_by(Problem.opened_at)):
+        job = db.get(Job, problem.job_id) if problem.job_id else None
+        problems.append({"machine": names[problem.machine_id], "kind": problem.kind, "since": problem.opened_at,
+                         "job": job.source if job else None})
+    idle = [m.name for m in machines if m.id not in active]
+    return {"start": now - timedelta(days=REPORT_DAYS), "end": now, "rows": rows, "problems": problems, "idle": idle}
+
+
+def build_report(company, data, panel_url, lang):
+    """Haftalık raporun başlığı, düz metin ve HTML hâli (bildirimlerle aynı görünüm), hesabın dilinde"""
+    e = html.escape
+    day = text("report.day_format", lang=lang)
+    period = text("report.period", {"from": data["start"].strftime(day), "to": data["end"].strftime(day)}, lang)
+    title = text("report.title", lang=lang)
+    ok = sum(r["ok"] for r in data["rows"])
+    failed = sum(r["failed"] for r in data["rows"])
+    summary = text("report.summary", {"ok": ok, "failed": failed, "problems": len(data["problems"])}, lang)
+    when = lambda value: datetime.fromisoformat(value).strftime(text("mail.date_format", lang=lang))
+    problem_lines = ["%s: %s%s (%s)" % (p["machine"], text(mail_title_code(p["kind"]), lang=lang),
+                                         " – " + p["job"] if p["job"] else "",
+                                         text("report.since", {"date": when(p["since"])}, lang))
+                     for p in data["problems"]]
+    columns = [text("report.col_" + c, lang=lang) for c in ("machine", "job", "ok", "failed", "last")]
+    job_rows = [(r["machine"], "%s → %s" % (r["source"], localize({"target": r["target"], "type": r["type"]}, lang)),
+                 r["ok"], r["failed"], when(r["last"]) if r["last"] else text("report.none", lang=lang))
+                for r in data["rows"]]
+    footer = text("report.footer", lang=lang)
+
+    # Düz metin (e-posta dışındaki kanallar)
+    lines = [title, period, "", summary, "", text("report.problems", lang=lang) + ":"]
+    lines += ["- " + line for line in problem_lines] or [text("report.no_problems", lang=lang)]
+    if data["idle"]:
+        lines += ["", text("report.idle", lang=lang) + ": " + ", ".join(data["idle"])]
+    lines += ["", text("report.jobs", lang=lang) + ":"]
+    lines += ["- %s | %s | %s: %s, %s: %s | %s: %s" % (m, j, columns[2], o, columns[3], f, columns[4], l)
+              for m, j, o, f, l in job_rows] or [text("report.no_jobs", lang=lang)]
+    if panel_url:
+        lines += ["", text("mail.panel_text", {"url": panel_url}, lang)]
+    lines += ["", footer]
+
+    # HTML (e-posta): açık sorunlar en üstte, kırmızı
+    cell = 'style="padding:7px 9px;border-top:1px solid #e5e9ed;vertical-align:top;font-size:13px"'
+    head = 'style="padding:7px 9px;text-align:left;font-size:12px;color:#5a6875;font-weight:600"'
+    section = '<div style="font-weight:700;margin:20px 0 6px">%s</div>'
+    if problem_lines:
+        problems_html = ('<div style="border:1px solid #f1c2c2;background:#fdf2f2;border-radius:8px;padding:10px 14px;'
+                         'color:#9b1c1c">%s</div>' % "<br>".join(e(line) for line in problem_lines))
+    else:
+        problems_html = '<div style="color:#1f7a3a">%s</div>' % e(text("report.no_problems", lang=lang))
+    idle_html = (section % e(text("report.idle", lang=lang)) + '<div style="color:#9a5b00">%s</div>'
+                 % e(", ".join(data["idle"]))) if data["idle"] else ""
+    if job_rows:
+        table = ('<table style="border-collapse:collapse;width:100%%">'
+                 '<tr>%s</tr>%s</table>' % ("".join("<th %s>%s</th>" % (head, e(c)) for c in columns), "".join(
+                     "<tr><td %s>%s</td><td %s>%s</td><td %s>%s</td><td %s%s>%s</td><td %s>%s</td></tr>"
+                     % (cell, e(m), cell, e(j), cell, o, cell, ' bgcolor="#fdf2f2"' if f else "", f, cell, e(l))
+                     for m, j, o, f, l in job_rows)))
+    else:
+        table = '<div style="color:#5a6875">%s</div>' % e(text("report.no_jobs", lang=lang))
+    button = ('<a href="%s" style="display:inline-block;background:#0f6e78;color:#ffffff;padding:10px 18px;'
+              'border-radius:6px;font-weight:600;text-decoration:none;margin-top:18px">%s</a>'
+              % (e(panel_url), e(text("mail.panel_link", lang=lang)))) if panel_url else ""
+    body = (
+        '<div style="background:#eef1f4;padding:24px 12px;font-family:Segoe UI,Arial,sans-serif">'
+        '<div style="max-width:680px;margin:0 auto;background:#ffffff;border:1px solid #d6dce2;border-radius:10px;overflow:hidden">'
+        '<div style="background:%s;color:#ffffff;padding:18px 24px">'
+        '<div style="font-size:20px;font-weight:700">%s</div>'
+        '<div style="font-size:14px;opacity:.9;margin-top:4px">%s · %s</div></div>'
+        '<div style="padding:22px 24px;color:#16202a;font-size:15px;line-height:1.55">%s%s%s%s%s%s%s</div>'
+        '<div style="padding:14px 24px;font-size:12px;color:#5a6875;border-top:1px solid #e5e9ed;background:#fafbfc">'
+        '%s</div></div></div>'
+        % (MAIL_BLUE, e(title), e(company), e(period), e(summary), section % e(text("report.problems", lang=lang)),
+           problems_html, idle_html, section % e(text("report.jobs", lang=lang)), table, button, e(footer, quote=False)))
+    return text("report.subject", {"company": company}, lang), "\n".join(lines), body
+
+
+def report_due(settings, now):
+    # Haftalık rapor zamanı geldi mi: seçilen gün ve saatin en son geçen hâli, son gönderimden sonraysa
+    try:
+        hour, minute = (int(part) for part in settings["time"].split(":"))
+        weekday = settings["weekday"]
+    except (KeyError, ValueError, TypeError, AttributeError):
+        return False
+    scheduled = now.replace(hour=hour, minute=minute, second=0, microsecond=0) - timedelta(days=(now.weekday() - weekday) % 7)
+    if scheduled > now:
+        scheduled -= timedelta(days=7)
+    last = settings.get("last_sent")
+    return last is None or datetime.fromisoformat(last) < scheduled
+
+
+def check_reports():
+    """Dakikada bir: zamanı gelen haftalık raporları gönderir. Rapor her hafta gider (sorun olmasa da). Gönderilemezse
+    API'nin kendi log'una yazılır ve o hafta tekrar denenmez (makineye bağlı olmadığı için makine loglarına yazılmaz)."""
+    now = datetime.now()
+    with Session() as db, db.begin():
+        for rule in db.scalars(select(NotificationRule).where(NotificationRule.kind == "weekly_report")):
+            if not rule.channel_ids or not report_due(rule.settings or {}, now):
+                continue
+            rule.settings = dict(rule.settings, last_sent=now.isoformat(timespec="seconds"))
+            settings = notification_settings()
+            if settings is None:
+                log.warning("Haftalık rapor gönderilemedi (hesap %s): bildirim sistemi ayarlı değil", rule.account_id)
+                continue
+            account = db.get(Account, rule.account_id)
+            title, plain, body = build_report(account.company or account.username, report_data(db, rule.account_id, now),
+                                              settings.get("panel_url"), account_language(db, rule.account_id))
+            message = {"owner": notification_owner(rule.account_id), "channel_ids": list(rule.channel_ids),
+                       "title": title, "text": plain, "html": body,
+                       "reference": "report-%d:weekly_report" % rule.account_id,
+                       "callback_url": settings.get("callback_url")}
+            try:
+                response = notification_request(settings, "POST", "/messages", json=message)
+                if response.status_code != 202:
+                    log.warning("Haftalık rapor kabul edilmedi (hesap %s): HTTP %s", rule.account_id, response.status_code)
+            except requests.RequestException as error:
+                log.warning("Haftalık rapor gönderilemedi (hesap %s): %s", rule.account_id, error)
+
+
 def notification_settings():
     # notification.json: her seferinde okunur (değişince API'yi yeniden başlatmak gerekmesin). Okunamazsa None.
     try:
@@ -1773,19 +1914,30 @@ def notification_failed_log(machine_id, account_id, kind, error, db=None):
         own_db.add(entry)
 
 
-def job_channel_ids(db, machine_id, job_id):
-    # Bildirimin gideceği kanallar. job_id varsa o işin kanalları, 0 ise makinenin bütün işlerinin kanalları
+def rule_channel_ids(db, account_id, kind):
+    # Hesabın bir bildirim kuralının (general, weekly_report) kanalları
+    rule = db.get(NotificationRule, (account_id, kind))
+    return list(rule.channel_ids or []) if rule is not None else []
+
+
+def job_channel_ids(db, account_id, machine_id, job_id):
+    # Bildirimin gideceği kanallar:
+    # - iş bildirimi (job_id): işin kendi kanalları; iş için kanal seçilmemişse hesabın genel kanalları
+    # - makine olayı (job_id 0): hesabın genel kanalları; genel kanal seçilmemişse makinenin işlerinin kanalları
+    #   (genel kanallardan önceki davranış: bu ayar yapılmamış hesaplarda makine olayları kaybolmasın)
+    general = rule_channel_ids(db, account_id, "general")
     if job_id:
-        return list(db.scalars(select(JobChannel.channel_id).where(JobChannel.job_id == job_id)))
-    return list(db.scalars(select(JobChannel.channel_id).distinct().join(Job, Job.id == JobChannel.job_id)
-                           .where(Job.machine_id == machine_id)))
+        own = list(db.scalars(select(JobChannel.channel_id).where(JobChannel.job_id == job_id)))
+        return own or general
+    return general or list(db.scalars(select(JobChannel.channel_id).distinct().join(Job, Job.id == JobChannel.job_id)
+                                      .where(Job.machine_id == machine_id)))
 
 
 def notify(db, account_id, machine_id, machine_name, kind, details=(), job_id=0, params=None):
-    # Bildirim sistemine mesaj: işin (job_id) ya da makinenin bütün işlerinin kanallarına. Kanal yoksa gönderilmez.
-    # İstek arka planda gönderilir: API'nin cevabı bildirim sistemini beklemesin.
+    # Bildirim sistemine mesaj: işin (job_id) ya da makine olayının kanallarına (job_channel_ids). Kanal yoksa
+    # gönderilmez. İstek arka planda gönderilir: API'nin cevabı bildirim sistemini beklemesin.
     # Bildirim sistemi kabul etmezse ya da ulaşılamazsa makinenin loglarına yazılır, bildirim tekrar denenmez.
-    channel_ids = job_channel_ids(db, machine_id, job_id)
+    channel_ids = job_channel_ids(db, account_id, machine_id, job_id)
     if not channel_ids:
         return
     settings = notification_settings()
@@ -2004,6 +2156,10 @@ def offline_loop():
             remove_expired()
         except Exception:
             log.exception("Süresi dolan oturumlar silinemedi")
+        try:
+            check_reports()
+        except Exception:
+            log.exception("Haftalık rapor kontrolü başarısız")
 
 
 # ---------------- Genel bakış ----------------
@@ -2157,7 +2313,62 @@ def delete_notification_channel(channel_id: str, account_id: int = Depends(requi
         db.execute(delete(JobChannel).where(
             JobChannel.channel_id == channel_id,
             JobChannel.job_id.in_(select(Job.id).where(Job.machine_id.in_(own_machines(account_id))))))
+        # Genel bildirim kurallarından da çıkar
+        for rule in db.scalars(select(NotificationRule).where(NotificationRule.account_id == account_id)):
+            if channel_id in (rule.channel_ids or []):
+                rule.channel_ids = [c for c in rule.channel_ids if c != channel_id]
     return result
+
+
+# ---------------- Bildirim kuralları (Ayarlar > Notifications) ----------------
+# general: makine olayları ve kendi kanalı seçilmemiş işler; weekly_report: haftalık rapor (gün, saat, kanallar)
+RULE_KINDS = ("general", "weekly_report")
+REPORT_TIME = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")   # "09:00"
+
+
+@app.get("/notification/rules")
+def get_notification_rules(account_id: int = Depends(require_login)):
+    # Panel: {"general": {"channel_ids"}, "weekly_report": {"channel_ids", "weekday", "time"}}
+    # (raporun ne zaman gönderildiği panele gitmez)
+    with Session() as db:
+        rules = {rule.kind: rule for rule in db.scalars(select(NotificationRule)
+                                                        .where(NotificationRule.account_id == account_id))}
+    answer = {}
+    for kind in RULE_KINDS:
+        rule = rules.get(kind)
+        settings = dict(rule.settings or {}) if rule else {}
+        settings.pop("last_sent", None)
+        answer[kind] = dict(settings, channel_ids=list(rule.channel_ids or []) if rule else [])
+    answer["weekly_report"].setdefault("weekday", 0)
+    answer["weekly_report"].setdefault("time", "09:00")
+    return answer
+
+
+@app.put("/notification/rules/{kind}")
+def put_notification_rule(kind: str, body: dict = Body(), account_id: int = Depends(require_login)):
+    # Panel: Body {"channel_ids"} (weekly_report'ta ayrıca "weekday" 0-6, "time" "SS:DD").
+    # Haftalık raporda kayıt anı "son gönderim" sayılır: ayarlanan saat bugün geçmişse ilk rapor gelecek hafta gider.
+    if kind not in RULE_KINDS:
+        raise HTTPException(404, "rule_not_found")
+    channel_ids = body.get("channel_ids")
+    if (not isinstance(channel_ids, list) or len(channel_ids) > 100
+            or not all(isinstance(c, str) and 0 < len(c) <= 200 for c in channel_ids)):
+        raise HTTPException(400, "bad_channels")
+    settings = None
+    if kind == "weekly_report":
+        weekday, at = body.get("weekday"), body.get("time")
+        if (not isinstance(weekday, int) or isinstance(weekday, bool) or not 0 <= weekday <= 6
+                or not isinstance(at, str) or not REPORT_TIME.match(at)):
+            raise HTTPException(400, "bad_report_time")
+        settings = {"weekday": weekday, "time": at, "last_sent": datetime.now().isoformat(timespec="seconds")}
+    with Session() as db, db.begin():
+        rule = db.get(NotificationRule, (account_id, kind))
+        if rule is None:
+            rule = NotificationRule(account_id=account_id, kind=kind)
+            db.add(rule)
+        rule.channel_ids = list(dict.fromkeys(channel_ids))
+        rule.settings = settings
+    return {"saved": True}
 
 
 @app.post("/notification/callback")
