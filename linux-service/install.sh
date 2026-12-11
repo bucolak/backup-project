@@ -127,7 +127,10 @@ main() {
     PACKAGE=$(mktemp)
     curl -fsSL "$API_URL/downloads/superbackup-linux.tar.gz" -o "$PACKAGE" \
         || { rm -f "$PACKAGE"; fail "could not download the service from $API_URL"; }
-    if tar -tzf "$PACKAGE" | grep -qx '\(\./\)\?service\.py'; then
+    # Önce listenin tamamı alınır: "tar | grep -q" olsaydı grep bulunca erken çıkar, tar yarıda kesilir ve pipefail
+    # yüzünden sonuç "yok" sayılırdı (Python paketi derlenmiş sanılırdı)
+    FILES=$(tar -tzf "$PACKAGE")
+    if echo "$FILES" | grep -x '\(\./\)\?service\.py' >/dev/null; then
         PYTHON_PACKAGE=1
         command -v python3 >/dev/null || { rm -f "$PACKAGE"; fail "python3 not found (Debian/Ubuntu: sudo apt install python3)"; }
     else
@@ -143,7 +146,7 @@ main() {
     if [ "$PYTHON_PACKAGE" = 1 ]; then KEEP_VENV=venv; else KEEP_VENV=.; fi
     find "$INSTALL_DIR" -mindepth 1 -maxdepth 1 ! -name '*.json' ! -name '*.json.old' ! -name 'logs' \
         ! -name 'update.flag' ! -name "$KEEP_VENV" -exec rm -rf {} +
-    tar -xzf "$PACKAGE" -C "$INSTALL_DIR"
+    tar -xzf "$PACKAGE" -C "$INSTALL_DIR" --no-same-owner   # dosyalar root'un olsun (sunucudaki sahibi değil)
     rm -f "$PACKAGE"
     printf '{\n  "api_url": "%s"\n}\n' "$API_URL" > "$INSTALL_DIR/server.json"
 
