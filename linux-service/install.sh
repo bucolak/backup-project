@@ -16,8 +16,18 @@ set -euo pipefail
 
 fail() { echo "Error: $*" >&2; exit 1; }
 
-# machine.json'dan bir alan (id / secret): Python gerekmesin diye sed ile
-machine_field() { sed -n 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$2" | head -n 1; }
+# machine.json'dan bir alan (id / secret). Dosya şifreli: servisin kendisi okur (derlenmiş program ya da venv'deki
+# Python). Eski sürümde (şifresiz dosya, --machine-field yok) dosyadan sed ile okunur.
+machine_field() {
+    local value=""
+    if [ -x "$INSTALL_DIR/superbackup-service" ]; then
+        value=$("$INSTALL_DIR/superbackup-service" --machine-field "$1" 2>/dev/null) || value=""
+    elif [ -x "$INSTALL_DIR/venv/bin/python" ]; then
+        value=$(cd "$INSTALL_DIR" && "$INSTALL_DIR/venv/bin/python" "$INSTALL_DIR/service.py" --machine-field "$1" 2>/dev/null) || value=""
+    fi
+    [ -n "$value" ] || value=$(sed -n 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$2" | head -n 1)
+    echo "$value"
+}
 
 uninstall() {
     # Makine hesaba eklenmişse kaldırma kodu gerekir: önce kod sunucuda doğrulanır, sonra sunucuya haber verilir
@@ -53,7 +63,7 @@ uninstall() {
     systemctl disable "$SERVICE" >/dev/null 2>&1 || true
     rm -f "/etc/systemd/system/$SERVICE.service"
     systemctl daemon-reload
-    rm -rf "$INSTALL_DIR"
+    rm -rf "$INSTALL_DIR" /etc/superbackup   # program, kimlik, ayarlar ve şifreleme anahtarı
     echo "Uninstalled: the service and $INSTALL_DIR were removed."
 }
 

@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import importlib
 import json
@@ -26,6 +27,8 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 import signal
 
+from cryptography.fernet import Fernet
+
 # Derlenmiş mi: Nuitka derlediği koda __compiled__ koyar (kurulumda servis derlenmiş program: build.sh).
 # Derlenmişte programın klasörü çalışan dosyanın klasörü (/opt/superbackup); geliştirirken service.py'nin klasörü.
 INSTALLED = "__compiled__" in globals()
@@ -40,6 +43,117 @@ ENROLL_PATH = os.path.join(BASE_DIR, "enroll.json")   # kurulumun yazdığı kur
 # Derlenmişte targets programın içinde; klasöre bakılmaz (oraya konan .py dosyası da yüklenmez).
 if not INSTALLED:
     sys.path.insert(0, BASE_DIR)
+# ---------------- Şifreleme (Windows'taki DPAPI'nin karşılığı) ----------------
+# Kurulum klasöründeki bütün .json dosyaları (kimlik, ayarlar, durum, geçmiş) ve loglar şifreli yazılır.
+# Anahtar ayrı bir klasörde (/etc/superbackup) durur; kurulum klasörü başka yere kopyalansa da açılmaz:
+# - systemd-creds varsa (systemd 250+: Ubuntu 24.04, Debian 12, RHEL 9 ...) anahtar onunla şifreli saklanır;
+#   bilgisayarda güvenlik çipi (TPM) varsa ona bağlanır, anahtar dosyası başka bilgisayarda çözülemez.
+# - yoksa (Ubuntu 22.04 gibi eski sistemler) anahtar sadece root'un okuyabildiği bir dosyada durur.
+# Servis root olarak çalışır; geliştirirken (normal kullanıcıyla python service.py) şifreleme yok.
+KEY_DIR = "/etc/superbackup"
+KEY_CRED = os.path.join(KEY_DIR, "data.key.cred")   # systemd-creds ile şifrelenmiş anahtar
+KEY_FILE = os.path.join(KEY_DIR, "data.key")        # yedek yol: root'a özel anahtar dosyası
+KEY_NAME = "superbackup"                            # systemd-creds'te anahtarın adı (çözerken de aynısı istenir)
+ENCRYPTED_MARK = b"SUPERBACKUP-ENC-1\n"             # şifreli dosyanın başı: şifresiz dosyadan ayırmak için
+ENCRYPT = os.geteuid() == 0
+_cipher = None
+
+
+def run_creds(args, data=None):
+    """systemd-creds'i çalıştırır, çıktısını döndürür (hata olursa OSError)"""
+    result = subprocess.run(["systemd-creds"] + args, input=data, capture_output=True, timeout=30)
+    if result.returncode != 0:
+        raise OSError(result.stderr.decode("utf-8", "replace").strip() or "systemd-creds failed")
+    return result.stdout
+
+
+def data_key():
+    """Şifreleme anahtarı: varsa okunur, yoksa (ilk açılış) oluşturulup saklanır"""
+    if os.path.exists(KEY_CRED):
+        return run_creds(["decrypt", "--name=" + KEY_NAME, KEY_CRED, "-"]).strip()
+    if os.path.exists(KEY_FILE):
+        with open(KEY_FILE, "rb") as f:
+            return f.read().strip()
+    key = Fernet.generate_key()
+    os.makedirs(KEY_DIR, exist_ok=True)
+    os.chmod(KEY_DIR, 0o700)   # sadece root
+    if shutil.which("systemd-creds"):
+        try:
+            run_creds(["encrypt", "--name=" + KEY_NAME, "-", KEY_CRED], key)
+            os.chmod(KEY_CRED, 0o600)
+            if run_creds(["decrypt", "--name=" + KEY_NAME, KEY_CRED, "-"]).strip() == key:
+                return key
+        except (OSError, subprocess.SubprocessError):
+            pass
+        try:
+            os.remove(KEY_CRED)   # çalışmadı (örneğin kapsayıcı içinde): yedek yola geç
+        except OSError:
+            pass
+    descriptor = os.open(KEY_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "wb") as f:
+        f.write(key)
+    return key
+
+
+def cipher():
+    global _cipher
+    if _cipher is None:
+        _cipher = Fernet(data_key())
+    return _cipher
+
+
+def encrypt(data):
+    if not ENCRYPT:
+        return data
+    return ENCRYPTED_MARK + cipher().encrypt(data)
+
+
+def decrypt(raw):
+    """Şifresiz dosya da okunur (kurulumun bıraktığı ya da eski sürümden kalan); servis açılırken seal_files()
+    onları şifreler."""
+    if raw.startswith(ENCRYPTED_MARK):
+        return cipher().decrypt(raw[len(ENCRYPTED_MARK):])
+    return raw
+
+
+def read_json(path):
+    with open(path, "rb") as f:
+        return json.loads(decrypt(f.read()).decode("utf-8-sig"))
+
+
+def write_json(path, data):
+    """Şifreleyip önce geçici dosyaya yazar, sonra tek adımda yerine koyar; yarım dosya oluşmaz."""
+    temp_path = path + ".tmp"
+    with open(temp_path, "wb") as f:
+        f.write(encrypt(json.dumps(data, ensure_ascii=False, indent=4).encode("utf-8")))
+    os.replace(temp_path, path)
+
+
+def encrypt_line(text):
+    """Log dosyasının bir satırı: şifreli hali tek satır olsun diye base64'e çevrilir."""
+    if not ENCRYPT:
+        return text
+    return base64.b64encode(encrypt(text.encode("utf-8"))).decode("ascii")
+
+
+def seal_files():
+    """Kurulum klasöründe şifresiz kalmış .json dosyalarını (kurulumun bıraktığı, eski sürümden kalanlar) şifreler.
+    Servis her açılışta çağırır."""
+    if not ENCRYPT:
+        return
+    for name in os.listdir(BASE_DIR):
+        path = os.path.join(BASE_DIR, name)
+        if not name.endswith(".json") or not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "rb") as f:
+                raw = f.read()
+            if not raw.startswith(ENCRYPTED_MARK):
+                write_json(path, json.loads(raw.decode("utf-8-sig")))
+        except (OSError, ValueError) as error:
+            log.error("log.encrypt_failed", path=path, error=error_info(error))
+
+
 STATE_PATH = os.path.join(BASE_DIR, "state.json")
 STATUS_PATH = os.path.join(BASE_DIR, "status.json")
 HISTORY_PATH = os.path.join(BASE_DIR, "history.json")
@@ -50,8 +164,7 @@ DEFAULT_RETRY = {"count": 3, "delay": 60}   # 3 kez, 60 saniye arayla
 ACCESS_RECHECK = 60   # kaynak/hedef izin sorunu varsa kaç saniyede bir tekrar bakılacak
 # API'nin adresi servis klasöründeki server.json'da: {"api_url": "https://..."} (servis açılırken bir kez okunur)
 SERVER_PATH = os.path.join(BASE_DIR, "server.json")
-with open(SERVER_PATH, encoding="utf-8") as _f:
-    API_URL = json.load(_f)["api_url"]
+API_URL = read_json(SERVER_PATH)["api_url"]
 API_CHECK_SECONDS = 30                    # API'ye kaç saniyede bir sorulacak
 STATUS_REPORT_SECONDS = 5                 # durum (sonuçlar ve ilerleme) ve yeni loglar API'ye kaç saniyede bir gönderilecek
 PENDING_LOGS_MAX = 5000                   # API'ye gönderilmeyi bekleyen en fazla log satırı
@@ -156,7 +269,7 @@ class DailyJsonHandler(logging.Handler):
             day = datetime.fromtimestamp(record.created).date().isoformat()
             if day != self.day:
                 self._open(day)   # gün değişti: yeni dosyaya geç
-            self.stream.write(self.format(record) + "\n")
+            self.stream.write(encrypt_line(self.format(record)) + "\n")   # her satır ayrı şifreli
             self.stream.flush()
         except Exception:
             self.handleError(record)
@@ -315,8 +428,7 @@ def register_machine():
     global machine, register_error
     if os.path.exists(MACHINE_PATH):
         try:
-            with open(MACHINE_PATH, encoding="utf-8") as f:
-                machine = json.load(f)
+            machine = read_json(MACHINE_PATH)
         except (OSError, ValueError) as error:
             if not register_error:
                 log.error("log.machine_file_unreadable", error=error_info(error))
@@ -324,8 +436,7 @@ def register_machine():
         return
 
     try:
-        with open(ENROLL_PATH, encoding="utf-8") as f:
-            code = json.load(f)["code"]
+        code = read_json(ENROLL_PATH)["code"]
     except (OSError, ValueError, KeyError):
         if not register_error:
             log.error("log.enroll_missing")   # kurulum kodu yok: kurulum yeniden çalıştırılmalı
@@ -400,20 +511,11 @@ def sync_from_api():
 
 
 def read_config():
-    with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-        return json.load(f)
+    return read_json(CONFIG_PATH)
 
 
 def now_text():
     return datetime.now().isoformat(timespec="seconds")
-
-
-def write_json(path, data):
-    """Önce geçici dosyaya yazar, sonra tek adımda yerine koyar; yarım dosya oluşmaz."""
-    temp_path = path + ".tmp"
-    with open(temp_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=4)
-    os.replace(temp_path, path)
 
 
 def state_key(key):
@@ -424,8 +526,7 @@ def state_key(key):
 def load_state():
     """Servis açılırken son çalışma zamanlarını ve bekleyen yeniden denemeleri state.json'dan okur."""
     try:
-        with open(STATE_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        data = read_json(STATE_PATH)
     except FileNotFoundError:
         return
     except (OSError, ValueError) as error:
@@ -967,7 +1068,8 @@ def start_self_removal(log_code="log.removal_started"):
         return   # geliştirirken (python service.py) kaldırılacak bir kurulum yok
     tell_removed()
     script = ("systemctl stop {s}; systemctl disable {s}; rm -f /etc/systemd/system/{s}.service; "
-              "systemctl daemon-reload; rm -rf {d}").format(s=SERVICE_NAME, d=shlex.quote(INSTALL_DIR))
+              "systemctl daemon-reload; rm -rf {d} {k}").format(s=SERVICE_NAME, d=shlex.quote(INSTALL_DIR),
+                                                                 k=shlex.quote(KEY_DIR))
     try:
         subprocess.Popen(["systemd-run", "--unit", SERVICE_NAME + "-remove", "--collect", "--quiet",
                           "/bin/sh", "-c", script], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -1557,8 +1659,7 @@ def report_status(data):
 
 def load_history():
     try:
-        with open(HISTORY_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        data = read_json(HISTORY_PATH)
     except FileNotFoundError:
         return
     except (OSError, ValueError) as error:
@@ -1618,6 +1719,7 @@ def run():
         pass
     reload_config()   # önce ayarları oku: loglar doğru klasöre gitsin
     log.info("log.service_started")
+    seal_files()      # şifresiz kalmış dosyalar (kurulumun yazdığı server.json, enroll.json; eski sürümden kalanlar)
     check_previous_run()   # önceki çalışma düzgün bitti mi (zorla öldürme, çökme, elektrik kesintisi)?
     load_state()
     load_history()
@@ -1767,6 +1869,13 @@ def run():
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--machine-field":
+        # install.sh (kaldırma) makinenin kimliğini şifreli machine.json'dan bununla okur: --machine-field id|secret
+        try:
+            print(read_json(MACHINE_PATH).get(sys.argv[2], ""))
+        except (OSError, ValueError):
+            sys.exit(1)
+        sys.exit(0)
     signal.signal(signal.SIGTERM, handle_stop)
     signal.signal(signal.SIGINT, handle_stop)
     run()
