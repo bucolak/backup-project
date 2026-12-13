@@ -46,7 +46,140 @@ function applyTexts() {
   document.querySelectorAll("[data-t-aria-label]").forEach((el) => { el.setAttribute("aria-label", t(el.dataset.tAriaLabel)); });
   document.querySelectorAll("[data-t-title]").forEach((el) => { el.title = t(el.dataset.tTitle); });
   document.querySelectorAll("[data-t-tip]").forEach((el) => { el.dataset.tip = t(el.dataset.tTip); });
+  setSideCollapsed(sideCollapsed());   // menü düğmesinin yazısı da dile göre
 }
+
+// ---- Sol menü: daraltılabilir (sadece ikonlar görünür). Tercih bu tarayıcıda hatırlanır. ----
+function sideCollapsed() {
+  try { return localStorage.getItem("sideCollapsed") === "1"; } catch (e) { return false; }
+}
+function setSideCollapsed(collapsed) {
+  document.getElementById("app").classList.toggle("collapsed", collapsed);
+  const toggle = document.getElementById("side-toggle");
+  toggle.setAttribute("aria-expanded", String(!collapsed));
+  toggle.setAttribute("aria-label", t(collapsed ? "app.menu_expand" : "app.menu_collapse"));
+  toggle.title = toggle.getAttribute("aria-label");
+  // Daraltılmışken yazılar gizli: üzerine gelince ad görünsün
+  document.querySelectorAll(".side .tab, #logout-btn").forEach((b) => {
+    b.title = collapsed ? b.querySelector("[data-t]").textContent : "";
+  });
+  try { localStorage.setItem("sideCollapsed", collapsed ? "1" : "0"); } catch (e) { /* hatırlanamaz, sorun değil */ }
+}
+document.getElementById("side-toggle").addEventListener("click", () =>
+  setSideCollapsed(!document.getElementById("app").classList.contains("collapsed")));
+
+// ---- Açılır seçim kutuları (filtreler): gerçek <select> gizli durur, değeri ve "change" olayı onda kalır ----
+// Üstte seçili seçeneğin yazısı, tıklayınca altta açılan liste. Seçenekler değişince (dil, makine listesi) kendini yeniler.
+const dropdowns = [];
+function makeDropdown(select, iconHtml = "") {
+  const box = document.createElement("div");
+  box.className = "dd";
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "dd-btn";
+  button.setAttribute("aria-haspopup", "listbox");
+  button.setAttribute("aria-expanded", "false");
+  const menu = document.createElement("ul");
+  menu.className = "dd-menu";
+  menu.setAttribute("role", "listbox");
+  menu.hidden = true;
+  select.before(box);
+  box.append(select, button, menu);
+  select.classList.add("dd-native");
+  select.tabIndex = -1;
+  // Etiket: <label for> varsa o, yoksa select'in aria-label'ı
+  const label = select.id && document.querySelector(`label[for="${select.id}"]`);
+  if (label) { label.id = label.id || select.id + "-label"; button.setAttribute("aria-labelledby", label.id + " " + select.id + "-dd"); }
+  button.id = select.id + "-dd";
+
+  const sync = () => {
+    const option = select.options[select.selectedIndex];
+    button.innerHTML = `${iconHtml}<span class="dd-val">${esc(option ? option.textContent : "")}</span>
+      <svg class="dd-chev" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+    if (!label && select.getAttribute("aria-label")) button.setAttribute("aria-label", select.getAttribute("aria-label") + ": " + (option ? option.textContent : ""));
+  };
+  const close = (focus) => {
+    menu.hidden = true;
+    button.setAttribute("aria-expanded", "false");
+    if (focus) button.focus();
+  };
+  const open = () => {
+    dropdowns.forEach((d) => d !== api && d.close());
+    menu.innerHTML = [...select.options].map((o, i) => `<li role="option" tabindex="-1" data-i="${i}"
+      aria-selected="${i === select.selectedIndex}">${esc(o.textContent)}</li>`).join("");
+    menu.hidden = false;
+    button.setAttribute("aria-expanded", "true");
+    (menu.querySelector('[aria-selected="true"]') || menu.firstElementChild).focus();
+  };
+  const choose = (i) => {
+    if (select.selectedIndex !== i) {
+      select.selectedIndex = i;
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    sync();
+    close(true);
+  };
+  button.addEventListener("click", () => (menu.hidden ? open() : close(false)));
+  button.addEventListener("keydown", (e) => { if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); open(); } });
+  menu.addEventListener("click", (e) => { const li = e.target.closest("li"); if (li) choose(Number(li.dataset.i)); });
+  menu.addEventListener("keydown", (e) => {
+    const items = [...menu.children];
+    const at = items.indexOf(document.activeElement);
+    if (e.key === "ArrowDown") { e.preventDefault(); (items[at + 1] || items[at]).focus(); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); (items[at - 1] || items[at]).focus(); }
+    else if (e.key === "Enter" || e.key === " ") { e.preventDefault(); if (at >= 0) choose(at); }
+    else if (e.key === "Escape" || e.key === "Tab") { e.preventDefault(); close(true); }
+  });
+  select.addEventListener("change", sync);
+  new MutationObserver(sync).observe(select, { childList: true, subtree: true, characterData: true });
+  const api = { box, close: () => close(false), sync };
+  dropdowns.push(api);
+  sync();
+  return api;
+}
+// Dışarı tıklanınca açık liste kapanır
+document.addEventListener("click", (e) => dropdowns.forEach((d) => { if (!d.box.contains(e.target)) d.close(); }));
+// Kod değeri doğrudan değiştirdiğinde (select.value = ...) yazılar güncellensin
+const syncDropdowns = () => dropdowns.forEach((d) => d.sync());
+
+// ---- Bilgi işareti (!) açıklaması: üzerine gelince kısa bir beklemeyle yumuşakça belirir, ekrandan taşmaz ----
+const tipBox = document.createElement("div");
+tipBox.className = "tipbox";
+tipBox.setAttribute("role", "tooltip");
+tipBox.id = "tipbox";
+document.body.append(tipBox);
+let tipTimer = null, tipFor = null;
+function showTip(el) {
+  clearTimeout(tipTimer);
+  tipTimer = setTimeout(() => {
+    tipFor = el;
+    tipBox.textContent = el.dataset.tip;
+    tipBox.classList.remove("show");
+    tipBox.style.left = "0px"; tipBox.style.top = "0px";
+    tipBox.style.display = "block";
+    const r = el.getBoundingClientRect(), w = tipBox.offsetWidth, h = tipBox.offsetHeight, gap = 8;
+    let top = r.top - h - gap;
+    if (top < 8) top = r.bottom + gap;                     // üstte yer yoksa altta
+    let left = r.left + r.width / 2 - w / 2;
+    left = Math.max(8, Math.min(left, window.innerWidth - w - 8));   // sağdan/soldan taşmasın
+    tipBox.style.left = left + "px"; tipBox.style.top = top + "px";
+    el.setAttribute("aria-describedby", "tipbox");
+    requestAnimationFrame(() => tipBox.classList.add("show"));
+  }, 250);
+}
+function hideTip() {
+  clearTimeout(tipTimer);
+  tipBox.classList.remove("show");
+  if (tipFor) tipFor.removeAttribute("aria-describedby");
+  tipFor = null;
+}
+document.addEventListener("mouseover", (e) => { const el = e.target.closest(".tip"); if (el && el !== tipFor) showTip(el); });
+document.addEventListener("mouseout", (e) => { const el = e.target.closest(".tip"); if (el && !el.contains(e.relatedTarget)) hideTip(); });
+document.addEventListener("focusin", (e) => { if (e.target.classList && e.target.classList.contains("tip")) showTip(e.target); });
+document.addEventListener("focusout", (e) => { if (e.target.classList && e.target.classList.contains("tip")) hideTip(); });
+document.addEventListener("click", (e) => { if (e.target.closest(".tip")) showTip(e.target.closest(".tip")); });   // dokunmatik
+document.addEventListener("scroll", hideTip, true);
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") hideTip(); });
 
 const $ = (id) => document.getElementById(id);
 const form = $("job-form");
@@ -161,40 +294,8 @@ function typeLabel(type) {
   return targetText(type, "label") || type;
 }
 
-
 function timeText(iso) {
   return iso ? iso.replace("T", " ") : "—";
-}
-
-// Bir işin durumunu (son sonuç, ilerleme) gösteren HTML
-function statusHtml(j) {
-  const row = statuses[j.machine_id];
-  const s = row && row.status.jobs.find((x) => x.id === j.id);   // servis durumu işin numarasıyla bildirir
-  if (!s) return `<div class="job-status">${esc(t("status.none"))}</div>`;
-
-  const problem = s.state === "waiting_access" || s.state === "waiting_retry";
-  let html = `<div class="line"><span class="state ${s.state === "running" ? "running" : problem ? "problem" : ""}">${esc(t("state." + s.state))}</span>`;
-  if (s.state === "running") html += `<span>${esc(t("status.progress", { done: s.total - s.pending, total: s.total }))}</span>`;
-  html += `<span>${esc(t("status.last_run", { time: timeText(s.last_run) }))}</span>`;
-  html += `<span>${esc(t("status.next_run", { time: nextRunText(j.schedule, s.last_run) }))}</span>`;
-  if (s.last_result) {
-    html += s.last_result.failed === 0
-      ? `<span class="ok">${esc(t("status.result_ok", { files: s.last_result.files }))}</span>`
-      : `<span class="bad">${esc(t("status.result_failed", { files: s.last_result.files, failed: s.last_result.failed }))}</span>`;
-  }
-  html += `</div>`;
-  if (s.last_error) html += `<div class="bad">${esc(errorText(s.last_error))}</div>`;
-
-  // Şu an kopyalanan / yüklenen dosyalar ve yüzdeleri
-  row.status.active
-    .filter((a) => a.job_source === j.source && a.job_target === j.target)
-    .forEach((a) => {
-      const pct = a.size ? Math.min(100, Math.floor(a.copied * 100 / a.size)) : 0;
-      html += `<div class="file"><span class="name">${esc(a.source)}</span>
-        <span class="bar"><i style="width:${pct}%"></i></span><span class="pct">${esc(t("status.percent", { pct }))}</span></div>`;
-    });
-
-  return `<div class="job-status">${html}</div>`;
 }
 
 // ---- Loglar sekmesi ----
@@ -1248,7 +1349,36 @@ function jobChannelsText(j) {
   return general.length ? t("jobs.general_channels", { names: general.join(", ") }) : t("jobs.no_channels");
 }
 
+// İş satırındaki küçük ikonlar
+const JOB_ICONS = {
+  folder: '<path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h4l2 2h9A1.5 1.5 0 0 1 21 8.5v9a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>',
+  disk: '<rect x="3" y="6" width="18" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="16.5" cy="12" r="1.3" fill="currentColor"/>',
+  cloud: '<path d="M7 18a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 9.5a4.25 4.25 0 0 1-.5 8.5z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>',
+  cal: '<rect x="3.5" y="4.5" width="17" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M3.5 9.5h17M8 2.5v4M16 2.5v4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>',
+  cycle: '<path d="M20 12a8 8 0 0 1-14.3 4.9M4 12a8 8 0 0 1 14.3-4.9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M18.5 3v4.5H14M5.5 21v-4.5H10" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>',
+  stack: '<path d="m12 3 9 5-9 5-9-5zM3 12.5l9 5 9-5M3 16.5l9 5 9-5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>',
+  bell: '<path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15zM10 20.5h4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>',
+  edit: '<path d="M4 20h4L19 9l-4-4L4 16z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>',
+  restore: '<path d="M4 12a8 8 0 1 0 2.3-5.6M4 4v4.5h4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>',
+};
+const jicon = (name) => `<svg class="ji" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">${JOB_ICONS[name]}</svg>`;
+
+// İşin durumu (rozet): sürüyor / sorun / son sonuç başarılı ya da hatalı / bekliyor
+function jobBadge(j, s) {
+  if (!s) return `<span class="pill">${esc(t("status.none"))}</span>`;
+  if (s.state === "running") return `<span class="pill run">${esc(t("state.running"))}</span>`;
+  if (s.state === "waiting_access" || s.state === "waiting_retry") return `<span class="pill bad">${esc(t("state." + s.state))}</span>`;
+  if (s.last_result) return s.last_result.failed === 0
+    ? `<span class="pill ok" title="${esc(t("status.result_ok", { files: s.last_result.files }))}">${esc(capitalize(t("overview.legend_ok")))}</span>`
+    : `<span class="pill bad" title="${esc(t("status.result_failed", { files: s.last_result.files, failed: s.last_result.failed }))}">${esc(capitalize(t("overview.legend_failed")))}</span>`;
+  return `<span class="pill">${esc(t("state." + s.state))}</span>`;
+}
+
+// Kapalı (daraltılmış) makine grupları
+const closedGroups = new Set();
+
 function render() {
+  syncDropdowns();
   const machineFilter = $("job-machine").value;
   const stateFilter = $("job-state").value;
   const search = $("job-search").value.trim().toLocaleLowerCase();
@@ -1266,29 +1396,71 @@ function render() {
     $("list").innerHTML = `<div class="box empty">${esc(t("jobs.no_match"))}</div>`;
     return;
   }
-  // Makineye göre gruplar, makine adına göre sıralı
+  // Makineye göre gruplar, makine adına göre sıralı. Başlığa tıklayınca grup kapanır/açılır.
   const ids = [...new Set(shown.map(({ j }) => j.machine_id))].sort((a, b) => machineName(a).localeCompare(machineName(b)));
   $("list").innerHTML = ids.map((id) => {
     const st = machineState(id);
     const items = shown.filter(({ j }) => j.machine_id === id);
-    return `<section class="box list">
-      <div class="group-head"><span class="dot ${st.online ? "" : "off"}"></span><b>${esc(machineName(id))}</b>
-        <span class="muted">${esc([st.online ? t("machines.online") : offlineWord(st), t("jobs.count", { n: jobs.filter((j) => j.machine_id === id).length })].join(" · "))}</span></div>
-      ${items.map(({ j, i }) => `
+    const open = !closedGroups.has(id);
+    const stateText = st.online ? t("machines.online") : offlineWord(st);
+    return `<section class="box list jgroup">
+      <button class="group-head" type="button" data-group="${esc(id)}" aria-expanded="${open}">
+        <span class="dot ${st.online ? "" : "off"}"></span><b>${esc(machineName(id))}</b>
+        <span class="pill ${st.online ? "ok" : ""}">${esc(capitalize(stateText))}</span>
+        <span class="gcount">${esc(countText("overview.sum_jobs", jobs.filter((j) => j.machine_id === id).length))}</span>
+        <svg class="chev" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <div class="jrows" ${open ? "" : "hidden"}>
+      ${items.map(({ j, i }) => {
+        const s = statuses[j.machine_id] && statuses[j.machine_id].status.jobs.find((x) => x.id === j.id);
+        const extra = [t("mode." + (j.mode || "copy")), (j.compression || "none") === "zip" ? t("compression.zip_short") : ""].filter(Boolean).join(" · ");
+        return `
       <div class="job${j.id === highlightJob && Date.now() < highlightUntil ? " hl" : ""}" data-job-id="${j.id}">
-        <div class="route mono"><span>${esc(j.source)}</span><span class="to"><span class="type">${esc([t("mode." + (j.mode || "copy")), (j.compression || "none") === "zip" ? t("compression.zip_short") : "",
-          t("backup_type." + (j.backup_type || "full")), j.keep ? t("jobs.keep", { n: j.keep }) : "", typeLabel(j.target_type)].filter(Boolean).join(" · "))}</span>${esc(j.target)}</span></div>
-        <span class="chip">${esc(scheduleText(j.schedule))}</span>
-        <span class="chans" title="${esc(t("form.channels"))}">🔔 ${esc(jobChannelsText(j))}</span>
-        <button class="edit" type="button" data-i="${i}">${esc(t("jobs.edit"))}</button>
-        <button class="edit restore" type="button" data-i="${i}">${esc(t("jobs.restore"))}</button>
-        <button class="del" type="button" data-i="${i}" aria-label="${esc(t("jobs.delete", { source: j.source }))}">×</button>
-        ${statusHtml(j)}
-      </div>`).join("")}
+        <div class="route">
+          <div class="path-line">
+            <span class="src" title="${esc(j.source)}">${jicon("folder")}<span class="mono">${esc(j.source)}</span></span>
+            <span class="dst" title="${esc(typeLabel(j.target_type) + ": " + j.target)}"><span class="arrow" aria-hidden="true">→</span>${jicon(targetInfo(j.target_type).cloud_account ? "cloud" : "disk")}<span class="ttype">${esc(typeLabel(j.target_type))}</span><span class="mono">${esc(j.target)}</span></span>
+          </div>
+          <div class="sub-line">${esc(extra)} · ${jicon("bell")}${esc(jobChannelsText(j))}</div>
+        </div>
+        <span class="cell">${jicon("cal")}${esc(scheduleText(j.schedule))}</span>
+        <span class="cell">${jicon("cycle")}${esc(t("backup_type." + (j.backup_type || "full")))}</span>
+        <span class="cell">${jicon("stack")}${esc(j.keep ? capitalize(t("jobs.keep", { n: j.keep })) : t("jobs.keep_all"))}</span>
+        ${jobBadge(j, s)}
+        <span class="times">${s && s.state === "running" && s.total ? `<span class="prog">${esc(t("status.progress", { done: s.total - s.pending, total: s.total }))}</span>`
+          : s && s.last_run ? `<span title="${esc(t("status.last_run", { time: timeText(s.last_run) }))}">${esc(agoText(new Date(s.last_run)))}</span>` : ""}
+          <span>${esc(t("status.next_run", { time: nextRunText(j.schedule, s && s.last_run) }))}</span></span>
+        <span class="acts">
+          <button class="edit" type="button" data-i="${i}">${jicon("edit")}${esc(t("jobs.edit"))}</button>
+          <button class="edit restore" type="button" data-i="${i}">${jicon("restore")}${esc(t("jobs.restore"))}</button>
+          <button class="del" type="button" data-i="${i}" aria-label="${esc(t("jobs.delete", { source: j.source }))}">×</button>
+        </span>
+        ${jobDetail(j, s)}
+      </div>`;
+      }).join("")}
+      </div>
     </section>`;
   }).join("");
 }
+
+// Satırın altında: son hata ve şu an kopyalanan dosyalar (yüzdeleriyle)
+function jobDetail(j, s) {
+  if (!s) return "";
+  let html = s.last_error ? `<div class="bad">${esc(errorText(s.last_error))}</div>` : "";
+  statuses[j.machine_id].status.active
+    .filter((a) => a.job_source === j.source && a.job_target === j.target)
+    .forEach((a) => {
+      const pct = a.size ? Math.min(100, Math.floor(a.copied * 100 / a.size)) : 0;
+      html += `<div class="file"><span class="name">${esc(a.source)}</span>
+        <span class="bar"><i style="width:${pct}%"></i></span><span class="pct">${esc(t("status.percent", { pct }))}</span></div>`;
+    });
+  return html ? `<div class="job-status">${html}</div>` : "";
+}
 ["job-machine", "job-state"].forEach((id) => $(id).addEventListener("change", render));
+// Filtreler: açılır seçim kutuları (İşler ve Loglar)
+makeDropdown($("job-machine"), `<svg class="ji" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M8 20h8M12 16v4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`);
+makeDropdown($("job-state"), `<i class="dot"></i>`);
+["log-client", "log-level", "log-since"].forEach((id) => makeDropdown($(id)));
 $("job-search").addEventListener("input", render);
 
 // Genel bakış'taki "İşe git": İşler'e geç, işi göster ve birkaç saniye vurgula
@@ -1300,6 +1472,8 @@ function goToJob(jobId) {
   $("job-machine").value = "";
   $("job-state").value = "";
   $("job-search").value = "";
+  const job = jobs.find((j) => j.id === jobId);
+  if (job) closedGroups.delete(job.machine_id);   // grubu kapalıysa açılsın
   highlightJob = jobId;
   highlightUntil = Date.now() + 4000;
   render();
@@ -1422,6 +1596,13 @@ form.addEventListener("submit", (e) => {
 });
 
 $("list").addEventListener("click", (e) => {
+  const head = e.target.closest(".group-head");
+  if (head) {
+    const id = head.dataset.group;
+    if (closedGroups.has(id)) closedGroups.delete(id); else closedGroups.add(id);
+    render();
+    return;
+  }
   const restoreBtn = e.target.closest(".restore");
   if (restoreBtn) {
     showRestore(jobs[Number(restoreBtn.dataset.i)]);
