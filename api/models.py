@@ -213,6 +213,22 @@ class JobChannel(Base):
     channel_id: Mapped[str] = mapped_column(Text, primary_key=True)
 
 
+class ChannelCheck(Base):
+    # Bildirim kanalının onayı: kanal eklenince (ya da adresi değişince) adrese 6 haneli kod gider; kod panele girilince
+    # verified_at dolar. Onaylanmamış kanala bildirim gitmez. type/address: kodun gönderildiği adres (değişirse onay
+    # sıfırlanır). Kodun kendisi değil hash'i durur.
+    __tablename__ = "channel_checks"
+    channel_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    account_id: Mapped[int] = mapped_column(Integer, ForeignKey("accounts.id", ondelete="CASCADE"))
+    type: Mapped[str | None] = mapped_column(Text)
+    address: Mapped[str | None] = mapped_column(Text)
+    verified_at: Mapped[str | None] = mapped_column(Text)
+    code_hash: Mapped[str | None] = mapped_column(Text)
+    expires_at: Mapped[str | None] = mapped_column(Text)
+    sent_at: Mapped[str | None] = mapped_column(Text)
+    attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+
+
 class NotificationRule(Base):
     # Hesabın genel bildirim kuralları (Ayarlar > Notifications). Her satır bir kural:
     #   general: makine olayları ve kendi kanalı seçilmemiş işlerin bildirimleri bu kanallara gider

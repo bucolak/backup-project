@@ -474,7 +474,7 @@ function loadChannels() {
 // İş formundaki kanal kutuları (haftanın günleri gibi); selected: işaretli gelecek kanalların id'leri
 function renderJobChannels(selected = []) {
   $("job-channels").innerHTML = channels.map((c) =>
-    `<label class="pick"><input type="checkbox" id="job-channel-${esc(c.id)}" value="${esc(c.id)}"><span>${esc(channelLabel(c))}</span></label>`
+    `<label class="pick${c.verified ? "" : " unverified"}"><input type="checkbox" id="job-channel-${esc(c.id)}" value="${esc(c.id)}"><span>${esc(channelLabel(c))}${c.verified ? "" : ` <small>· ${esc(t("channels.pending_chip"))}</small>`}</span></label>`
   ).join("");
   channels.forEach((c) => { $("job-channel-" + c.id).checked = selected.includes(c.id); });
   $("job-channels").hidden = !channelsLoaded || !channels.length;
@@ -497,7 +497,7 @@ function renderRules() {
   ["general", "weekly_report"].forEach((kind) => {
     const box = $("rule-" + kind).querySelector(".rule-channels");
     box.innerHTML = channels.length
-      ? channels.map((c) => `<label class="pick"><input type="checkbox" value="${esc(c.id)}"${(rules[kind].channel_ids || []).includes(c.id) ? " checked" : ""}><span>${esc(channelLabel(c))}</span></label>`).join("")
+      ? channels.map((c) => `<label class="pick${c.verified ? "" : " unverified"}"><input type="checkbox" value="${esc(c.id)}"${(rules[kind].channel_ids || []).includes(c.id) ? " checked" : ""}><span>${esc(channelLabel(c))}${c.verified ? "" : ` <small>· ${esc(t("channels.pending_chip"))}</small>`}</span></label>`).join("")
       : `<p class="hint">${esc(t("rules.no_channels"))}</p>`;
   });
   $("report-weekday").innerHTML = [0, 1, 2, 3, 4, 5, 6].map((d) => `<option value="${d}">${esc(t("weekday." + d))}</option>`).join("");
@@ -538,10 +538,19 @@ function renderChannels() {
     ? `<div class="ch-grid">` + channels.map((c) => `
       <div class="chc">
         <span class="tile ${c.type === "email" ? "mail" : "push"}">${CHANNEL_ICONS[c.type] || CHANNEL_ICONS.other}</span>
-        <div class="chc-t"><b>${esc(c.name || channelTypeLabel(c.type))}</b>
+        <div class="chc-t"><b>${esc(c.name || channelTypeLabel(c.type))} <span class="pill ${c.verified ? "ok" : "warn"}">${esc(t(c.verified ? "channels.verified" : "channels.pending"))}</span></b>
           <span class="muted small">${esc(channelTypeLabel(c.type))} · <span class="mono">${esc(c.address)}</span></span>
           <span class="muted small">${esc(countText("channels.used_n", channelUse(c.id)))}</span></div>
         ${kebab("channel:" + c.id, `<button class="edit" type="button" data-id="${esc(c.id)}">${MENU_ICONS.edit}${esc(t("channels.edit"))}</button><button class="trash" type="button" data-id="${esc(c.id)}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6"/></svg>${esc(t("channels.remove"))}</button>`)}
+          ${c.verified ? "" : `
+          <form class="chc-verify" data-id="${esc(c.id)}" novalidate>
+            <p class="hint">${esc(t("channels.pending_hint"))}</p>
+            <div class="chc-code"><input type="text" class="mono" inputmode="numeric" autocomplete="one-time-code" maxlength="7"
+                placeholder="${esc(t("channels.code_placeholder"))}" aria-label="${esc(t("channels.code_placeholder"))}">
+              <button class="btn primary" type="submit">${esc(t("channels.verify"))}</button></div>
+            <button class="link-btn resend-code" type="button" data-id="${esc(c.id)}">${esc(t(c.code_sent ? "channels.resend" : "channels.send_code"))}</button>
+            <p class="error" role="alert" hidden></p>
+          </form>`}
       </div>`).join("") + `</div>`
     : `<div class="empty">${esc(t("channels.empty"))}</div>`;
 }
@@ -605,15 +614,60 @@ $("channel-form").addEventListener("submit", (e) => {
     ? channelRequest("POST", "/notification/channels", { name, type, address })
     : channelRequest("PUT", "/notification/channels/" + encodeURIComponent(editChannel), { name, type, address });
   const label = name || address;
-  const okText = editChannel === null ? t("channels.added", { address: label }) : t("channels.saved", { address: label });
+  const adding = editChannel === null;
   request
-    .then(() => {
+    .then((result) => {
       fillChannelForm(null);
-      $("channel-ok").textContent = okText;
+      $("channel-ok").textContent = adding
+        ? t(result.code_sent ? "channels.added_code" : "channels.added_nocode", { address })
+        : t("channels.saved", { address: label });
+      $("channel-ok").hidden = false;
+      return loadChannels().then(() => {
+        // Yeni kanalın kod alanına geç
+        const form = adding && document.querySelector(`.chc-verify[data-id="${CSS.escape(result.id || "")}"]`);
+        if (form) { form.scrollIntoView({ block: "center", behavior: "smooth" }); form.querySelector("input").focus({ preventScroll: true }); }
+      });
+    })
+    .catch((error) => { $("channel-form-error").textContent = error.message; $("channel-form-error").hidden = false; });
+});
+
+// Kanal onayı: kartın içindeki kod formu
+$("channel-list").addEventListener("submit", (e) => {
+  const verifyForm = e.target.closest(".chc-verify");
+  if (!verifyForm) return;
+  e.preventDefault();
+  const id = verifyForm.dataset.id;
+  const error = verifyForm.querySelector(".error");
+  const button = verifyForm.querySelector('button[type="submit"]');
+  error.hidden = true;
+  button.disabled = true;
+  channelRequest("POST", "/notification/channels/" + encodeURIComponent(id) + "/verify", { code: verifyForm.querySelector("input").value })
+    .then(() => {
+      const channel = channels.find((c) => c.id === id);
+      $("channel-ok").textContent = t("channels.verified_ok", { address: channel ? channel.name || channel.address : "" });
       $("channel-ok").hidden = false;
       loadChannels();
     })
-    .catch((error) => { $("channel-form-error").textContent = error.message; $("channel-form-error").hidden = false; });
+    .catch((failure) => { error.textContent = failure.message; error.hidden = false; button.disabled = false; });
+});
+$("channel-list").addEventListener("click", (e) => {
+  const resend = e.target.closest(".resend-code");
+  if (!resend) return;
+  const form = resend.closest(".chc-verify");
+  const error = form.querySelector(".error");
+  error.hidden = true;
+  resend.disabled = true;
+  channelRequest("POST", "/notification/channels/" + encodeURIComponent(resend.dataset.id) + "/send-code")
+    .then(() => {
+      const channel = channels.find((c) => c.id === resend.dataset.id);
+      error.classList.remove("error"); error.classList.add("ok-msg");
+      error.textContent = t("channels.code_sent", { address: channel ? channel.address : "" });
+      error.hidden = false;
+      resend.textContent = t("channels.resend");
+      setTimeout(() => { resend.disabled = false; }, 60000);   // tekrar göndermek için en az 60 saniye
+      form.querySelector("input").focus();
+    })
+    .catch((failure) => { error.classList.add("error"); error.classList.remove("ok-msg"); error.textContent = failure.message; error.hidden = false; resend.disabled = false; });
 });
 
 $("channel-list").addEventListener("click", (e) => {

@@ -24,7 +24,7 @@ from sqlalchemy.exc import IntegrityError
 from starlette.background import BackgroundTask
 
 # Veritabanı bağlantısı ve tablolar models.py'de (SQLAlchemy)
-from models import (Account, AuthCode, CatalogRun, CloudAccount, EnrollCode, Event, Job, JobChannel, JobHealth, Log,
+from models import (Account, AuthCode, CatalogRun, ChannelCheck, CloudAccount, EnrollCode, Event, Job, JobChannel, JobHealth, Log,
                     LoginSession, Machine, NotificationRule, MachineStatus, Problem, RemovalCode, RestoreRequest, Run, Session, TrustedDevice)
 import cloud   # şirketlerin bulut hesaplarının token'ları (şifreli)
 
@@ -1901,6 +1901,10 @@ def check_reports():
             if not rule.channel_ids or not report_due(rule.settings or {}, now):
                 continue
             rule.settings = dict(rule.settings, last_sent=now.isoformat(timespec="seconds"))
+            verified = verified_channel_ids(db, rule.account_id)
+            channel_ids = [c for c in rule.channel_ids if c in verified]
+            if not channel_ids:
+                continue   # seçili kanalların hiçbiri onaylı değil
             settings = notification_settings()
             if settings is None:
                 log.warning("Haftalık rapor gönderilemedi (hesap %s): bildirim sistemi ayarlı değil", rule.account_id)
@@ -1908,7 +1912,7 @@ def check_reports():
             account = db.get(Account, rule.account_id)
             title, plain, body = build_report(account.company or account.username, report_data(db, rule.account_id, now),
                                               settings.get("panel_url"), account_language(db, rule.account_id))
-            message = {"owner": notification_owner(rule.account_id), "channel_ids": list(rule.channel_ids),
+            message = {"owner": notification_owner(rule.account_id), "channel_ids": channel_ids,
                        "title": title, "text": plain, "html": body,
                        "reference": "report-%d:weekly_report" % rule.account_id,
                        "callback_url": settings.get("callback_url")}
@@ -1969,12 +1973,17 @@ def job_channel_ids(db, account_id, machine_id, job_id):
     # - iş bildirimi (job_id): işin kendi kanalları; iş için kanal seçilmemişse hesabın genel kanalları
     # - makine olayı (job_id 0): hesabın genel kanalları; genel kanal seçilmemişse makinenin işlerinin kanalları
     #   (genel kanallardan önceki davranış: bu ayar yapılmamış hesaplarda makine olayları kaybolmasın)
-    general = rule_channel_ids(db, account_id, "general")
+    # Sadece onaylanmış kanallar (onay bekleyenlere gitmez). İşin kendi kanalları seçiliyse ama hiçbiri onaylı değilse
+    # genel kanallara geçilmez: kullanıcı bu iş için başka kanallar seçti.
+    verified = verified_channel_ids(db, account_id)
+    general = [c for c in rule_channel_ids(db, account_id, "general") if c in verified]
     if job_id:
         own = list(db.scalars(select(JobChannel.channel_id).where(JobChannel.job_id == job_id)))
-        return own or general
-    return general or list(db.scalars(select(JobChannel.channel_id).distinct().join(Job, Job.id == JobChannel.job_id)
-                                      .where(Job.machine_id == machine_id)))
+        return [c for c in own if c in verified] if own else general
+    if rule_channel_ids(db, account_id, "general"):
+        return general
+    return [c for c in db.scalars(select(JobChannel.channel_id).distinct().join(Job, Job.id == JobChannel.job_id)
+                                  .where(Job.machine_id == machine_id)) if c in verified]
 
 
 def notify(db, account_id, machine_id, machine_name, kind, details=(), job_id=0, params=None):
@@ -2329,36 +2338,162 @@ def get_notification_types(account_id: int = Depends(require_login)):
     return notification_proxy("GET", "/types")
 
 
+# ---------------- Bildirim kanalı onayı ----------------
+# Her kanal (türü ne olursa olsun) adresine gönderilen 6 haneli kodla onaylanır; onaylanmamış kanala bildirim gitmez.
+# Kanal eklenince ya da türü/adresi değişince kod gider. Kod 15 dakika geçerli, en fazla 5 yanlış deneme; tekrar gönderme
+# en erken 60 saniye sonra (giriş kodlarıyla aynı kurallar).
+def channel_code_hash(channel_id, code):
+    return hashlib.sha256((channel_id + ":" + code).encode("utf-8")).hexdigest()
+
+
+def verified_channel_ids(db, account_id):
+    # Bu hesabın onaylanmış kanalları
+    return set(db.scalars(select(ChannelCheck.channel_id).where(ChannelCheck.account_id == account_id,
+                                                                ChannelCheck.verified_at.is_not(None))))
+
+
+def own_channel(account_id, channel_id):
+    # Kanal bu hesabın mı (bildirim sisteminden): kanal ya da 404
+    for channel in notification_proxy("GET", "/channels", params={"owner": notification_owner(account_id)}):
+        if channel["id"] == channel_id:
+            return channel
+    raise HTTPException(404, "channel_not_found")
+
+
+def send_channel_code(account_id, channel):
+    # Kanalın adresine yeni bir onay kodu gönderir ve kaydeder (onay sıfırlanır). Gönderilemezse 503 code_not_sent:
+    # kanal yine de durur, panelden "Kodu tekrar gönder" ile denenir.
+    settings = notification_settings()
+    if settings is None:
+        raise HTTPException(503, "not_configured")
+    code = "%06d" % secrets.randbelow(1_000_000)
+    now = now_utc()
+    with Session() as db, db.begin():
+        lang = account_language(db, account_id)
+        row = db.get(ChannelCheck, channel["id"]) or ChannelCheck(channel_id=channel["id"], account_id=account_id)
+        row.type, row.address, row.verified_at = channel["type"], channel["address"], None
+        row.code_hash, row.attempts = channel_code_hash(channel["id"], code), 0
+        row.sent_at, row.expires_at = utc_text(now), utc_text(now + CODE_LIFETIME)
+        db.merge(row)
+    values = {"code": code, "name": channel.get("name") or channel["address"]}
+    title = text("channel.code.subject", values, lang)
+    intro = text("channel.code.intro", values, lang)
+    note = text("channel.code.note", values, lang)
+    plain = "\n".join([intro, "", code[:3] + " " + code[3:], "", note])
+    e = html.escape
+    body = (
+        '<div style="background:#eef1f4;padding:24px 12px;font-family:Segoe UI,Arial,sans-serif">'
+        '<div style="max-width:520px;margin:0 auto;background:#ffffff;border:1px solid #d6dce2;border-radius:10px;'
+        'padding:24px;color:#16202a;font-size:15px;line-height:1.55">%s'
+        '<div style="font-family:Consolas,monospace;font-size:32px;letter-spacing:8px;margin:16px 0">%s %s</div>'
+        '<div style="font-size:13px;color:#5a6875">%s</div></div></div>'
+        % (e(intro).replace("\n", "<br>"), code[:3], code[3:], e(note).replace("\n", "<br>")))
+    message = {"owner": "backup-system", "to": {"type": channel["type"], "address": channel["address"]},
+               "title": title, "text": plain, "html": body}
+    try:
+        response = notification_request(settings, "POST", "/messages", json=message)
+    except requests.RequestException:
+        raise HTTPException(503, "code_not_sent")
+    if response.status_code != 202:
+        log.warning("Kanal onay kodu gönderilemedi: %s %s", response.status_code, response.text[:200])
+        raise HTTPException(503, "code_not_sent")
+
+
 @app.get("/notification/channels")
 def get_notification_channels(account_id: int = Depends(require_login)):
-    # Panel: bu hesabın kanalları
-    return notification_proxy("GET", "/channels", params={"owner": notification_owner(account_id)})
+    # Panel: bu hesabın kanalları; verified: onaylandı mı, code_sent: geçerli bir onay kodu gönderilmiş mi
+    channels = notification_proxy("GET", "/channels", params={"owner": notification_owner(account_id)})
+    now = utc_text(now_utc())
+    with Session() as db:
+        checks = {row.channel_id: row for row in db.scalars(select(ChannelCheck).where(ChannelCheck.account_id == account_id))}
+    for channel in channels:
+        row = checks.get(channel["id"])
+        # Adres bildirim sisteminde değişmişse (eski onay o adresin değildi) onaylı sayılmaz
+        same = row is not None and (row.type, row.address) == (channel["type"], channel["address"])
+        channel["verified"] = bool(same and row.verified_at)
+        channel["code_sent"] = bool(same and not row.verified_at and row.expires_at and row.expires_at > now)
+    return channels
 
 
 @app.post("/notification/channels", status_code=201)
 def add_notification_channel(body: dict = Body(), account_id: int = Depends(require_login)):
-    # Panel: Body {"type", "address", "name"} -> yeni kanal ({"id"})
-    return notification_proxy("POST", "/channels", json={"owner": notification_owner(account_id),
-                                                         "type": body.get("type"), "address": body.get("address"),
-                                                         "name": body.get("name") or ""})
+    # Panel: Body {"type", "address", "name"} -> yeni kanal ({"id", "code_sent"}); adrese onay kodu gider
+    result = notification_proxy("POST", "/channels", json={"owner": notification_owner(account_id),
+                                                           "type": body.get("type"), "address": body.get("address"),
+                                                           "name": body.get("name") or ""})
+    channel = {"id": result["id"], "type": body.get("type"), "address": body.get("address"), "name": body.get("name") or ""}
+    try:
+        send_channel_code(account_id, channel)
+        result["code_sent"] = True
+    except HTTPException:
+        result["code_sent"] = False   # kanal eklendi; kod panelden tekrar gönderilebilir
+    return result
 
 
 @app.put("/notification/channels/{channel_id}")
 def update_notification_channel(channel_id: str, body: dict = Body(), account_id: int = Depends(require_login)):
-    # Panel: Body {"type", "address", "name"}
-    return notification_proxy("PUT", "/channels/" + channel_id, params={"owner": notification_owner(account_id)},
-                              json={"type": body.get("type"), "address": body.get("address"),
-                                    "name": body.get("name") or ""})
+    # Panel: Body {"type", "address", "name"}. Türü ya da adresi değiştiyse onay sıfırlanır, yeni adrese kod gider.
+    before = dict(own_channel(account_id, channel_id))
+    result = notification_proxy("PUT", "/channels/" + channel_id, params={"owner": notification_owner(account_id)},
+                                json={"type": body.get("type"), "address": body.get("address"),
+                                      "name": body.get("name") or ""})
+    if (before["type"], before["address"]) != (body.get("type"), body.get("address")):
+        try:
+            send_channel_code(account_id, {"id": channel_id, "type": body.get("type"), "address": body.get("address"),
+                                           "name": body.get("name") or ""})
+        except HTTPException:
+            pass   # onay sıfırlanmadıysa bile adres değiştiği için GET onaylı saymaz; kod panelden tekrar gönderilir
+    return result
+
+
+@app.post("/notification/channels/{channel_id}/send-code")
+def resend_channel_code(channel_id: str, account_id: int = Depends(require_login)):
+    # Panel: "Kodu tekrar gönder" (ya da bu özellikten önce eklenmiş kanal için ilk kod). En erken 60 saniyede bir.
+    channel = own_channel(account_id, channel_id)
+    with Session() as db:
+        row = db.get(ChannelCheck, channel_id)
+        if row is not None and row.account_id == account_id and row.sent_at and not row.verified_at:
+            allowed = datetime.fromisoformat(row.sent_at) + timedelta(seconds=CODE_RESEND_AFTER)
+            if now_utc() < allowed:
+                raise HTTPException(429, "code_wait")
+    send_channel_code(account_id, channel)
+    return {"sent": True}
+
+
+@app.post("/notification/channels/{channel_id}/verify")
+def verify_channel(channel_id: str, body: dict = Body(), account_id: int = Depends(require_login)):
+    # Panel: Body {"code"} -> kanal onaylanır. Yanlış kod: 400 code_wrong (kalan deneme), süresi dolmuş: code_expired,
+    # 5 yanlış denemeden sonra: code_too_many (yeni kod gerekir)
+    code = re.sub(r"\D", "", str(body.get("code") or ""))
+    with Session() as db, db.begin():
+        row = db.get(ChannelCheck, channel_id)
+        if row is None or row.account_id != account_id or not row.code_hash:
+            raise HTTPException(400, "code_expired")
+        if row.verified_at:
+            return {"verified": True}
+        if row.attempts >= CODE_MAX_ATTEMPTS:
+            raise HTTPException(400, "code_too_many")
+        if row.expires_at <= utc_text(now_utc()):
+            raise HTTPException(400, "code_expired")
+        if not hmac.compare_digest(channel_code_hash(channel_id, code), row.code_hash):
+            row.attempts += 1
+            left = CODE_MAX_ATTEMPTS - row.attempts
+            if left <= 0:
+                raise HTTPException(400, "code_too_many")
+            raise HTTPException(400, "code_wrong")
+        row.verified_at, row.code_hash = utc_text(now_utc()), None
+    return {"verified": True}
 
 
 @app.delete("/notification/channels/{channel_id}")
 def delete_notification_channel(channel_id: str, account_id: int = Depends(require_login)):
-    # Panel: kanalı sil; bu hesabın işlerinden de çıkarılır
+    # Panel: kanalı sil; bu hesabın işlerinden ve kurallarından da çıkarılır, onay kaydı silinir
     result = notification_proxy("DELETE", "/channels/" + channel_id, params={"owner": notification_owner(account_id)})
     with Session() as db, db.begin():
         db.execute(delete(JobChannel).where(
             JobChannel.channel_id == channel_id,
             JobChannel.job_id.in_(select(Job.id).where(Job.machine_id.in_(own_machines(account_id))))))
+        db.execute(delete(ChannelCheck).where(ChannelCheck.channel_id == channel_id, ChannelCheck.account_id == account_id))
         # Genel bildirim kurallarından da çıkar
         for rule in db.scalars(select(NotificationRule).where(NotificationRule.account_id == account_id)):
             if channel_id in (rule.channel_ids or []):
