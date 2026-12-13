@@ -1,5 +1,6 @@
 import os
 import sys
+import threading
 
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
@@ -9,6 +10,9 @@ from googleapiclient.http import MediaFileUpload
 
 SCOPES = ["https://www.googleapis.com/auth/drive.file"]
 FOLDER_MIME = "application/vnd.google-apps.folder"
+# Drive aynı adla birden fazla klasöre izin verir: bir yedekte dosyalar aynı anda (birkaç thread) yüklenirken her biri
+# "tarih klasörü yok" deyip kendi klasörünü açmasın diye klasör bulma/açma tek tek yapılır (yüklemeler yine aynı anda).
+FOLDER_LOCK = threading.Lock()
 
 
 # Hatalar cümle değil kod + değer taşır (servis bunları API'ye böyle gönderir; cümleyi dil dosyası kurar)
@@ -76,12 +80,13 @@ class DriveStorage:
         return None
 
     def get_or_create_folder(self, name, parent_id):
-        folder_id = self.find(name, parent_id, FOLDER_MIME)
-        if folder_id:
-            return folder_id
-        body = {"name": name, "mimeType": FOLDER_MIME, "parents": [parent_id]}
-        folder = self.service.files().create(body=body, fields="id").execute()
-        return folder["id"]
+        with FOLDER_LOCK:
+            folder_id = self.find(name, parent_id, FOLDER_MIME)
+            if folder_id:
+                return folder_id
+            body = {"name": name, "mimeType": FOLDER_MIME, "parents": [parent_id]}
+            folder = self.service.files().create(body=body, fields="id").execute()
+            return folder["id"]
 
     def save(self, temp_path, goreli_yol):
         parts = goreli_yol.split("/")
