@@ -784,5 +784,8 @@
   "restore.offline_note": "Makine çevrimdışı: dosyalar makine açılınca indirilir.",
   "restore.no_jobs": "Henüz iş yok. Önce bir yedekleme işi ekle.",
   "restore.prev_month": "Önceki ay",
-  "restore.next_month": "Sonraki ay"
+  "restore.next_month": "Sonraki ay",
+  "form.section_where": "Ne ve nereye",
+  "form.section_when": "Ne zaman",
+  "form.required_note": "* işaretli alanlar zorunlu."
 }

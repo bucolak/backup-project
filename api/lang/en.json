@@ -757,5 +757,8 @@
   "restore.offline_note": "The machine is offline: files are downloaded when it comes online.",
   "restore.no_jobs": "No jobs yet. Add a backup job first.",
   "restore.prev_month": "Previous month",
-  "restore.next_month": "Next month"
+  "restore.next_month": "Next month",
+  "form.section_where": "What and where",
+  "form.section_when": "When",
+  "form.required_note": "Fields marked * are required."
 }

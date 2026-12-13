@@ -161,7 +161,11 @@ function showTip(el) {
     let top = r.top - h - gap;
     if (top < 8) top = r.bottom + gap;                     // üstte yer yoksa altta
     let left = r.left + r.width / 2 - w / 2;
-    left = Math.max(8, Math.min(left, window.innerWidth - w - 8));   // sağdan/soldan taşmasın
+    // Sağdan/soldan taşmasın: açılır panelin (iş formu) içindeyse panelin içinde kalsın
+    const area = el.closest(".drawer");
+    const minX = (area ? area.getBoundingClientRect().left : 0) + 8;
+    const maxX = (area ? area.getBoundingClientRect().right : window.innerWidth) - 8;
+    left = Math.max(minX, Math.min(left, maxX - w));
     tipBox.style.left = left + "px"; tipBox.style.top = top + "px";
     el.setAttribute("aria-describedby", "tipbox");
     requestAnimationFrame(() => tipBox.classList.add("show"));
@@ -470,7 +474,7 @@ function loadChannels() {
 // İş formundaki kanal kutuları (haftanın günleri gibi); selected: işaretli gelecek kanalların id'leri
 function renderJobChannels(selected = []) {
   $("job-channels").innerHTML = channels.map((c) =>
-    `<label><input type="checkbox" id="job-channel-${esc(c.id)}" value="${esc(c.id)}"><span>${esc(channelLabel(c))}</span></label>`
+    `<label class="pick"><input type="checkbox" id="job-channel-${esc(c.id)}" value="${esc(c.id)}"><span>${esc(channelLabel(c))}</span></label>`
   ).join("");
   channels.forEach((c) => { $("job-channel-" + c.id).checked = selected.includes(c.id); });
   $("job-channels").hidden = !channelsLoaded || !channels.length;
@@ -1176,14 +1180,19 @@ function showRestore(job) {
 function initRestore() {
   const ids = [...new Set(jobs.map((j) => j.machine_id))].filter((id) => id in machines)
     .sort((a, b) => machineName(a).localeCompare(machineName(b)));
-  if (!ids.length) {
-    $("r-machine").innerHTML = ""; $("r-job").innerHTML = "";
-    $("r-grid").hidden = true; $("restore-foot").hidden = true;
-    $("r-error").textContent = t("restore.no_jobs"); $("r-error").hidden = false;
-    syncDropdowns();
+  // İş yoksa (ya da makineler silindiyse): filtreler ve eski seçim gizlenir, sadece boş durum yazısı
+  const empty = !ids.length;
+  $("r-filters").hidden = $("r-grid").hidden = empty;
+  $("r-empty").hidden = !empty;
+  $("r-error").hidden = true;
+  if (empty) {
+    restoreRun++;   // bekleyen istekler yok sayılsın
+    Object.assign(R, { machine: "", job: null, runs: [], day: null, run: null });
+    closeCalendar();
+    $("restore-foot").hidden = true;
+    $("r-empty").textContent = t("restore.no_jobs");
     return;
   }
-  $("r-error").hidden = true; $("r-grid").hidden = false;
   const want = R.want; R.want = null;
   const machine = want && ids.includes(want.machine) ? want.machine : ids.includes(R.machine) ? R.machine : ids[0];
   $("r-machine").innerHTML = machineOptions(ids);
