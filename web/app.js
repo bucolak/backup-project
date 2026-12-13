@@ -1162,6 +1162,14 @@ function normPath(p) {
   return p.trim().replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
 }
 
+// Aynı iş kontrolü için iki yol aynı mı: sondaki \ ya da / fark etmez; Windows yolunda (C:\...) büyük/küçük harf de
+// fark etmez (Linux'ta eder). API'deki same_path ile aynı kural.
+function samePath(a, b) {
+  const clean = (p) => p.trim().replace(/[\\/]+$/, "");
+  const x = clean(a), y = clean(b);
+  return /^[a-z]:/i.test(x) ? x.replace(/\//g, "\\").toLowerCase() === y.replace(/\//g, "\\").toLowerCase() : x === y;
+}
+
 function validate(job) {
   if (!job.machine_id) return t("form.error_machine");
   if (!job.source) return t("form.error_source");
@@ -1174,7 +1182,8 @@ function validate(job) {
     if (src === dst) return t("form.error_same_folder");
     if ((dst + "\\").startsWith(src + "\\")) return t("form.error_target_inside");
   }
-  if (jobs.some((j, i) => i !== editIndex && j.machine_id === job.machine_id && j.source === job.source && j.target_type === job.target_type && j.target === job.target)) return t("form.error_duplicate");
+  if (jobs.some((j, i) => i !== editIndex && j.machine_id === job.machine_id && j.target_type === job.target_type
+    && samePath(j.source, job.source) && samePath(j.target, job.target))) return t("form.error_duplicate");
 
   const s = job.schedule;
   if (s.type !== "interval" && !/^([01]\d|2[0-3]):[0-5]\d$/.test(s.time || "")) return t("form.error_time");
@@ -1828,11 +1837,9 @@ function enterApp(firstSettings) {
 
 // ---- Genel bakış ----
 // Veriler: makineler (machines), durumlar (statuses, 3 sn'de bir), işler (jobs) ve /overview
-// (açık sorunlar, son 14 günün çalışmaları, seçilen günün olayları). Saatler API'nin saatine göre hesaplanır.
+// (açık sorunlar, son 14 günün çalışmaları, son olaylar). Saatler API'nin saatine göre hesaplanır.
 let overview = null;
 let clockOffset = 0;     // API saati - tarayıcı saati (ms)
-let ovDay = null;        // seçilen gün "YYYY-AA-GG"; null = bugün
-let ovMode = "day";      // "day": günün zaman çizelgesi, "14": son 14 gün
 const ONLINE_SECONDS = 120;   // son haber bundan yeniyse makine çevrimiçi sayılır (servis 5 sn'de bir haber verir)
 const pad = (n) => String(n).padStart(2, "0");
 const dayKey = (d) => d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate());
@@ -1842,7 +1849,7 @@ const monthName = (i) => t("months")[i];      // 0 = ocak
 const weekdayName = (i) => t("weekdays")[i];  // 0 = pazar (Date.getDay sırası)
 
 function loadOverview() {
-  apiJson("/overview" + (ovDay ? "?day=" + ovDay : ""))
+  apiJson("/overview")
     .then((data) => {
       overview = data;
       clockOffset = new Date(data.now) - Date.now();
@@ -1947,147 +1954,126 @@ function systemLine(id) {
   return [s.system || s.os, s.version ? "v" + s.version : ""].filter(Boolean).join(" · ");
 }
 
+// Sayıya göre tekil/çoğul yazı: dil dosyasında "<anahtar>_one" varsa n = 1 için o kullanılır
+const countText = (key, n) => t(n === 1 && (key + "_one") in TEXTS ? key + "_one" : key, { n });
+
+// Küçük çizgi ikonlar (genel bakış)
+const ICONS = {
+  machine: '<rect x="3" y="4" width="18" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M8 20h8M12 16v4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>',
+  job: '<rect x="3.5" y="4.5" width="17" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M3.5 9.5h17M8 2.5v4M16 2.5v4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>',
+  warn: '<path d="M12 3 2 20h20z" fill="currentColor"/><path d="M12 9v5M12 16.5v.5" stroke="#fff" stroke-width="2" stroke-linecap="round"/>',
+  ok: '<circle cx="12" cy="12" r="10" fill="currentColor"/><path d="m7.5 12.5 3 3 6-6.5" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>',
+  bad: '<circle cx="12" cy="12" r="10" fill="currentColor"/><path d="m8.5 8.5 7 7M15.5 8.5l-7 7" stroke="#fff" stroke-width="2.2" stroke-linecap="round"/>',
+  info: '<circle cx="12" cy="12" r="10" fill="currentColor"/><path d="M12 11v6M12 7.5v.5" stroke="#fff" stroke-width="2.2" stroke-linecap="round"/>',
+};
+const icon = (name, cls = "") => `<svg class="ic ${cls}" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">${ICONS[name]}</svg>`;
+
+// İşin kısa adı: kaynak klasörün son parçası ("C:\\Users\\a\\Belgeler" -> "Belgeler")
+const jobName = (j) => j.source.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || j.source;
+
 function renderOverview() {
   if (!overview) return;
-  // Üst sekmedeki rozet: açık sorun sayısı
+  // Soldaki menüdeki rozet: açık sorun sayısı
   $("tab-badge").textContent = overview.problems.length;
   $("tab-badge").hidden = !overview.problems.length;
   if ($("overview-view").hidden) return;
   const ids = Object.keys(machines).sort((a, b) => machines[a].localeCompare(machines[b]));
-  const problemJobs = new Set(overview.problems.filter((p) => p.job_id).map((p) => p.job_id));
-
-  // Özet cümle (üst bantta)
-  const online = ids.filter((id) => machineState(id).online).length;
-  const okJobs = jobs.filter((j) => !problemJobs.has(j.id) && machineState(j.machine_id).online).length;
   const today = dayKey(apiNow());
+
+  // Sayfa açıklaması: bugünün çalışmaları
   const todayRuns = overview.runs.filter((r) => r.finished.slice(0, 10) === today);
   const runningCount = ids.reduce((n, id) => n + (machineState(id).online && statuses[id]
     ? statuses[id].status.jobs.filter((j) => j.state === "running").length : 0), 0);
-  let summary = ids.length
-    ? t("overview.summary", { machines: ids.length, online: possessive(online), jobs: jobs.length, ok: possessive(okJobs) })
-    : t("overview.summary_empty");
-  if (ids.length) {
-    summary += " " + t("overview.summary_today", { total: todayRuns.length + runningCount, ok: todayRuns.filter((r) => !r.failed).length,
-      failed: todayRuns.filter((r) => r.failed).length, running: runningCount });
-  }
-  if (!$("overview-view").hidden) $("page-desc").textContent = ids.length
+  $("page-desc").textContent = ids.length
     ? t("overview.summary_today", { total: todayRuns.length + runningCount, ok: todayRuns.filter((r) => !r.failed).length,
       failed: todayRuns.filter((r) => r.failed).length, running: runningCount })
-    : summary;
+    : t("overview.summary_empty");
 
-  // Özet kartlar
+  // Özet satırı: makine, çevrimiçi, iş, sorun sayıları
+  const online = ids.filter((id) => machineState(id).online).length;
   const problems = overview.problems.length;
-  $("ov-stats").innerHTML = `
-    <div class="stat"><div class="l">${esc(t("overview.stat_machines"))}</div><div class="n">${ids.length}<small>${esc(t("overview.stat_online", { n: online }))}</small></div></div>
-    <div class="stat"><div class="l">${esc(t("overview.stat_jobs"))}</div><div class="n">${jobs.length}<small>${esc(t("overview.stat_ok", { n: okJobs }))}</small></div></div>
-    <div class="stat ${problems ? "warn" : ""}"><div class="l">${esc(t("overview.problems"))}</div><div class="n">${problems}</div></div>`;
+  $("ov-summary").innerHTML = `
+    <span>${icon("machine")}${esc(countText("overview.sum_machines", ids.length))}</span>
+    <span><i class="dot ${online ? "" : "off"}"></i>${esc(countText("overview.sum_online", online))}</span>
+    <span>${icon("job")}${esc(countText("overview.sum_jobs", jobs.length))}</span>
+    <span class="${problems ? "bad" : "good"}">${problems ? icon("warn") + esc(countText("overview.sum_issues", problems))
+      : icon("ok") + esc(t("overview.sum_no_issues"))}</span>`;
 
-  // Açık sorunlar
-  $("ov-prob-note").textContent = overview.problems.length ? t("overview.problems_note") : "";
-  $("ov-problems").innerHTML = overview.problems.length
+  // Sorunlar (hata veren işler ve sessiz hatalar: çalışmayan, uzun süredir başarılı olmayan işler, ulaşılamayan makineler)
+  $("ov-prob-note").textContent = problems ? t("overview.problems_note") : "";
+  $("ov-problems").innerHTML = problems
     ? overview.problems.map((p) => `
       <div class="prob">
-        <i></i>
+        ${icon(p.kind === "no_success" || p.kind === "offline" ? "warn" : "bad", p.kind === "no_success" || p.kind === "offline" ? "warn" : "bad")}
         <div><b>${esc(p.machine_name)} · ${esc(t("problem." + p.kind + ".title"))}</b>
           <span>${esc([p.job, problemDetail(p.kind, p.params)].filter(Boolean).join(" · "))}</span></div>
         <small>${esc(durationText(apiNow() - new Date(p.opened_at)))}</small>
         ${p.job_id ? `<button class="edit go" type="button" data-job="${p.job_id}">${esc(t("overview.go_to_job"))}</button>` : ""}
       </div>`).join("")
-    : `<div class="empty">${esc(t("overview.problems_empty"))}</div>`;
+    : `<div class="empty ok-empty">${icon("ok", "good")}${esc(t("overview.problems_empty"))}</div>`;
 
-  // Makineler
+  // Makineler: durum ve son iş
   $("ov-machines").innerHTML = ids.length
     ? ids.map((id) => {
         const st = machineState(id);
-        const count = jobs.filter((j) => j.machine_id === id).length;
         const active = st.running ? st.row.status.active.length : 0;
-        const meta = [st.row && (st.row.status.system || st.row.status.os), t("jobs.count", { n: count }),
-          st.offlineProblem ? t("overview.unreachable") : !st.online ? offlineWord(st) : active ? t("overview.copying", { n: active }) : ""]
-          .filter(Boolean).join(" · ");
+        let state = t("overview.online"), cls = "on";
+        if (st.offlineProblem) { state = t("overview.unreachable"); cls = "bad"; }
+        else if (!st.online) { state = offlineWord(st); cls = "off"; }
+        else if (active) { state = t("overview.copying", { n: active }); cls = "run"; }
         return `<div class="mach">
-          <span class="dot ${st.online ? "" : "off"}"></span>
-          <span class="nm">${esc(machines[id])}</span>
-          <span class="st">${esc(st.seen ? agoText(st.seen) : t("overview.never_seen"))}</span>
-          <span class="meta">${esc(meta)}</span>
+          ${icon("machine", "m-ic")}
+          <div class="nm"><b>${esc(machines[id])}</b><span>${esc(lastJobText(id))}</span></div>
+          <span class="st ${cls}"><i class="dot"></i>${esc(state)}</span>
         </div>`;
       }).join("")
     : `<div class="empty">${th("overview.machines_empty", { button: `<b>${esc(t("overview.add_machine"))}</b>` })}</div>`;
 
-  renderRuns(ids, today);
+  renderChart(today);
   renderEvents();
 }
 
-function renderRuns(ids, today) {
-  const day = ovDay || today;
-  const d = new Date(day + "T00:00:00");
-  $("ov-day").textContent = day === today ? t("time.today") : t("date.day_month", { day: d.getDate(), month: monthName(d.getMonth()) });
-  $("ov-next").disabled = day >= today;
-  $("ov-daynav").hidden = ovMode !== "day";
-  const legend = (cls, key) => `<span><i class="lg ${cls}"></i>${esc(t(key))}</span>`;
-  $("ov-legend").innerHTML = legend("ok", "overview.legend_ok") + legend("bad", "overview.legend_failed")
-    + legend("live", "overview.legend_running") + (ovMode === "day" ? legend("plan", "overview.legend_planned") : legend("none", "overview.legend_none"));
-
-  if (!jobs.length) { $("ov-runs").innerHTML = `<div class="empty">${th("overview.runs_empty", { button: `<b>${esc(t("overview.add_job"))}</b>` })}</div>`; return; }
-  const groups = ids.filter((id) => jobs.some((j) => j.machine_id === id));
-  const lane = (j, cells) => `<div class="lane"><span class="lbl mono" title="${esc(jobKey(j))}">${esc(j.source)}</span>${cells}</div>`;
-  const head = (id) => {
-    const st = machineState(id);
-    return `<div class="grp"><span class="dot ${st.online ? "" : "off"}"></span>${esc(machines[id])}${st.offlineProblem ? " · " + esc(t("overview.unreachable")) : ""}</div>`;
-  };
-
-  if (ovMode === "14") {
-    const days = [...Array(14)].map((_, i) => { const x = new Date(apiNow()); x.setDate(x.getDate() - 13 + i); return dayKey(x); });
-    const header = `<div class="lane hours"><span></span><div class="cells">${days.map((k) => `<span>${Number(k.slice(8))}</span>`).join("")}</div></div>`;
-    $("ov-runs").innerHTML = header + groups.map((id) => head(id) + jobs.filter((j) => j.machine_id === id).map((j) => {
-      const runs = overview.runs.filter((r) => r.job_id === j.id);
-      const st = statuses[id] && statuses[id].status.jobs.find((x) => x.id === j.id);
-      const cells = days.map((k) => {
-        const dayRuns = runs.filter((r) => r.finished.slice(0, 10) === k);
-        let cls = "none";
-        if (dayRuns.length) cls = dayRuns[dayRuns.length - 1].failed ? "bad" : "ok";
-        if (k === today && st && st.state === "running" && machineState(id).online) cls = "live";
-        const title = dayRuns.length ? t("overview.day_runs", { date: k, n: dayRuns.length }) : t("overview.day_no_runs", { date: k });
-        return `<b class="${cls}" title="${esc(title)}"></b>`;
-      }).join("");
-      return lane(j, `<div class="cells">${cells}</div>`);
-    }).join("")).join("");
-    return;
-  }
-
-  // Günün zaman çizelgesi
-  const start = new Date(day + "T00:00:00").getTime();
-  const span = 86400000;
-  const pct = (t) => Math.min(100, Math.max(0, (t - start) / span * 100));
-  const now = apiNow().getTime();
-  const hours = [...Array(12)].map((_, i) => `<span>${pad(i * 2)}</span>`).join("");
-  let html = `<div class="lane hours"><span></span><div class="ticks">${hours}</div></div>`;
-  html += groups.map((id) => head(id) + jobs.filter((j) => j.machine_id === id).map((j) => {
-    let blocks = overview.runs
-      .filter((r) => r.job_id === j.id)
-      .map((r) => ({ a: new Date(r.started).getTime(), b: new Date(r.finished).getTime(), r }))
-      .filter((x) => x.b >= start && x.a < start + span)
-      .map((x) => `<i class="run ${x.r.failed ? "bad" : "ok"}" style="left:${pct(x.a)}%;width:${Math.max(0.4, pct(x.b) - pct(x.a))}%"
-        title="${esc(t(x.r.failed ? "overview.run_title_failed" : "overview.run_title",
-          { start: timeText(x.r.started).slice(11, 16), end: timeText(x.r.finished).slice(11, 16), files: x.r.files, failed: x.r.failed }))}"></i>`)
-      .join("");
-    const st = statuses[id] && statuses[id].status.jobs.find((x) => x.id === j.id);
-    if (day === today && st && st.state === "running" && st.last_run && machineState(id).online) {
-      const a = new Date(st.last_run).getTime();
-      blocks += `<i class="run live" style="left:${pct(a)}%;width:${Math.max(0.6, pct(now) - pct(a))}%" title="${esc(t("overview.running_title"))}"></i>`;
-    }
-    if (day === today) {
-      const next = nextRun(j.schedule, st && st.last_run);
-      if (next && next.getTime() - now > 60000 && dayKey(next) === today) {   // zamanı gelmiş olanlar "planlı" gösterilmez
-        blocks += `<i class="run plan" style="left:${pct(next.getTime())}%" title="${esc(t("overview.planned_title", { time: pad(next.getHours()) + ":" + pad(next.getMinutes()) }))}"></i>`;
-      }
-    }
-    return lane(j, `<div class="track">${blocks}</div>`);
-  }).join("")).join("");
-  if (day === today) html += `<div class="now" style="--x:${pct(now)}"><b>${pad(apiNow().getHours())}:${pad(apiNow().getMinutes())}</b></div>`;
-  $("ov-runs").innerHTML = `<div class="tl">${html}</div>`;
+// Makinenin son işi: "Belgeler · sürüyor" ya da "Belgeler · başarılı · 2 sa önce"; hiç çalışmadıysa "Henüz yedek yok"
+function lastJobText(id) {
+  const st = machineState(id);
+  const running = st.online && statuses[id] && statuses[id].status.jobs.find((j) => j.state === "running");
+  const job = running && jobs.find((j) => j.id === running.id);
+  if (job) return [jobName(job), t("overview.legend_running")].join(" · ");
+  const runs = overview.runs.filter((r) => r.machine_id === id);
+  const last = runs[runs.length - 1];
+  const lastJob = last && jobs.find((j) => j.id === last.job_id);
+  if (!last) return t("overview.no_runs");
+  return [lastJob ? jobName(lastJob) : "", t(last.failed ? "overview.legend_failed" : "overview.legend_ok"),
+    agoText(new Date(last.finished))].filter(Boolean).join(" · ");
 }
 
-const EVENT_BAD = new Set(["problem", "run_failed"]);
+// Son 14 günün çalışmaları: her gün için başarılı ve hatalı çalışma sayısı (üst üste sütun)
+function renderChart(today) {
+  if (!jobs.length) { $("ov-chart").innerHTML = `<div class="empty">${th("overview.runs_empty", { button: `<b>${esc(t("overview.add_job"))}</b>` })}</div>`; return; }
+  const days = [...Array(14)].map((_, i) => { const x = new Date(apiNow()); x.setDate(x.getDate() - 13 + i); return dayKey(x); });
+  const counts = days.map((k) => {
+    const dayRuns = overview.runs.filter((r) => r.finished.slice(0, 10) === k);
+    return { k, ok: dayRuns.filter((r) => !r.failed).length, bad: dayRuns.filter((r) => r.failed).length };
+  });
+  const max = Math.max(4, ...counts.map((c) => c.ok + c.bad));
+  const top = Math.ceil(max / 4) * 4;   // eksen: 0, 1/2, tepe
+  const bars = counts.map((c) => {
+    const d = new Date(c.k + "T00:00:00");
+    const title = t("overview.chart_title", { date: t("date.day_month", { day: d.getDate(), month: monthName(d.getMonth()) }), ok: c.ok, failed: c.bad });
+    return `<div class="col${c.k === today ? " today" : ""}" title="${esc(title)}">
+      <div class="stack"><i class="b" style="height:${c.bad / top * 100}%"></i><i class="g" style="height:${c.ok / top * 100}%"></i></div>
+      <span>${d.getDate()}</span></div>`;
+  }).join("");
+  $("ov-chart").innerHTML = `
+    <div class="chart">
+      <div class="axis"><span>${top}</span><span>${top / 2}</span><span>0</span></div>
+      <div class="bars">${bars}</div>
+    </div>
+    <div class="legend"><span><i class="lg ok"></i>${esc(t("overview.legend_ok"))}</span><span><i class="lg bad"></i>${esc(t("overview.legend_failed"))}</span></div>`;
+}
+
+const EVENT_BAD = new Set(["problem", "run_failed", "service_crashed", "service_power_loss"]);
+const EVENT_GOOD = new Set(["resolved", "run_ok"]);
 
 // Sorunun kısa açıklaması: dil dosyasındaki "problem.<tür>.detail" yazısı (varsa) + hatanın kendisi (varsa)
 function problemDetail(kind, params) {
@@ -2127,32 +2113,21 @@ function dateTimeText(d) {
   return t("date.datetime", { day: pad(d.getDate()), month: pad(d.getMonth() + 1), year: d.getFullYear(),
     time: pad(d.getHours()) + ":" + pad(d.getMinutes()) });
 }
+// Son 14 günün olayları (en yeni en üstte; kutu kendi içinde kayar)
 function renderEvents() {
-  const day = ovDay || dayKey(apiNow());
-  const d = new Date(day + "T00:00:00");
-  $("ov-events-day").textContent = day === dayKey(apiNow()) ? t("time.today_lower")
-    : t("date.day_month_weekday", { day: d.getDate(), month: monthName(d.getMonth()), weekday: weekdayName(d.getDay()) });
   $("ov-events").innerHTML = overview.events.length
-    ? overview.events.map((e) => `
-      <div class="ev ${EVENT_BAD.has(e.kind) ? "bad" : ""}">
-        <time>${esc(e.time.slice(11, 16))}</time>
-        <div><b>${esc(eventText(e))}</b><span>${esc([e.machine_name, eventDetail(e)].filter(Boolean).join(" · "))}</span></div>
-      </div>`).join("")
+    ? overview.events.map((e) => {
+        const kind = EVENT_BAD.has(e.kind) ? "bad" : EVENT_GOOD.has(e.kind) ? "ok" : "info";
+        return `<div class="ev">
+          ${icon(kind, kind)}
+          <div><b>${esc(eventText(e))}</b><span>${esc([e.machine_name, eventDetail(e)].filter(Boolean).join(" · "))}</span></div>
+          <time title="${esc(dateTimeText(new Date(e.time)))}">${esc(agoText(new Date(e.time)))}</time>
+        </div>`;
+      }).join("")
     : `<div class="empty">${esc(t("overview.events_empty"))}</div>`;
 }
 
-document.querySelectorAll('input[name="ov-mode"]').forEach((input) => input.addEventListener("change", () => {
-  ovMode = input.value;
-  renderOverview();
-}));
-$("ov-prev").addEventListener("click", () => {
-  const d = new Date((ovDay || dayKey(apiNow())) + "T00:00:00"); d.setDate(d.getDate() - 1);
-  ovDay = dayKey(d); loadOverview();
-});
-$("ov-next").addEventListener("click", () => {
-  const d = new Date((ovDay || dayKey(apiNow())) + "T00:00:00"); d.setDate(d.getDate() + 1);
-  ovDay = dayKey(d) >= dayKey(apiNow()) ? null : dayKey(d); loadOverview();
-});
+$("ov-all-machines").addEventListener("click", () => { currentSettings = "machines"; showTab("settings"); });
 $("ov-add-machine").addEventListener("click", () => { currentSettings = "machines"; showTab("settings"); });
 $("ov-problems").addEventListener("click", (e) => {
   const btn = e.target.closest(".go");

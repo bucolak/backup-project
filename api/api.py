@@ -1173,12 +1173,25 @@ def job_dict(job):
             "backup_type": job.backup_type, "keep": job.keep}
 
 
-def check_job_body(db, job, account_id):
-    # Panelden gelen iş: makinesi bu hesabın olmalı, hedef türü yazılmış olmalı
+def same_path(a, b):
+    # Aynı iş kontrolü için iki yol aynı mı: sondaki \ ya da / fark etmez; Windows yolunda (C:\...) büyük/küçük harf de
+    # fark etmez (Linux'ta eder). Paneldeki samePath ile aynı kural.
+    x, y = (a or "").strip().rstrip("\\/"), (b or "").strip().rstrip("\\/")
+    if re.match(r"^[A-Za-z]:", x):
+        return x.replace("/", "\\").lower() == y.replace("/", "\\").lower()
+    return x == y
+
+
+def check_job_body(db, job, account_id, job_id=None):
+    # Panelden gelen iş: makinesi bu hesabın olmalı, hedef türü yazılmış olmalı, aynı makinede aynı kaynak ve hedefle
+    # başka iş olmamalı (servis işleri kaynak + hedefle tanır; ikisi birbirine karışır). job_id: düzenlenen iş
     if db.scalar(select(Machine.id).where(Machine.id == job.get("machine_id"), Machine.account_id == account_id)) is None:
         raise HTTPException(400, "job_machine_not_in_account")
     if not job.get("target_type"):
         raise HTTPException(400, "job_target_type_missing")
+    for other in db.scalars(select(Job).where(Job.machine_id == job["machine_id"], Job.target_type == job["target_type"])):
+        if other.id != job_id and same_path(other.source, job.get("source")) and same_path(other.target, job.get("target")):
+            raise HTTPException(409, "job_duplicate")
     # Bulut hesabı isteyen tür: şirketin sunucuda o türden hesabı olmalı
     if TARGET_TYPES.get(job["target_type"], {}).get("cloud_account") and db.scalar(
             select(CloudAccount.id).where(CloudAccount.account_id == account_id,
@@ -1238,7 +1251,7 @@ def update_job(job_id: int, body: dict = Body(), account_id: int = Depends(requi
     # Panel: işi düzenle. Numarası değişmez: açık sorunları, geçmişi ve kanalları işle birlikte kalır.
     with Session() as db, db.begin():
         job = own_job(db, job_id, account_id)
-        check_job_body(db, body, account_id)
+        check_job_body(db, body, account_id, job_id)
         old_machine, old_source, old_target = job.machine_id, job.source, (job.target_type, job.target)
         fill_job(job, body)
         if job.machine_id != old_machine:
@@ -2163,13 +2176,15 @@ def offline_loop():
 
 
 # ---------------- Genel bakış ----------------
+OVERVIEW_EVENTS = 100   # genel bakıştaki olay listesinin üst sınırı (son 14 gün)
+
+
 @app.get("/overview")
-def overview(day: Optional[str] = None, account_id: int = Depends(require_login)):
-    # Panel: açık sorunlar, son 14 günün çalışmaları ve seçilen günün olayları (gün: YYYY-AA-GG, boşsa bugün).
-    # "now": API'nin saati; panel "son haber" ve zaman çizelgesini buna göre hesaplar.
+def overview(account_id: int = Depends(require_login)):
+    # Panel: açık sorunlar, son 14 günün çalışmaları ve olayları (olaylar en yeni önce, en fazla OVERVIEW_EVENTS tane).
+    # "now": API'nin saati; panel "son haber" ve grafiği buna göre hesaplar.
     now = datetime.now()
-    day = day or now.strftime("%Y-%m-%d")
-    since = min((now - timedelta(days=14)).strftime("%Y-%m-%dT00:00:00"), day + "T00:00:00")   # 14 gün ya da seçilen gün
+    since = (now - timedelta(days=14)).strftime("%Y-%m-%dT00:00:00")
     with Session() as db:
         problems = db.execute(
             select(Problem, Machine.name, Job).join(Machine, Machine.id == Problem.machine_id)
@@ -2179,8 +2194,8 @@ def overview(day: Optional[str] = None, account_id: int = Depends(require_login)
                           .order_by(Run.finished)).all()
         events = db.execute(
             select(Event, Machine.name).outerjoin(Machine, Machine.id == Event.machine_id)
-            .where(Event.account_id == account_id, Event.time >= day + "T00:00:00", Event.time < day + "T99")
-            .order_by(Event.time.desc(), Event.id.desc())).all()
+            .where(Event.account_id == account_id, Event.time >= since)
+            .order_by(Event.time.desc(), Event.id.desc()).limit(OVERVIEW_EVENTS)).all()
     return {
         "now": now.isoformat(timespec="seconds"),
         # job: işin şu anki "kaynak -> hedef" yazısı (makinenin kendisiyle ilgili sorunda boş)
