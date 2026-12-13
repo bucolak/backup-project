@@ -356,6 +356,7 @@ function showTab(name) {
   });
   $("restore-view").hidden = true;
   $("page-crumb").hidden = true;
+  closeMachineDrawer();
   restoreRun++;   // geri yükleme sayfasından çıkıldıysa bekleyen istekler yok sayılsın
   // Sayfa başlığı ve açıklaması, sekmeye göre
   $("page-title").textContent = t("page." + name + ".title");
@@ -489,7 +490,7 @@ function renderRules() {
   ["general", "weekly_report"].forEach((kind) => {
     const box = $("rule-" + kind).querySelector(".rule-channels");
     box.innerHTML = channels.length
-      ? channels.map((c) => `<label><input type="checkbox" value="${esc(c.id)}"${(rules[kind].channel_ids || []).includes(c.id) ? " checked" : ""}><span>${esc(channelLabel(c))}</span></label>`).join("")
+      ? channels.map((c) => `<label class="pick"><input type="checkbox" value="${esc(c.id)}"${(rules[kind].channel_ids || []).includes(c.id) ? " checked" : ""}><span>${esc(channelLabel(c))}</span></label>`).join("")
       : `<p class="hint">${esc(t("rules.no_channels"))}</p>`;
   });
   $("report-weekday").innerHTML = [0, 1, 2, 3, 4, 5, 6].map((d) => `<option value="${d}">${esc(t("weekday." + d))}</option>`).join("");
@@ -527,17 +528,25 @@ function renderChannels() {
   $("channel-error").hidden = !channelsError;
   $("channel-list").hidden = !channelsLoaded;
   $("channel-list").innerHTML = channels.length
-    ? `<table class="tbl"><thead><tr><th>${esc(t("channels.name"))}</th><th>${esc(t("channels.type"))}</th>
-        <th>${esc(t("channels.address"))}</th><th>${esc(t("channels.used"))}</th><th></th></tr></thead><tbody>` +
-      channels.map((c) => `<tr>
-        <td><b>${esc(c.name || "—")}</b></td>
-        <td>${esc(channelTypeLabel(c.type))}</td>
-        <td class="mono">${esc(c.address)}</td>
-        <td>${channelUse(c.id)}</td>
-        <td class="acts"><button class="edit" type="button" data-id="${esc(c.id)}">${esc(t("channels.edit"))}</button><button class="trash" type="button" data-id="${esc(c.id)}" aria-label="${esc(t("channels.remove"))}" title="${esc(t("channels.remove"))}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6"/></svg></button></td>
-      </tr>`).join("") + `</tbody></table>`
+    ? `<div class="ch-grid">` + channels.map((c) => `
+      <div class="chc">
+        <span class="tile ${c.type === "email" ? "mail" : "push"}">${CHANNEL_ICONS[c.type] || CHANNEL_ICONS.other}</span>
+        <div class="chc-t"><b>${esc(c.name || channelTypeLabel(c.type))}</b>
+          <span class="muted small">${esc(channelTypeLabel(c.type))} · <span class="mono">${esc(c.address)}</span></span>
+          <span class="muted small">${esc(countText("channels.used_n", channelUse(c.id)))}</span></div>
+        ${kebab("channel:" + c.id, `<button class="edit" type="button" data-id="${esc(c.id)}">${MENU_ICONS.edit}${esc(t("channels.edit"))}</button><button class="trash" type="button" data-id="${esc(c.id)}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6"/></svg>${esc(t("channels.remove"))}</button>`)}
+      </div>`).join("") + `</div>`
     : `<div class="empty">${esc(t("channels.empty"))}</div>`;
 }
+const CHANNEL_ICONS = {
+  email: '<svg width="19" height="19" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="m3.5 6.5 8.5 6.5 8.5-6.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/></svg>',
+  other: '<svg width="19" height="19" viewBox="0 0 24 24" aria-hidden="true"><rect x="6.5" y="2.5" width="11" height="19" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M11 18h2" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>',
+};
+$("channel-add-btn").addEventListener("click", () => {
+  fillChannelForm(null);
+  $("channel-form").scrollIntoView({ block: "center", behavior: "smooth" });
+  $("channel-name").focus({ preventScroll: true });
+});
 
 // Kanal formu: yeni kanal ya da düzenlenen kanal (channel: {id, name, type, address})
 function fillChannelForm(channel) {
@@ -669,28 +678,143 @@ function machineRow(m) {
     status: stopped
       ? `<span class="dot off"></span> ${esc(t("machines.stopped"))}<span class="row-note stuck">${esc(t("machines.stopped_note"))}</span>`
       : `<span class="dot ${st.online ? "" : "off"}"></span> ${esc(capitalize(st.online ? t("machines.online") : st.seen ? offlineWord(st) : t("overview.never_seen")))}${st.online || !st.seen || st.shutdown ? "" : offlineTip()}${shutdownNote}`,
-    acts: `<button class="edit" type="button" data-id="${esc(m.id)}">${esc(t("machines.rename"))}</button><button class="edit removal-code" type="button" data-id="${esc(m.id)}">${esc(t("machines.removal_code"))}</button><button class="trash" type="button" data-id="${esc(m.id)}" aria-label="${esc(t("machines.remove"))}" title="${esc(t("machines.remove"))}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6"/></svg></button>`
+    acts: `<button class="edit" type="button" data-id="${esc(m.id)}">${MENU_ICONS.edit}${esc(t("machines.rename"))}</button><button class="edit removal-code" type="button" data-id="${esc(m.id)}">${MENU_ICONS.key}${esc(t("machines.removal_code"))}</button><button class="trash" type="button" data-id="${esc(m.id)}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6"/></svg>${esc(t("machines.remove"))}</button>`
   };
 }
+
+// Menü ikonları ve "⋯" menüsü (satır işlemleri). Liste birkaç saniyede bir yeniden çizildiği için açık menü
+// openMenu'da tutulur, yeniden çizimde açık kalır.
+const MENU_ICONS = {
+  edit: '<svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/></svg>',
+  key: '<svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="15" r="4" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="m11 12 8-8M16 7l3 3" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>',
+};
+let openMenu = null;
+function kebab(key, items) {
+  const open = openMenu === key;
+  return `<div class="kebab-wrap"><button class="kebab" type="button" data-menu="${esc(key)}" aria-haspopup="menu" aria-expanded="${open}" aria-label="${esc(t("machines.actions"))}">
+    <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.7" fill="currentColor"/><circle cx="12" cy="12" r="1.7" fill="currentColor"/><circle cx="19" cy="12" r="1.7" fill="currentColor"/></svg></button>
+    <div class="kmenu" role="menu"${open ? "" : " hidden"}>${items}</div></div>`;
+}
+document.addEventListener("click", (e) => {
+  const button = e.target.closest(".kebab");
+  const next = button && openMenu !== button.dataset.menu ? button.dataset.menu : null;
+  if (openMenu === next) return;
+  openMenu = next;
+  document.querySelectorAll(".kebab").forEach((k) => {
+    const open = k.dataset.menu === openMenu;
+    k.setAttribute("aria-expanded", String(open));
+    k.nextElementSibling.hidden = !open;
+  });
+});
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && openMenu) { openMenu = null; document.querySelectorAll(".kmenu").forEach((m) => { m.hidden = true; }); } });
+
+// Makinenin işletim sistemi Linux mu (ikon için)
+const isLinux = (id) => /linux|ubuntu|debian|fedora|centos|rhel|rocky|mint|suse|arch/i.test(systemLine(id));
+const machineIcon = (id) => isLinux(id)
+  ? '<svg width="19" height="19" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3.5" width="16" height="7" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.9"/><rect x="4" y="13.5" width="16" height="7" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.9"/><circle cx="8" cy="7" r="1" fill="currentColor"/><circle cx="8" cy="17" r="1" fill="currentColor"/></svg>'
+  : '<svg width="19" height="19" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M8 20h8M12 16v4" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>';
 
 function renderMachines() {
   const list = machineList;
   $("machine-count").textContent = list.length ? t("machines.count", { n: list.length }) : "";
   $("machine-list").innerHTML = list.length
-    ? `<table class="tbl"><thead><tr><th>${esc(t("machines.col_name"))}</th><th>${esc(t("machines.col_status"))}</th>
-        <th>${esc(t("machines.col_jobs"))}</th><th>${esc(t("machines.col_added"))}</th><th></th></tr></thead><tbody>` +
+    ? `<div class="mhead"><span></span><span>${esc(t("machines.col_name"))}</span><span>${esc(t("machines.col_status"))}</span>
+        <span>${esc(t("machines.col_jobs"))}</span><span>${esc(t("machines.col_added"))}</span><span></span></div>` +
       list.map((m) => {
         const row = machineRow(m);
-        return `<tr class="${row.cls}">
-        <td><b>${esc(m.name)}</b>${systemLine(m.id) ? `<span class="machine-sub">${esc(systemLine(m.id))}</span>` : ""}</td>
-        <td>${row.status}</td>
-        <td>${m.removal_requested_at ? "—" : jobs.filter((j) => j.machine_id === m.id).length}</td>
-        <td class="muted nowrap">${esc(m.created_at ? dateText(m.created_at) : "—")}</td>
-        <td class="acts">${row.acts}</td>
-      </tr>`;
-      }).join("") + `</tbody></table>`
+        return `<div class="mrow ${row.cls}" data-machine="${esc(m.id)}" tabindex="0" role="button" aria-label="${esc(t("machines.details_of", { name: m.name }))}">
+        <span class="tile${isLinux(m.id) ? " lin" : ""}">${machineIcon(m.id)}</span>
+        <span class="nm"><b>${esc(m.name)}</b>${systemLine(m.id) ? `<span class="machine-sub">${esc(systemLine(m.id))}</span>` : ""}</span>
+        <span class="mst">${row.status}</span>
+        <span class="muted">${m.removal_requested_at ? "—" : esc(countText("overview.sum_jobs", jobs.filter((j) => j.machine_id === m.id).length))}</span>
+        <span class="muted small nowrap">${esc(m.created_at ? dateText(m.created_at) : "—")}</span>
+        <span class="macts">${row.acts ? kebab("machine:" + m.id, row.acts) : ""}</span>
+      </div>`;
+      }).join("")
     : `<div class="empty">${esc(t("machines.empty"))}</div>`;
+  renderMachineDrawer();
 }
+
+// ---- Makine paneli: satıra tıklayınca sağdan açılır ----
+// Makinenin durumu ve bilgileri, açık sorunları, işleri ve son olayları; altta işlemler (menüdekilerle aynı)
+let drawerMachine = null;
+function openMachineDrawer(id) {
+  drawerMachine = id;
+  $("mdrawer").hidden = false;
+  $("mdrawer-backdrop").hidden = false;
+  renderMachineDrawer();
+  $("mdrawer-close").focus();
+}
+function closeMachineDrawer() {
+  if (!drawerMachine) return;
+  const id = drawerMachine;
+  drawerMachine = null;
+  $("mdrawer").hidden = true;
+  $("mdrawer-backdrop").hidden = true;
+  const row = document.querySelector(`.mrow[data-machine="${CSS.escape(id)}"]`);
+  if (row) row.focus();
+}
+function renderMachineDrawer() {
+  if (!drawerMachine) return;
+  const m = machineList.find((x) => x.id === drawerMachine);
+  if (!m) { closeMachineDrawer(); return; }
+  const st = machineState(m.id);
+  const row = machineRow(m);
+  const problems = overview ? overview.problems.filter((p) => p.machine_id === m.id) : [];
+  const mjobs = jobs.filter((j) => j.machine_id === m.id);
+  const events = overview ? overview.events.filter((e) => e.machine_id === m.id).slice(0, 6) : [];
+  $("mdrawer-title").textContent = m.name;
+  const meta = [systemLine(m.id), st.seen ? t("machines.last_seen", { time: agoText(st.seen) }) : t("overview.never_seen"),
+    m.created_at ? t("machines.added", { date: dateText(m.created_at) }) : ""].filter(Boolean);
+  $("mdrawer-body").innerHTML = `
+    <div class="md-top"><span class="tile big${isLinux(m.id) ? " lin" : ""}">${machineIcon(m.id)}</span>
+      <div><div class="mst">${row.status}</div>${meta.map((x) => `<div class="muted small">${esc(x)}</div>`).join("")}</div></div>
+    <section class="md-sec"><h3>${esc(t("overview.problems"))}</h3>
+      ${problems.length ? problems.map((p) => `<div class="md-prob">${icon(p.kind === "no_success" || p.kind === "offline" ? "warn" : "bad", p.kind === "no_success" || p.kind === "offline" ? "warn" : "bad")}
+        <div><b>${esc(t("problem." + p.kind + ".title"))}</b><span>${esc([p.job, problemDetail(p.kind, p.params)].filter(Boolean).join(" · "))}</span></div></div>`).join("")
+        : `<p class="md-empty">${icon("ok", "good")}${esc(t("overview.problems_empty"))}</p>`}
+    </section>
+    <section class="md-sec"><div class="md-head"><h3>${esc(t("tab.jobs"))} <span class="muted">· ${mjobs.length}</span></h3>
+      ${mjobs.length ? `<button class="more" type="button" data-go="jobs">${esc(t("machines.show_in_jobs"))}</button>` : ""}</div>
+      ${mjobs.length ? mjobs.map((j) => {
+        const s = statuses[m.id] && statuses[m.id].status.jobs.find((x) => x.id === j.id);
+        return `<div class="md-job"><div class="md-path"><span class="mono">${esc(j.source)}</span><span class="muted small">→ ${esc(typeLabel(j.target_type))} · <span class="mono">${esc(j.target)}</span></span></div>
+          <div class="md-jr">${jobBadge(j, s)}<span class="muted small">${esc(s && s.last_run ? agoText(new Date(s.last_run)) : scheduleText(j.schedule))}</span></div></div>`;
+      }).join("") : `<p class="md-empty">${esc(t("machines.no_jobs"))}</p>`}
+    </section>
+    <section class="md-sec"><div class="md-head"><h3>${esc(t("machines.events"))}</h3>
+      <button class="more" type="button" data-go="logs">${esc(t("machines.show_in_logs"))}</button></div>
+      ${events.length ? events.map((e) => {
+        const kind = EVENT_BAD.has(e.kind) ? "bad" : EVENT_GOOD.has(e.kind) ? "ok" : "info";
+        return `<div class="ev">${icon(kind, kind)}<div><b>${esc(eventText(e))}</b><span>${esc(eventDetail(e) || "")}</span></div>
+          <time title="${esc(dateTimeText(new Date(e.time)))}">${esc(agoText(new Date(e.time)))}</time></div>`;
+      }).join("") : `<p class="md-empty">${esc(t("overview.events_empty"))}</p>`}
+    </section>
+    ${row.acts ? `<div class="md-acts">${row.acts}</div>` : ""}`;
+}
+$("mdrawer-close").addEventListener("click", closeMachineDrawer);
+$("mdrawer-backdrop").addEventListener("click", closeMachineDrawer);
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && drawerMachine && !openMenu) closeMachineDrawer(); });
+$("mdrawer-body").addEventListener("click", (e) => {
+  const go = e.target.closest("[data-go]");
+  if (go) {
+    const id = drawerMachine;
+    closeMachineDrawer();
+    if (go.dataset.go === "jobs") {
+      showTab("jobs");
+      $("job-state").value = ""; $("job-search").value = "";
+      $("job-machine").value = id;
+      render();
+    } else {
+      showTab("logs");
+      $("log-client").value = id;
+      syncDropdowns();
+      loadLogs();
+    }
+    return;
+  }
+  machineAction(e);
+});
 
 // ---- Kaldırılan makineler ----
 // Hesaptan çıkmış makineler (en son kaldırılan en üstte): ne zaman, nasıl. Çarpı: listeden silinir (onay sorulmaz);
@@ -706,6 +830,7 @@ function loadRemoved() {
 
 function renderRemoved() {
   $("removed-box").hidden = !removedList.length;
+  $("removed-count").textContent = removedList.length;
   $("removed-list").innerHTML = removedList.length
     ? `<table class="tbl"><thead><tr><th>${esc(t("machines.col_name"))}</th><th>${esc(t("machines.removed_col_at"))}</th>
         <th>${esc(t("machines.removed_col_how"))}</th><th></th></tr></thead><tbody>` +
@@ -731,6 +856,12 @@ $("removed-list").addEventListener("click", (e) => {
   $("removed-error").hidden = true;
   machineRequest("DELETE", "/removed-machines/" + encodeURIComponent(btn.dataset.id))
     .then((status) => { if (status === 200 || status === 404) loadRemoved(); else removedFail(status); });
+});
+
+$("removed-toggle").addEventListener("click", () => {
+  const open = $("removed-body").hidden;
+  $("removed-body").hidden = !open;
+  $("removed-toggle").setAttribute("aria-expanded", String(open));
 });
 
 $("removed-delete-all").addEventListener("click", () => {
@@ -768,16 +899,24 @@ function loadEnroll() {
 
 function renderEnroll() {
   $("enroll-list").innerHTML = enrollCodes.length
-    ? `<h3>${esc(t("machines.enroll_pending"))}</h3><table class="tbl"><thead><tr><th>${esc(t("machines.col_name"))}</th>
-        <th>${esc(t("machines.enroll_code"))}</th><th>${esc(t("machines.enroll_valid_col"))}</th><th></th></tr></thead><tbody>` +
-      enrollCodes.map((c) => `<tr>
-        <td>${c.name ? `<b>${esc(c.name)}</b>` : `<span class="muted">${esc(t("machines.enroll_hostname"))}</span>`}</td>
-        <td class="mono">${esc(c.code)}</td>
-        <td class="muted">${esc(durationText(new Date(c.expires_at) - new Date()))}</td>
-        <td class="acts"><button class="edit cancel-code" type="button" data-code="${esc(c.code)}">${esc(t("machines.enroll_cancel"))}</button></td>
-      </tr>`).join("") + `</tbody></table>`
+    ? `<h3>${esc(t("machines.enroll_pending"))}</h3>` + enrollCodes.map((c) => `
+      <div class="pend">
+        <div class="pend-t">${c.name ? `<b>${esc(c.name)}</b>` : `<span class="muted">${esc(t("machines.enroll_hostname"))}</span>`}
+          <span class="mono">${esc(c.code)}</span></div>
+        <span class="muted small" title="${esc(t("machines.enroll_valid_col"))}">${esc(durationText(new Date(c.expires_at) - new Date()))}</span>
+        <button class="edit cancel-code" type="button" data-code="${esc(c.code)}">${esc(t("machines.enroll_cancel"))}</button>
+      </div>`).join("")
     : "";
 }
+
+// Kurulum adımı: Windows / Linux sekmeleri
+document.querySelectorAll(".os-tab").forEach((tab) => tab.addEventListener("click", () => {
+  document.querySelectorAll(".os-tab").forEach((x) => {
+    const on = x === tab;
+    x.setAttribute("aria-selected", String(on));
+    $(x.getAttribute("aria-controls")).hidden = !on;
+  });
+}));
 
 function showEnrollCode(c) {
   $("enroll-for").textContent = c.name ? t("machines.enroll_for", { name: c.name }) : t("machines.enroll_for_host");
@@ -886,6 +1025,18 @@ $("dialog-copy").addEventListener("click", () => {
 });
 
 $("machine-list").addEventListener("click", (e) => {
+  if (e.target.closest(".kebab")) return;   // menü (genel tıklama dinleyicisi açar/kapatır)
+  const row = e.target.closest(".mrow");
+  if (row && !e.target.closest(".macts")) { openMachineDrawer(row.dataset.machine); return; }
+  machineAction(e);
+});
+$("machine-list").addEventListener("keydown", (e) => {
+  const row = e.target.classList && e.target.classList.contains("mrow") ? e.target : null;
+  if (row && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); openMachineDrawer(row.dataset.machine); }
+});
+
+// Makine işlemleri (satırdaki menü ve makine paneli): adını değiştir, kaldırma kodu, hesaptan çıkar, yine de kaldır
+function machineAction(e) {
   const forgetBtn = e.target.closest(".forget");
   const codeBtn = e.target.closest(".removal-code");
   const editBtn = forgetBtn || codeBtn ? null : e.target.closest(".edit");
@@ -941,7 +1092,7 @@ $("machine-list").addEventListener("click", (e) => {
   askConfirm({ title: t("machines.remove_title", { name }), text: t("machines.remove_text"), ok: t("machines.remove_button") })
     .then((yes) => yes && machineRequest("DELETE", "/machines/" + encodeURIComponent(id)))
     .then((status) => { if (status === 200) { loadMachines(); load(); } else if (status !== false) fail(status); });   // false: vazgeçildi
-});
+}
 
 // Kaldırılmakta olan makine varken liste 5 saniyede bir yenilenir: servis kendini kaldırınca satır düşsün
 setInterval(() => {
@@ -1909,11 +2060,17 @@ function showApp(firstSettings) {
   }
 }
 
+// Avatar için baş harfler: "Balaban Yazılım" -> "BY", "bucolak" -> "B"
+function initials(text) {
+  return text.trim().split(/\s+/).slice(0, 2).map((w) => w.charAt(0).toLocaleUpperCase(t("app.html_lang"))).join("");
+}
+
 function loadAccount() {
   apiJson("/account").then((account) => {
     $("user-company").textContent = account.company || "";
     $("user-name").textContent = account.username;
     $("account-company").textContent = account.company || "—";
+    $("account-avatar").textContent = initials(account.company || account.username);
     $("account-name").textContent = account.username;
     $("account-email").textContent = account.email || "—";
     $("account-created").textContent = account.created_at ? dateText(account.created_at) : "—";
@@ -2036,6 +2193,7 @@ function loadOverview() {
       clockOffset = new Date(data.now) - Date.now();
       $("ov-error").hidden = true;
       renderOverview();
+      renderMachineDrawer();
     })
     .catch((error) => {
       $("ov-error").textContent = t("overview.load_failed", { error: error.message });

@@ -343,54 +343,71 @@
 
   <div id="settings-view" hidden>
     <div class="settings">
+      <!-- Ayarların kendi menüsü: üstte sekmeler -->
       <nav class="subnav" data-t-aria-label="tab.settings">
-        <button type="button" class="sub" id="sub-machines" data-t="settings.nav_machines"></button>
-        <button type="button" class="sub" id="sub-channels" data-t="settings.nav_channels"></button>
-        <button type="button" class="sub" id="sub-account" data-t="settings.nav_account"></button>
+        <button type="button" class="sub" id="sub-machines"><svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M8 20h8M12 16v4" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg><span data-t="settings.nav_machines"></span></button>
+        <button type="button" class="sub" id="sub-channels"><svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15zM10 20.5h4" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg><span data-t="settings.nav_channels"></span></button>
+        <button type="button" class="sub" id="sub-account"><svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M4 21a8 8 0 0 1 16 0" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg><span data-t="settings.nav_account"></span></button>
       </nav>
       <div class="panes">
-        <div id="pane-machines" class="pane">
-          <section class="box">
-            <div class="box-head"><h2 data-t="settings.nav_machines"></h2><span class="hint" id="machine-count"></span></div>
-            <p class="error" id="machine-error" role="alert" hidden></p>
-            <div id="machine-list"></div>
-          </section>
-          <!-- Kaldırılan makineler: hesaptan çıkmış makineler (çarpı: listeden sil; boşsa kart görünmez) -->
-          <section class="box" id="removed-box" hidden>
-            <div class="box-head"><h2 data-t="machines.removed_title"></h2>
-              <button class="edit" type="button" id="removed-delete-all" data-t="machines.delete_all"></button></div>
-            <p class="error" id="removed-error" role="alert" hidden></p>
-            <div id="removed-list"></div>
-          </section>
-          <section class="box enroll">
-            <div class="box-head"><h2 data-t="machines.add_title"></h2><span class="hint" data-t="machines.add_hint"></span></div>
-            <form class="enroll-form" id="enroll-form" novalidate>
-              <div class="field">
-                <label for="enroll-name" data-t="machines.enroll_name"></label>
-                <input type="text" id="enroll-name" data-t-placeholder="machines.name_placeholder" autocomplete="off" spellcheck="false">
+        <!-- Makineler: solda liste (satıra tıklayınca makinenin paneli açılır), sağda "Makine ekle" -->
+        <div id="pane-machines" class="pane two-col">
+          <div class="col">
+            <section class="box">
+              <div class="box-head"><h2 data-t="settings.nav_machines"></h2><span class="hint" id="machine-count"></span></div>
+              <p class="error" id="machine-error" role="alert" hidden></p>
+              <div id="machine-list"></div>
+            </section>
+            <!-- Kaldırılan makineler: hesaptan çıkmış makineler; kapalı başlar (boşsa kart görünmez) -->
+            <section class="box" id="removed-box" hidden>
+              <button class="fold-head" type="button" id="removed-toggle" aria-expanded="false" aria-controls="removed-body">
+                <h2 data-t="machines.removed_title"></h2><span class="pill" id="removed-count"></span>
+                <svg class="chev" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </button>
+              <div id="removed-body" hidden>
+                <div class="fold-acts"><button class="edit" type="button" id="removed-delete-all" data-t="machines.delete_all"></button></div>
+                <p class="error" id="removed-error" role="alert" hidden></p>
+                <div id="removed-list"></div>
               </div>
-              <button class="btn primary" type="submit" data-t="machines.enroll_create"></button>
-              <span class="hint" data-t="machines.enroll_name_hint"></span>
+            </section>
+          </div>
+          <section class="box enroll">
+            <div class="box-head"><h2 data-t="machines.add_title"></h2></div>
+            <form class="vsteps" id="enroll-form" novalidate>
+              <div class="vs s1"><span class="num"><i>1</i><svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12.5 4.5 4.5L19 7.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+                <div class="field"><label for="enroll-name" data-t="machines.step_name"></label>
+                  <input type="text" id="enroll-name" data-t-placeholder="machines.name_placeholder" autocomplete="off" spellcheck="false">
+                  <span class="hint" data-t="machines.enroll_name_hint"></span></div></div>
+              <div class="vs s2"><span class="num"><i>2</i><svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12.5 4.5 4.5L19 7.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+                <div><b data-t="machines.step_code"></b><p class="hint" data-t="machines.add_hint"></p>
+                  <button class="btn primary" type="submit" data-t="machines.enroll_create"></button></div></div>
+              <div class="vs s3"><span class="num"><i>3</i></span>
+                <div><b data-t="machines.step_install"></b><p class="hint" data-t="machines.step_install_hint"></p>
+                  <div class="enroll-new" id="enroll-new" hidden>
+                    <span class="hint" id="enroll-for"></span>
+                    <div class="enroll-code"><code class="mono" id="enroll-code"></code>
+                      <button class="btn" type="button" data-copy="enroll-code" data-t="common.copy"></button></div>
+                    <span class="hint" id="enroll-valid"></span>
+                    <div class="os-tabs" role="tablist">
+                      <button type="button" role="tab" class="os-tab" id="os-tab-windows" aria-selected="true" aria-controls="os-windows" data-t="machines.windows"></button>
+                      <button type="button" role="tab" class="os-tab" id="os-tab-linux" aria-selected="false" aria-controls="os-linux" data-t="machines.linux"></button>
+                    </div>
+                    <div class="os" id="os-windows" role="tabpanel"><p class="hint" data-t="machines.windows_hint"></p>
+                      <a class="btn primary" id="windows-download" download data-t="machines.windows_download"></a></div>
+                    <div class="os" id="os-linux" role="tabpanel" hidden><p class="hint" data-t="machines.linux_hint"></p>
+                      <div class="cmd"><code class="mono" id="linux-command"></code><button class="btn" type="button" data-copy="linux-command" data-t="common.copy"></button></div></div>
+                  </div></div></div>
             </form>
             <p class="error" id="enroll-error" role="alert" hidden></p>
-            <div class="enroll-new" id="enroll-new" hidden>
-              <div class="enroll-code"><span id="enroll-for"></span><code class="mono" id="enroll-code"></code>
-                <button class="btn" type="button" data-copy="enroll-code" data-t="common.copy"></button>
-                <span class="hint" id="enroll-valid"></span></div>
-              <div class="enroll-os">
-                <div class="os"><b data-t="machines.windows"></b><p class="hint" data-t="machines.windows_hint"></p>
-                  <a class="btn primary" id="windows-download" download data-t="machines.windows_download"></a></div>
-                <div class="os"><b data-t="machines.linux"></b><p class="hint" data-t="machines.linux_hint"></p>
-                  <div class="cmd"><code class="mono" id="linux-command"></code><button class="btn" type="button" data-copy="linux-command" data-t="common.copy"></button></div></div>
-              </div>
-            </div>
             <div id="enroll-list"></div>
           </section>
         </div>
 
+        <!-- Bildirimler: kanallar (kart), kanal formu, kurallar (alt alta) -->
         <div id="pane-channels" class="pane" hidden>
           <section class="box">
-            <div class="box-head"><h2 data-t="settings.channels_title"></h2><span class="hint" data-t="settings.channels_hint"></span></div>
+            <div class="box-head"><div><h2 data-t="settings.channels_title"></h2><p class="hint" data-t="settings.channels_hint"></p></div>
+              <button class="btn primary" type="button" id="channel-add-btn"><svg width="15" height="15" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg><span data-t="channels.add_title"></span></button></div>
             <p class="error" id="channel-error" role="alert" hidden></p>
             <div id="channel-list"></div>
           </section>
@@ -418,80 +435,97 @@
               <button class="btn primary" type="submit" id="channel-submit"></button>
             </div>
           </form>
-          <!-- Genel bildirimler: makine olayları ve kendi kanalı seçilmemiş işler bu kanallara -->
-          <form class="box pair-form rule-form" id="rule-general" novalidate>
-            <h2 data-t="rules.general"></h2>
-            <p class="hint" data-t="rules.general_hint"></p>
-            <div class="days rule-channels"></div>
-            <p class="error" role="alert" hidden></p>
-            <p class="ok-msg" role="status" hidden></p>
-            <div class="actions"><button class="btn primary" type="submit" data-t="common.save"></button></div>
-          </form>
-          <!-- Haftalık rapor: gün, saat ve kanallar (kanal seçilmezse kapalı) -->
-          <form class="box pair-form rule-form" id="rule-weekly_report" novalidate>
-            <h2 data-t="rules.report"></h2>
-            <p class="hint" data-t="rules.report_hint"></p>
-            <div class="filters">
-              <div class="field">
-                <label for="report-weekday" data-t="rules.weekday"></label>
-                <select id="report-weekday"></select>
+          <section class="box">
+            <div class="box-head"><div><h2 data-t="rules.title"></h2><p class="hint" data-t="rules.desc"></p></div></div>
+            <!-- Genel bildirimler: makine olayları ve kendi kanalı seçilmemiş işler bu kanallara -->
+            <form class="srow rule-form" id="rule-general" novalidate>
+              <div class="srow-l"><h3 data-t="rules.general"></h3><p class="hint" data-t="rules.general_hint"></p></div>
+              <div class="srow-r">
+                <div class="chips rule-channels"></div>
+                <p class="error" role="alert" hidden></p>
+                <p class="ok-msg" role="status" hidden></p>
+                <div class="actions"><button class="btn primary" type="submit" data-t="common.save"></button></div>
               </div>
-              <div class="field">
-                <label for="report-time" data-t="rules.time"></label>
-                <input type="time" id="report-time" value="09:00">
+            </form>
+            <!-- Haftalık rapor: gün, saat ve kanallar (kanal seçilmezse kapalı) -->
+            <form class="srow rule-form" id="rule-weekly_report" novalidate>
+              <div class="srow-l"><h3 data-t="rules.report"></h3><p class="hint" data-t="rules.report_hint"></p></div>
+              <div class="srow-r">
+                <div class="inline-fields">
+                  <div class="field"><label for="report-weekday" data-t="rules.weekday"></label><select id="report-weekday"></select></div>
+                  <div class="field"><label for="report-time" data-t="rules.time"></label><input type="time" id="report-time" value="09:00"></div>
+                </div>
+                <div class="chips rule-channels"></div>
+                <p class="error" role="alert" hidden></p>
+                <p class="ok-msg" role="status" hidden></p>
+                <div class="actions"><button class="btn primary" type="submit" data-t="common.save"></button></div>
               </div>
-            </div>
-            <div class="days rule-channels"></div>
-            <p class="error" role="alert" hidden></p>
-            <p class="ok-msg" role="status" hidden></p>
-            <div class="actions"><button class="btn primary" type="submit" data-t="common.save"></button></div>
-          </form>
+            </form>
+          </section>
         </div>
 
+        <!-- Hesap: profil kartı, tercihler, güvenlik -->
         <div id="pane-account" class="pane" hidden>
-          <section class="box">
-            <div class="box-head"><h2 data-t="settings.account_title"></h2></div>
-            <div class="kv"><span data-t="signup.company"></span><b id="account-company"></b>
-              <span data-t="settings.username"></span><b id="account-name"></b>
-              <span data-t="signup.email"></span><span><span id="account-email"></span> <span class="tag-ok" id="account-verified" data-t="settings.verified" hidden></span></span>
-              <span data-t="settings.created"></span><span id="account-created"></span></div>
-          </section>
-          <section class="box">
-            <div class="box-head"><h2 data-t="settings.language"></h2><span class="hint" data-t="settings.language_hint"></span></div>
-            <div class="sessions"><div class="field"><select id="account-language" data-t-aria-label="settings.language"></select></div></div>
-          </section>
-          <section class="box">
-            <div class="box-head"><h2 data-t="settings.sessions_title"></h2><span class="hint" data-t="settings.sessions_hint"></span></div>
-            <div class="sessions">
-              <div><b id="account-sessions"></b><p class="hint" data-t="settings.sessions_desc"></p></div>
-              <button class="btn" type="button" id="logout-all" data-t="settings.logout_all"></button>
+          <section class="box profile">
+            <div class="avatar" id="account-avatar" aria-hidden="true"></div>
+            <div>
+              <h2 id="account-company"></h2>
+              <div class="muted"><span id="account-name"></span> · <span id="account-email"></span>
+                <span class="verified" id="account-verified" hidden><svg width="13" height="13" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12.5 4.5 4.5L19 7.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg><span data-t="settings.verified"></span></span></div>
+              <div class="hint"><span data-t="settings.created"></span>: <span id="account-created"></span></div>
             </div>
           </section>
-          <form class="box pair-form" id="password-form" novalidate>
-            <h2 data-t="settings.pw_title"></h2>
-            <div class="filters">
-              <div class="field">
-                <label for="pw-current" data-t="settings.pw_current"></label>
-                <input type="password" id="pw-current" autocomplete="current-password">
-              </div>
-              <div class="field">
-                <label for="pw-new" data-t="settings.pw_new"></label>
-                <input type="password" id="pw-new" autocomplete="new-password">
-              </div>
-              <div class="field">
-                <label for="pw-new2" data-t="settings.pw_new2"></label>
-                <input type="password" id="pw-new2" autocomplete="new-password">
+          <section class="box">
+            <div class="box-head"><h2 data-t="settings.preferences"></h2></div>
+            <div class="srow">
+              <div class="srow-l"><h3 data-t="settings.language"></h3><p class="hint" data-t="settings.language_hint"></p></div>
+              <div class="srow-r"><select id="account-language" data-t-aria-label="settings.language"></select></div>
+            </div>
+          </section>
+          <section class="box">
+            <div class="box-head"><h2 data-t="settings.security"></h2></div>
+            <div class="srow">
+              <div class="srow-l"><h3 data-t="settings.password"></h3><p class="hint" data-t="settings.pw_hint"></p></div>
+              <div class="srow-r">
+                <details class="pw-details">
+                  <summary class="btn"><svg width="15" height="15" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10.5" width="14" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M8 10.5V8a4 4 0 0 1 8 0v2.5" fill="none" stroke="currentColor" stroke-width="1.9"/></svg><span data-t="settings.pw_title"></span></summary>
+                  <form class="pw-form" id="password-form" novalidate>
+                    <div class="field">
+                      <label for="pw-current" data-t="settings.pw_current"></label>
+                      <input type="password" id="pw-current" autocomplete="current-password">
+                    </div>
+                    <div class="field">
+                      <label for="pw-new" data-t="settings.pw_new"></label>
+                      <input type="password" id="pw-new" autocomplete="new-password">
+                    </div>
+                    <div class="field">
+                      <label for="pw-new2" data-t="settings.pw_new2"></label>
+                      <input type="password" id="pw-new2" autocomplete="new-password">
+                    </div>
+                    <p class="error" id="pw-error" role="alert" hidden></p>
+                    <p class="ok-msg" id="pw-ok" role="status" hidden></p>
+                    <div class="actions"><button class="btn primary" type="submit" id="pw-submit" data-t="settings.pw_submit"></button></div>
+                  </form>
+                </details>
               </div>
             </div>
-            <p class="hint" data-t="settings.pw_hint"></p>
-            <p class="error" id="pw-error" role="alert" hidden></p>
-            <p class="ok-msg" id="pw-ok" role="status" hidden></p>
-            <div class="actions"><button class="btn primary" type="submit" id="pw-submit" data-t="settings.pw_submit"></button></div>
-          </form>
+            <div class="srow">
+              <div class="srow-l"><h3 data-t="settings.sessions_title"></h3><p class="hint" data-t="settings.sessions_desc"></p></div>
+              <div class="srow-r sessions-r"><b id="account-sessions"></b>
+                <button class="btn danger-line" type="button" id="logout-all" data-t="settings.logout_all"></button></div>
+            </div>
+          </section>
         </div>
       </div>
     </div>
   </div>
+
+  <!-- Makine paneli: Ayarlar > Makineler'de satıra tıklayınca sağdan açılır -->
+  <div class="drawer-backdrop" id="mdrawer-backdrop" hidden></div>
+  <aside class="drawer mdrawer" id="mdrawer" hidden role="dialog" aria-modal="true" aria-labelledby="mdrawer-title">
+    <div class="drawer-head"><h2 id="mdrawer-title"></h2><button class="del" type="button" id="mdrawer-close" data-t-aria-label="common.close">×</button></div>
+    <div id="mdrawer-body"></div>
+  </aside>
   </main>
 </div>
 
