@@ -725,7 +725,8 @@ function renderMachines() {
         <span>${esc(t("machines.col_jobs"))}</span><span>${esc(t("machines.col_added"))}</span><span></span></div>` +
       list.map((m) => {
         const row = machineRow(m);
-        return `<div class="mrow ${row.cls}" data-machine="${esc(m.id)}" tabindex="0" role="button" aria-label="${esc(t("machines.details_of", { name: m.name }))}">
+        const lit = Date.now() < flashRows.until && flashRows.ids.includes(m.id) ? " flash" : "";
+        return `<div class="mrow ${row.cls}${lit}" data-machine="${esc(m.id)}" tabindex="0" role="button" aria-label="${esc(t("machines.details_of", { name: m.name }))}">
         <span class="tile${isLinux(m.id) ? " lin" : ""}">${machineIcon(m.id)}</span>
         <span class="nm"><b>${esc(m.name)}</b>${systemLine(m.id) ? `<span class="machine-sub">${esc(systemLine(m.id))}</span>` : ""}</span>
         <span class="mst">${row.status}</span>
@@ -2335,12 +2336,15 @@ function renderOverview() {
   // Özet satırı: makine, çevrimiçi, iş, sorun sayıları
   const online = ids.filter((id) => machineState(id).online).length;
   const problems = overview.problems.length;
+  // Her biri tıklanabilir: gidilen yerde neye bakılacağı kısa süre vurgulanır
   $("ov-summary").innerHTML = `
-    <span>${icon("machine")}${esc(countText("overview.sum_machines", ids.length))}</span>
-    <span><i class="dot ${online ? "" : "off"}"></i>${esc(countText("overview.sum_online", online))}</span>
-    <span>${icon("job")}${esc(countText("overview.sum_jobs", jobs.length))}</span>
-    <span class="${problems ? "bad" : "good"}">${problems ? icon("warn") + esc(countText("overview.sum_issues", problems))
-      : icon("ok") + esc(t("overview.sum_no_issues"))}</span>`;
+    <button type="button" data-sum="machines">${icon("machine")}${esc(countText("overview.sum_machines", ids.length))}</button>
+    <button type="button" data-sum="online"><i class="dot ${online ? "" : "off"}"></i>${esc(countText("overview.sum_online", online))}</button>
+    <button type="button" data-sum="jobs">${icon("job")}${esc(countText("overview.sum_jobs", jobs.length))}</button>
+    <button type="button" data-sum="issues" class="${problems ? "bad" : "good"}">${problems ? icon("warn") + esc(countText("overview.sum_issues", problems))
+      : icon("ok") + esc(t("overview.sum_no_issues"))}</button>`;
+  // Sorun varken sorunlar kutusu kırmızı tonlu (yokken normal)
+  $("ov-problems").closest(".box").classList.toggle("alert", problems > 0);
 
   // Sorunlar (hata veren işler ve sessiz hatalar: çalışmayan, uzun süredir başarılı olmayan işler, ulaşılamayan makineler)
   $("ov-prob-note").textContent = problems ? t("overview.problems_note") : "";
@@ -2469,6 +2473,45 @@ function renderEvents() {
       }).join("")
     : `<div class="empty">${esc(t("overview.events_empty"))}</div>`;
 }
+
+// Vurgu: gidilen sayfada tıklanan şeyin nerede olduğu belli olsun (kısa süre yanıp söner)
+function flash(el) {
+  if (!el) return;
+  el.classList.remove("flash");
+  void el.offsetWidth;   // animasyon tekrar başlasın
+  el.classList.add("flash");
+  el.scrollIntoView({ block: "nearest", behavior: "smooth" });   // görünüyorsa sayfa kaymaz
+  setTimeout(() => el.classList.remove("flash"), 1200);
+}
+// Makineler listesinde vurgulanan satırlar (liste birkaç saniyede bir yeniden çizildiği için durum burada)
+let flashRows = { ids: [], until: 0 };
+
+$("ov-summary").addEventListener("click", (e) => {
+  const button = e.target.closest("[data-sum]");
+  if (!button) return;
+  const what = button.dataset.sum;
+  if (what === "machines" || what === "online") {
+    currentSettings = "machines";
+    showTab("settings");
+    if (what === "online") {
+      // Çevrimiçi makinelerin satırları vurgulanır
+      flashRows = { ids: Object.keys(machines).filter((id) => machineState(id).online), until: Date.now() + 1100 };
+      renderMachines();
+      setTimeout(renderMachines, 1200);
+      const first = document.querySelector(".mrow.flash");
+      if (first) first.scrollIntoView({ block: "center", behavior: "smooth" });
+    } else {
+      flash($("machine-list").closest(".box"));
+    }
+  } else if (what === "jobs") {
+    showTab("jobs");
+    ["job-machine", "job-state", "job-search"].forEach((id) => { $(id).value = ""; });
+    render();
+    flash($("list"));
+  } else {
+    flash($("ov-problems").closest(".box"));   // sorunlar aynı sayfada
+  }
+});
 
 $("ov-all-machines").addEventListener("click", () => { currentSettings = "machines"; showTab("settings"); });
 $("ov-add-machine").addEventListener("click", () => { currentSettings = "machines"; showTab("settings"); });

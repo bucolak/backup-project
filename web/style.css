@@ -476,19 +476,26 @@ button.group-head:hover { background: var(--surface-2); }
 .vs:last-child { padding-bottom: 0; }
 .vs:not(:last-child)::before { content: ""; position: absolute; left: 13px; top: 32px; bottom: 4px; width: 2px; background: var(--line); }
 .num { width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; font-size: 12.5px; font-weight: 700; font-style: normal;
-  background: var(--accent); color: #fff; }
+  background: var(--surface-2); color: var(--muted); }
 .num i { font-style: normal; } .num svg { display: none; }
 .vs b { display: block; font-size: 14px; margin-top: 3px; }
 .vs .field label { font-size: 14px; font-weight: 600; color: var(--fg); margin-top: 3px; }
 .vs .hint { margin: 2px 0 10px; }
 .vs .field .hint { margin: 0; }
 .vs .btn { align-self: flex-start; }
-.vs.s3 .num { background: var(--surface-2); color: var(--muted); }
-/* Kod oluşturulunca: 1 ve 2 tamam (✓), 3 sıradaki */
-.enroll:has(#enroll-new:not([hidden])) .vs.s1 .num, .enroll:has(#enroll-new:not([hidden])) .vs.s2 .num { background: var(--good-soft); color: var(--good-fg); }
-.enroll:has(#enroll-new:not([hidden])) .vs.s1 .num i, .enroll:has(#enroll-new:not([hidden])) .vs.s2 .num i { display: none; }
-.enroll:has(#enroll-new:not([hidden])) .vs.s1 .num svg, .enroll:has(#enroll-new:not([hidden])) .vs.s2 .num svg { display: block; }
+/* Adım adım: önce 1 mavi; ad yazılınca 1 tamam (✓), 2 mavi; kod oluşturulunca 1 ve 2 tamam, 3 mavi */
+.vs.s1 .num { background: var(--accent); color: #fff; }
+.enroll:has(#enroll-name:not(:placeholder-shown)) .vs.s2 .num,
 .enroll:has(#enroll-new:not([hidden])) .vs.s3 .num { background: var(--accent); color: #fff; }
+.enroll:has(#enroll-name:not(:placeholder-shown)) .vs.s1 .num,
+.enroll:has(#enroll-new:not([hidden])) .vs.s1 .num,
+.enroll:has(#enroll-new:not([hidden])) .vs.s2 .num { background: var(--good-soft); color: var(--good-fg); }
+.enroll:has(#enroll-name:not(:placeholder-shown)) .vs.s1 .num i,
+.enroll:has(#enroll-new:not([hidden])) .vs.s1 .num i,
+.enroll:has(#enroll-new:not([hidden])) .vs.s2 .num i { display: none; }
+.enroll:has(#enroll-name:not(:placeholder-shown)) .vs.s1 .num svg,
+.enroll:has(#enroll-new:not([hidden])) .vs.s1 .num svg,
+.enroll:has(#enroll-new:not([hidden])) .vs.s2 .num svg { display: block; }
 .enroll-new { display: flex; flex-direction: column; gap: 8px; }
 .enroll-code { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .enroll-code code { font-size: 16px; font-weight: 600; letter-spacing: 1px; padding: 7px 12px; border: 1px dashed #c3cfe4; border-radius: 9px; background: var(--accent-soft); color: var(--fg); }
@@ -606,14 +613,27 @@ form.srow { flex-direction: unset; }
 .dot.off { background: #94a3b8; }
 
 .summary { display: flex; flex-wrap: wrap; align-items: center; padding: 14px 6px; }
-.summary > span { display: flex; align-items: center; gap: 10px; padding: 2px 24px; font-weight: 600; font-size: 15px; }
-.summary > span + span { border-left: 1px solid var(--line); }
+.summary { gap: 0; }
+.summary > button { display: flex; align-items: center; gap: 10px; padding: 6px 18px; margin: 0 6px; border: 0; border-radius: 8px; background: none;
+  color: var(--fg); font-weight: 600; font-size: 15px; position: relative; }
+.summary > button:hover { background: var(--surface-2); }
+.summary > button + button::before { content: ""; position: absolute; left: -7px; top: 8px; bottom: 8px; width: 1px; background: var(--line); }
 .summary .ic { color: var(--muted); }
 .summary .bad { color: var(--bad); } .summary .bad .ic { color: var(--bad); }
 .summary .good .ic { color: var(--good); }
 
 .ov-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; align-items: stretch; }
 #ov-problems, #ov-machines, #ov-events { max-height: 340px; overflow-y: auto; }
+/* Sorun varken sorunlar kutusu: açık kırmızı başlık şeridi ve solda kırmızı çizgi */
+.box.alert { box-shadow: inset 3px 0 0 var(--bad), var(--shadow); }
+.box.alert .box-head { background: var(--bad-soft); border-radius: 8px 8px 0 0; }
+.box.alert .box-head h2 { color: var(--bad-fg); }
+/* Vurgu: özet satırından gelince gidilen yer kısa süre belirginleşir */
+@keyframes lit { 0%, 40% { box-shadow: 0 0 0 3px var(--accent), var(--shadow); } 100% { box-shadow: 0 0 0 3px transparent, var(--shadow); } }
+@keyframes litrow { 0%, 40% { background: var(--accent-soft); } 100% { background: transparent; } }
+.flash { animation: lit 1.1s ease-out; border-radius: 8px; }
+.mrow.flash { animation: litrow 1.1s ease-out; }
+@media (prefers-reduced-motion: reduce) { .flash { animation: none; box-shadow: 0 0 0 3px var(--accent); } .mrow.flash { animation: none; background: var(--accent-soft); } }
 
 .prob { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 0 12px; align-items: start; padding: 13px 18px; }
 .prob > .ic, .prob > div { grid-row: span 2; }
@@ -673,7 +693,7 @@ form.srow { flex-direction: unset; }
   .tab { padding: 8px 10px; }
   .user { margin: 0 0 0 auto; padding: 0; border: 0; flex-direction: row; align-items: center; gap: 10px; }
   .side .link-btn { margin: 0; }
-  .summary > span { padding: 4px 14px; }
+  .summary > button { padding: 6px 10px; }
 }
 .keep-row { display: flex; gap: 10px; align-items: stretch; }
 .keep-row .seg { flex: 1; }
