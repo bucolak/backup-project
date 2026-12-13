@@ -31,7 +31,7 @@
   "page.logs.title": "Loglar",
   "page.logs.desc": "Makinelerden gelen son 500 satır, 5 saniyede bir yenilenir.",
   "page.restore.title": "Geri yükle",
-  "page.restore.desc": "Yedek klasörünü aç, indirmek istediğin dosyaları işaretle.",
+  "page.restore.desc": "Makineyi, işi ve tarihi seç; indirmek istediğin dosyaları işaretle.",
   "page.settings.title": "Ayarlar",
   "page.settings.desc": "Makineler, bildirim kanalları ve hesap.",
   "days.short": [
@@ -207,7 +207,6 @@
   "restore.view": "Görünüm",
   "restore.view_state": "O tarihteki hali",
   "restore.view_runs": "O gün yedeklenenler",
-  "restore.date": "Yedek tarihi",
   "restore.loading": "Yükleniyor…",
   "restore.state_empty": "Bu yedekte dosya yok.",
   "restore.state_hint": "Kaynak klasörün bu yedekteki hali ({n} dosya). Her dosya o ana kadarki en son yedeğinden gelir.",
@@ -601,8 +600,6 @@
   "jobs.restore": "Geri yükle",
   "jobs.no_channels": "kanal yok",
   "form.advanced": "Gelişmiş",
-  "restore.back": "İşler",
-  "restore.job": "{machine} · {source} → {target}",
   "logs.since": "Zaman",
   "logs.since_all": "Hepsi",
   "logs.since_today": "Bugün",
@@ -776,5 +773,16 @@
   "settings.preferences": "Tercihler",
   "settings.security": "Güvenlik",
   "settings.password": "Şifre",
-  "channels.used_n_one": "{n} işte kullanılıyor"
+  "channels.used_n_one": "{n} işte kullanılıyor",
+  "tab.restore": "Geri yükle",
+  "restore.job_label": "İş",
+  "restore.pick_date": "Yedek tarihi seç",
+  "restore.day_runs": "O günün yedekleri",
+  "restore.no_runs_day": "Bu günde yedek yok.",
+  "restore.search": "Dosyalarda ara",
+  "restore.run_hint": "Bu yedekte kopyalanan dosyalar ({n}).",
+  "restore.offline_note": "Makine çevrimdışı: dosyalar makine açılınca indirilir.",
+  "restore.no_jobs": "Henüz iş yok. Önce bir yedekleme işi ekle.",
+  "restore.prev_month": "Önceki ay",
+  "restore.next_month": "Sonraki ay"
 }

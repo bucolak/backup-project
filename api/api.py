@@ -1540,23 +1540,26 @@ def retention_done(body: dict = Body(), machine_id: str = Depends(require_machin
 
 @app.get("/jobs/{job_id}/catalog")
 def get_catalog_runs(job_id: int, account_id: int = Depends(require_login)):
-    # Panel (Geri yükle): katalogdaki yedekler, en yenisi en üstte -> tarih seçicide listelenir
+    # Panel (Geri yükle): katalogdaki yedekler, en yenisi en üstte -> takvimde yedek olan günler ve o günün yedekleri.
+    # files: o yedekte kopyalanan dosya sayısı
     with Session() as db:
         own_job(db, job_id, account_id)
-        rows = db.execute(select(CatalogRun.id, CatalogRun.folder).where(CatalogRun.job_id == job_id)
+        rows = db.execute(select(CatalogRun.id, CatalogRun.folder, CatalogRun.changed).where(CatalogRun.job_id == job_id)
                           .order_by(CatalogRun.id.desc())).all()
-        return [{"id": row.id, "folder": row.folder} for row in rows]
+        return [{"id": row.id, "folder": row.folder, "files": len(row.changed or {})} for row in rows]
 
 
 @app.get("/jobs/{job_id}/catalog/{run_id}")
-def get_catalog_state(job_id: int, run_id: int, account_id: int = Depends(require_login)):
+def get_catalog_state(job_id: int, run_id: int, only: Optional[str] = None, account_id: int = Depends(require_login)):
     # Panel (Geri yükle): kaynağın o yedekteki hali. O yedeğe kadarki kayıtlar sırayla uygulanır.
+    # only=run: sadece o yedekte kopyalanan dosyalar (hedefteki o tarih klasörünün içi; servise sormadan, katalogdan)
     # path: kaynağa göre yol; copy: hedefteki kopyanın yolu (indirme isteği bunu kullanır); folder: kopyanın klasörü
     with Session() as db:
         own_job(db, job_id, account_id)
-        if db.scalar(select(CatalogRun.id).where(CatalogRun.id == run_id, CatalogRun.job_id == job_id)) is None:
+        run = db.scalar(select(CatalogRun).where(CatalogRun.id == run_id, CatalogRun.job_id == job_id))
+        if run is None:
             raise HTTPException(404, "catalog_not_found")
-        files = catalog_state(db, job_id, run_id)
+        files = dict(run.changed or {}) if only == "run" else catalog_state(db, job_id, run_id)
     return [{"path": path, "folder": folder, "size": size, "modified": modified, "copy": copy_path(folder, path, zipped)}
             for path, (folder, zipped, size, modified) in sorted(files.items())]
 

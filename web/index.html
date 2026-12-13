@@ -8,7 +8,7 @@
 </head>
 <body>
 <form class="box login" id="login-view" hidden>
-  <div class="login-brand"><svg width="22" height="22" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3a7 7 0 1 1-6.6 4.7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/><path d="M2 3.5v4.5h4.5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg><span data-t="app.name"></span></div>
+  <div class="login-brand"><span class="logo" aria-hidden="true">B<i>.</i></span><span data-t="app.name"></span></div>
   <div>
     <h1 data-t="login.title"></h1>
     <p class="hint" data-t="login.desc"></p>
@@ -30,7 +30,7 @@
 
 <!-- E-posta kodu: kayıtta doğrulama (verify) ya da tanınmayan tarayıcıdan giriş (login) -->
 <form class="box login" id="code-view" hidden novalidate>
-  <div class="login-brand"><svg width="22" height="22" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3a7 7 0 1 1-6.6 4.7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/><path d="M2 3.5v4.5h4.5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg><span data-t="app.name"></span></div>
+  <div class="login-brand"><span class="logo" aria-hidden="true">B<i>.</i></span><span data-t="app.name"></span></div>
   <div>
     <h1 id="code-title"></h1>
     <p class="hint" id="code-desc"></p>
@@ -53,7 +53,7 @@
 
 <!-- Şifremi unuttum: kullanıcı adı ya da e-posta -> kod -> yeni şifre -->
 <form class="box login" id="forgot-view" hidden novalidate>
-  <div class="login-brand"><svg width="22" height="22" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3a7 7 0 1 1-6.6 4.7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/><path d="M2 3.5v4.5h4.5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg><span data-t="app.name"></span></div>
+  <div class="login-brand"><span class="logo" aria-hidden="true">B<i>.</i></span><span data-t="app.name"></span></div>
   <div>
     <h1 data-t="forgot.title"></h1>
     <p class="hint" data-t="forgot.desc"></p>
@@ -68,7 +68,7 @@
 </form>
 
 <form class="box login" id="reset-view" hidden novalidate>
-  <div class="login-brand"><svg width="22" height="22" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3a7 7 0 1 1-6.6 4.7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/><path d="M2 3.5v4.5h4.5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg><span data-t="app.name"></span></div>
+  <div class="login-brand"><span class="logo" aria-hidden="true">B<i>.</i></span><span data-t="app.name"></span></div>
   <div>
     <h1 data-t="reset.title"></h1>
     <p class="hint" data-t="reset.desc"></p>
@@ -97,7 +97,7 @@
 </form>
 
 <form class="box login" id="signup-view" hidden novalidate>
-  <div class="login-brand"><svg width="22" height="22" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3a7 7 0 1 1-6.6 4.7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/><path d="M2 3.5v4.5h4.5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg><span data-t="app.name"></span></div>
+  <div class="login-brand"><span class="logo" aria-hidden="true">B<i>.</i></span><span data-t="app.name"></span></div>
   <div>
     <h1 data-t="signup.title"></h1>
     <p class="hint" data-t="signup.desc"></p>
@@ -134,12 +134,13 @@
   <!-- Sol menü: marka, sayfalar, kullanıcı -->
   <aside class="side">
     <div class="side-head">
-      <div class="brand"><svg width="22" height="22" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3a7 7 0 1 1-6.6 4.7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/><path d="M2 3.5v4.5h4.5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg><span data-t="app.name"></span></div>
+      <div class="brand"><span class="logo" aria-hidden="true">B<i>.</i></span><span data-t="app.name"></span></div>
       <button class="side-toggle" type="button" id="side-toggle" aria-expanded="true"><svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M9.5 4.5v15" stroke="currentColor" stroke-width="1.9"/></svg></button>
     </div>
     <nav class="tabs" role="tablist" aria-orientation="vertical">
       <button class="tab" type="button" role="tab" id="tab-overview" aria-selected="true"><svg class="ico" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5V21h-6v-6H9v6H3z" fill="currentColor"/></svg><span data-t="tab.overview"></span><span class="tab-badge" id="tab-badge" hidden></span></button>
       <button class="tab" type="button" role="tab" id="tab-jobs" aria-selected="false"><svg class="ico" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M3.5 9.5h17M8 2.5v4M16 2.5v4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg><span data-t="tab.jobs"></span></button>
+      <button class="tab" type="button" role="tab" id="tab-restore" aria-selected="false"><svg class="ico" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12a8 8 0 1 0 2.3-5.6M4 4v4.5h4.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M12 8v4l2.5 2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span data-t="tab.restore"></span></button>
       <button class="tab" type="button" role="tab" id="tab-logs" aria-selected="false"><svg class="ico" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><rect x="4.5" y="3" width="15" height="18" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M8.5 8h7M8.5 12h7M8.5 16h4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg><span data-t="tab.logs"></span></button>
       <button class="tab" type="button" role="tab" id="tab-settings" aria-selected="false"><svg class="ico" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3.2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M5.3 18.7l2.1-2.1M16.6 7.4l2.1-2.1" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg><span data-t="tab.settings"></span></button>
     </nav>
@@ -149,7 +150,6 @@
   <main class="content">
   <div class="hero">
     <div>
-      <div class="crumb" id="page-crumb" hidden><button class="link" type="button" id="restore-back" data-t="restore.back"></button><span>/</span><span id="restore-title"></span></div>
       <h1 id="page-title"></h1>
       <p id="page-desc"></p>
     </div>
@@ -333,10 +333,36 @@
     <p class="hint" data-t="logs.hint"></p>
   </div>
 
-  <div id="restore-view" hidden style="display:flex;flex-direction:column;gap:16px">
-    <div id="restore-jobs" style="display:flex;flex-direction:column;gap:16px"></div>
+  <!-- Geri yükle: makine -> iş -> tarih (takvim) -> o günün yedekleri -> dosyalar -->
+  <div id="restore-view" hidden style="display:flex;flex-direction:column;gap:18px">
+    <div class="filters inline rfilters">
+      <select id="r-machine" data-t-aria-label="common.machine"></select>
+      <select id="r-job" data-t-aria-label="restore.job_label"></select>
+      <div class="dd cal-wrap">
+        <button class="dd-btn" type="button" id="r-date" aria-haspopup="dialog" aria-expanded="false"><svg class="ji" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M3.5 9.5h17M8 2.5v4M16 2.5v4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg><span class="dd-val" id="r-date-text"></span><svg class="dd-chev" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        <div class="cal" id="r-cal" role="dialog" data-t-aria-label="restore.pick_date" hidden></div>
+      </div>
+    </div>
+    <p class="error" id="r-error" role="alert" hidden></p>
+    <div class="restore-grid" id="r-grid">
+      <section class="box rruns">
+        <div class="box-head"><h2 data-t="restore.day_runs"></h2></div>
+        <div id="r-runs"></div>
+      </section>
+      <section class="box rfiles">
+        <div class="box-head rfiles-head">
+          <div class="seg small" role="radiogroup" data-t-aria-label="restore.view">
+            <label><input type="radio" name="r-view" value="state" checked><span data-t="restore.view_state"></span></label>
+            <label><input type="radio" name="r-view" value="run"><span data-t="restore.view_runs"></span></label>
+          </div>
+          <div class="search"><svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="m16 16 4.5 4.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg><input type="search" id="r-search" data-t-placeholder="restore.search" data-t-aria-label="restore.search" autocomplete="off" spellcheck="false"></div>
+        </div>
+        <div id="restore-jobs"></div>
+      </section>
+    </div>
     <div class="box restore-foot" id="restore-foot" hidden>
       <span class="hint" id="restore-count"></span>
+      <span class="hint warn-note" id="restore-offline" data-t="restore.offline_note" hidden></span>
       <button class="btn primary" type="button" id="restore-download" data-t="restore.download"></button>
     </div>
   </div>

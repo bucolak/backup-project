@@ -351,14 +351,12 @@ function updateLogClients() {
 }
 
 // Üstteki dört sekme. Geri yükleme bir sekme değil: İşler'deki bir işin "Geri yükle" düğmesiyle açılır.
-const TABS = ["overview", "jobs", "logs", "settings"];
+const TABS = ["overview", "jobs", "restore", "logs", "settings"];
 function showTab(name) {
   TABS.forEach((tab) => {
     $(tab + "-view").hidden = tab !== name;
     $("tab-" + tab).setAttribute("aria-selected", String(tab === name));
   });
-  $("restore-view").hidden = true;
-  $("page-crumb").hidden = true;
   closeMachineDrawer();
   restoreRun++;   // geri yükleme sayfasından çıkıldıysa bekleyen istekler yok sayılsın
   // Sayfa başlığı ve açıklaması, sekmeye göre
@@ -370,11 +368,13 @@ function showTab(name) {
   if (name === "overview") { loadOverview(); renderOverview(); }
   if (name === "logs") { updateLogClients(); loadLogs(); }
   if (name === "settings") showSettings(currentSettings);
+  if (name === "restore") initRestore();
 }
 
 $("tab-overview").addEventListener("click", () => showTab("overview"));
 $("tab-jobs").addEventListener("click", () => showTab("jobs"));
 $("tab-logs").addEventListener("click", () => showTab("logs"));
+$("tab-restore").addEventListener("click", () => showTab("restore"));
 $("tab-settings").addEventListener("click", () => showTab("settings"));
 
 // Ayarlar'ın kendi menüsü: Makineler, Bildirim kanalları, Hesap
@@ -779,7 +779,7 @@ function renderMachineDrawer() {
         : `<p class="md-empty">${icon("ok", "good")}${esc(t("overview.problems_empty"))}</p>`}
     </section>
     <section class="md-sec"><div class="md-head"><h3>${esc(t("tab.jobs"))} <span class="muted">· ${mjobs.length}</span></h3>
-      ${mjobs.length ? `<button class="more" type="button" data-go="jobs">${esc(t("machines.show_in_jobs"))}</button>` : ""}</div>
+      ${mjobs.length ? `<span class="md-links"><button class="more" type="button" data-go="restore">${esc(t("tab.restore"))}</button><button class="more" type="button" data-go="jobs">${esc(t("machines.show_in_jobs"))}</button></span>` : ""}</div>
       ${mjobs.length ? mjobs.map((j) => {
         const s = statuses[m.id] && statuses[m.id].status.jobs.find((x) => x.id === j.id);
         return `<div class="md-job"><div class="md-path"><span class="mono">${esc(j.source)}</span><span class="muted small">→ ${esc(typeLabel(j.target_type))} · <span class="mono">${esc(j.target)}</span></span></div>
@@ -804,7 +804,9 @@ $("mdrawer-body").addEventListener("click", (e) => {
   if (go) {
     const id = drawerMachine;
     closeMachineDrawer();
-    if (go.dataset.go === "jobs") {
+    if (go.dataset.go === "restore") {
+      showRestore({ machine_id: id, id: null });
+    } else if (go.dataset.go === "jobs") {
       showTab("jobs");
       $("job-state").value = ""; $("job-search").value = "";
       $("job-machine").value = id;
@@ -1115,7 +1117,6 @@ setInterval(() => { if (loggedIn && !$("logs-view").hidden) loadLogs(); }, 5000)
 // klasör açılınca dosyaları görünür.
 // Hedef türü ne olursa olsun liste ve dosyalar servisten gelir (servis 5 saniyede bir sorar).
 let restoreRun = 0;      // başka makine seçilirse eski isteklerin cevapları yok sayılsın
-let restoreJobs = [];    // seçili makinenin işleri (indirmede hangi işe ait olduğu buradan bulunur)
 const FOLDER_RE = /^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}$/;   // servisin oluşturduğu tarih klasörü adı
 
 function sizeText(bytes) {
@@ -1145,21 +1146,6 @@ function waitRequest(id, run) {
   });
 }
 
-// Bir işin geri yükleme sayfasını aç (İşler'in alt sayfası; üstte "İşler / iş" yolu)
-function showRestore(job) {
-  TABS.forEach((tab) => { $(tab + "-view").hidden = true; });
-  openForm(false);
-  addBtn.hidden = true;
-  $("restore-view").hidden = false;
-  $("page-crumb").hidden = false;
-  $("restore-title").textContent = t("restore.job", { machine: machineName(job.machine_id), source: job.source,
-    target: typeLabel(job.target_type) + " · " + job.target });
-  $("page-title").textContent = t("page.restore.title");
-  $("page-desc").textContent = t("page.restore.desc");
-  loadRestore([job]);
-}
-$("restore-back").addEventListener("click", () => showTab("jobs"));
-
 // Dosyaları tarih klasörlerine ayır: "2026-11-23_02-00-00/alt/a.txt" -> klasör "2026-11-23_02-00-00", ad "alt/a.txt"
 function groupByFolder(files) {
   const groups = {};
@@ -1175,147 +1161,249 @@ function groupByFolder(files) {
     .map((folder) => ({ folder, files: groups[folder].sort((x, y) => x.name.localeCompare(y.name)) }));
 }
 
-// Geri yükle: her iş için iki görünüm.
-// "O tarihteki hali": sunucudaki katalogdan kaynağın seçilen yedekteki hali (her dosyanın o ana kadarki son kopyası).
-// "O gün yedeklenenler": hedefteki tarih klasörleri, servisten istenir (makine çevrimiçi olmalı).
-// Katalog bu sürümden sonraki yedeklerle dolar: işin katalogu yoksa doğrudan ikinci görünüm açılır.
-let restoreViews = [];   // iş sırasına göre: {runs: katalogdaki yedekler, list: hedefteki dosyalar (bir kez istenir)}
+// ---- Geri yükle sayfası ----
+// Makine -> iş -> tarih (takvim: yedek olan günler işaretli) -> o günün yedekleri -> dosyalar.
+// Liste sunucudaki katalogdan gelir (anında; makine kapalıyken de). Sadece indirirken servise gidilir.
+// Katalogu olmayan işlerde (eski yedekler) hedefteki klasörler servisten istenir.
+const R = { machine: "", job: null, runs: [], day: null, run: null, month: null, want: null };
 
+// İşler'deki ya da makine panelindeki "Geri yükle": o makine ve iş seçili açılır
+function showRestore(job) {
+  R.want = job ? { machine: job.machine_id, job: job.id } : null;
+  showTab("restore");
+}
+
+function initRestore() {
+  const ids = [...new Set(jobs.map((j) => j.machine_id))].filter((id) => id in machines)
+    .sort((a, b) => machineName(a).localeCompare(machineName(b)));
+  if (!ids.length) {
+    $("r-machine").innerHTML = ""; $("r-job").innerHTML = "";
+    $("r-grid").hidden = true; $("restore-foot").hidden = true;
+    $("r-error").textContent = t("restore.no_jobs"); $("r-error").hidden = false;
+    syncDropdowns();
+    return;
+  }
+  $("r-error").hidden = true; $("r-grid").hidden = false;
+  const want = R.want; R.want = null;
+  const machine = want && ids.includes(want.machine) ? want.machine : ids.includes(R.machine) ? R.machine : ids[0];
+  $("r-machine").innerHTML = machineOptions(ids);
+  $("r-machine").value = machine;
+  fillRestoreJobs(want ? want.job : null);
+}
+
+function fillRestoreJobs(wantJob) {
+  R.machine = $("r-machine").value;
+  const list = jobs.filter((j) => j.machine_id === R.machine);
+  $("r-job").innerHTML = list.map((j) => `<option value="${j.id}">${esc(j.source + " → " + typeLabel(j.target_type) + " · " + j.target)}</option>`).join("");
+  const keep = list.find((j) => j.id === wantJob) || list.find((j) => R.job && j.id === R.job.id) || list[0];
+  $("r-job").value = keep ? String(keep.id) : "";
+  syncDropdowns();
+  loadRestoreJob();
+}
+$("r-machine").addEventListener("change", () => fillRestoreJobs(null));
+$("r-job").addEventListener("change", loadRestoreJob);
+
+// Tarih klasörünün adı -> tarih ve saat: "2026-12-07_02-00-00" -> "07.12.2026 02:00"
 function folderTime(folder) {
-  // "2026-12-07_02-00-00" -> "07.12.2026 02:00"
   const m = folder.match(/^(\d{4}-\d{2}-\d{2})_(\d{2})-(\d{2})-(\d{2})$/);
   return m ? dateTimeText(new Date(m[1] + "T" + m[2] + ":" + m[3] + ":" + m[4])) : folder;
 }
 
-function loadRestore(list) {
+const runDay = (r) => r.folder.slice(0, 10);              // "2026-12-07_02-00-00" -> "2026-12-07"
+const runTime = (r) => r.folder.slice(11, 16).replace("-", ":");   // -> "02:00"
+
+function loadRestoreJob() {
   const run = ++restoreRun;
-  restoreJobs = list;
-  restoreViews = list.map(() => ({ runs: [], list: null }));
+  R.job = jobs.find((j) => String(j.id) === $("r-job").value) || null;
+  R.runs = []; R.day = null; R.run = null;
+  $("r-search").value = "";
+  closeCalendar();
   $("restore-foot").hidden = true;
-  updateRestoreCount();
-  $("restore-jobs").innerHTML = restoreJobs.map((j, n) => `
-    <div class="box rjob" id="rjob-${n}" data-n="${n}">
-      <div class="rjob-head mono"><span class="client">${esc(j.source)}</span> → ${esc(typeLabel(j.target_type))} · ${esc(j.target)}</div>
-      <div class="rjob-bar" hidden>
-        <div class="seg small" role="radiogroup" aria-label="${esc(t("restore.view"))}">
-          <label><input type="radio" name="rview-${n}" value="state" checked><span>${esc(t("restore.view_state"))}</span></label>
-          <label><input type="radio" name="rview-${n}" value="runs"><span>${esc(t("restore.view_runs"))}</span></label>
-        </div>
-        <select class="rdate" aria-label="${esc(t("restore.date"))}"></select>
-      </div>
-      <div class="rbody"><p class="hint msg">${esc(t("restore.loading"))}</p></div>
-    </div>`).join("");
-
-  restoreJobs.forEach((j, n) => {
-    const box = $("rjob-" + n);
-    apiJson("/jobs/" + j.id + "/catalog")
-      .catch(() => [])
-      .then((runs) => {
-        if (run !== restoreRun) return;
-        restoreViews[n].runs = runs;
-        if (!runs.length) { showRestoreRuns(n, run, true); return; }
-        box.querySelector(".rdate").innerHTML = runs.map((r) =>
-          `<option value="${r.id}">${esc(folderTime(r.folder))}</option>`).join("");
-        box.querySelector(".rjob-bar").hidden = false;
-        showRestoreState(n, run);
-      });
-  });
+  $("restore-jobs").innerHTML = `<p class="hint msg">${esc(t("restore.loading"))}</p>`;
+  $("r-runs").innerHTML = "";
+  if (!R.job) return;
+  apiJson("/jobs/" + R.job.id + "/catalog")
+    .catch(() => [])
+    .then((runs) => {
+      if (run !== restoreRun) return;
+      R.runs = runs;
+      $("r-grid").classList.toggle("nocat", !runs.length);
+      $("r-date").disabled = !runs.length;
+      if (!runs.length) { $("r-date-text").textContent = "—"; showRestoreFolders(run); return; }
+      selectDay(runDay(runs[0]));   // en yeni yedeğin günü
+    });
 }
 
-function restoreBody(n, html) {
-  $("rjob-" + n).querySelector(".rbody").innerHTML = html;
+// Gün seçilince: o günün yedekleri, en yenisi seçili
+function selectDay(day) {
+  R.day = day;
+  R.month = day.slice(0, 7);
+  $("r-date-text").textContent = dateText(day + "T00:00:00");
+  const dayRuns = R.runs.filter((r) => runDay(r) === day);
+  R.run = dayRuns.length ? dayRuns[0].id : null;
+  renderRestoreRuns();
+  loadRestoreFiles();
 }
 
-// "O tarihteki hali": seçili yedekteki kaynak, dosya dosya (her biri hangi yedekten geldiğiyle)
-function showRestoreState(n, run) {
-  const box = $("rjob-" + n);
-  const runId = box.querySelector(".rdate").value;
-  restoreBody(n, `<p class="hint msg">${esc(t("restore.loading"))}</p>`);
-  apiJson("/jobs/" + restoreJobs[n].id + "/catalog/" + runId)
+function renderRestoreRuns() {
+  const dayRuns = R.runs.filter((r) => runDay(r) === R.day);
+  $("r-runs").innerHTML = dayRuns.length ? dayRuns.map((r) => `
+    <button type="button" class="rrun" data-run="${r.id}" aria-pressed="${r.id === R.run}">
+      <span class="rrun-time">${esc(runTime(r))}</span>
+      <span class="muted small">${esc(t("restore.files", { n: r.files }))}</span>
+    </button>`).join("")
+    : `<p class="hint msg">${esc(t("restore.no_runs_day"))}</p>`;
+}
+$("r-runs").addEventListener("click", (e) => {
+  const button = e.target.closest(".rrun");
+  if (!button || Number(button.dataset.run) === R.run) return;
+  R.run = Number(button.dataset.run);
+  renderRestoreRuns();
+  loadRestoreFiles();
+});
+
+// Seçili yedeğin dosyaları: "o anki hali" (kaynağın o andaki hali) ya da "sadece bu yedekte kopyalananlar"
+function loadRestoreFiles() {
+  const run = ++restoreRun;
+  if (!R.run) { $("restore-jobs").innerHTML = ""; $("restore-foot").hidden = true; return; }
+  const only = document.querySelector('input[name="r-view"]:checked').value === "run";
+  $("restore-jobs").innerHTML = `<p class="hint msg">${esc(t("restore.loading"))}</p>`;
+  apiJson("/jobs/" + R.job.id + "/catalog/" + R.run + (only ? "?only=run" : ""))
     .then((files) => {
-      if (run !== restoreRun || box.querySelector(".rdate").value !== runId || !box.querySelector('input[value="state"]').checked) return;
-      if (!files.length) { restoreBody(n, `<p class="hint msg">${esc(t("restore.state_empty"))}</p>`); return; }
-      restoreBody(n, `<p class="hint msg">${esc(t("restore.state_hint", { n: files.length }))}</p>
+      if (run !== restoreRun) return;
+      if (!files.length) { $("restore-jobs").innerHTML = `<p class="hint msg">${esc(t("restore.state_empty"))}</p>`; $("restore-foot").hidden = true; return; }
+      $("restore-jobs").innerHTML = `<p class="hint msg">${esc(only ? t("restore.run_hint", { n: files.length }) : t("restore.state_hint", { n: files.length }))}</p>
         <div class="rf-files flat">${files.map((f) => `
-          <label class="rfile">
-            <input type="checkbox" data-job="${n}" data-path="${esc(f.copy)}">
+          <label class="rfile" data-name="${esc(f.path.toLocaleLowerCase())}">
+            <input type="checkbox" data-path="${esc(f.copy)}">
             <span class="name">${esc(f.path)}</span>
-            <span class="meta">${esc(sizeText(f.size))} · ${esc(timeText(f.modified))} · ${esc(t("restore.from", { date: folderTime(f.folder) }))}</span>
+            <span class="meta">${esc(sizeText(f.size))} · ${esc(timeText(f.modified))}${only ? "" : " · " + esc(t("restore.from", { date: folderTime(f.folder) }))}</span>
             <span class="rstate"></span>
           </label>`).join("")}
-        </div>`);
+        </div>`;
+      filterRestoreFiles();
       $("restore-foot").hidden = false;
       updateRestoreCount();
     })
     .catch((error) => {
       if (run !== restoreRun) return;
-      restoreBody(n, `<p class="hint msg">${esc(t("restore.list_failed", { error: error.message }))}</p>`);
+      $("restore-jobs").innerHTML = `<p class="hint msg">${esc(t("restore.list_failed", { error: error.message }))}</p>`;
     });
 }
+document.querySelectorAll('input[name="r-view"]').forEach((input) => input.addEventListener("change", loadRestoreFiles));
 
-// "O gün yedeklenenler": hedefteki tarih klasörleri (servisten istenir; liste bir kez alınır)
-function showRestoreRuns(n, run, noCatalog) {
-  const view = restoreViews[n];
-  const note = noCatalog ? `<p class="hint msg">${esc(t("restore.no_catalog"))}</p>` : "";
-  restoreBody(n, note + `<p class="hint msg">${esc(t("restore.waiting"))}</p>`);
-  if (!view.list) {
-    view.list = postJson("/restore/list", { job_id: restoreJobs[n].id })
-      .then((r) => waitRequest(r.id, run))
-      .then((r) => {
-        if (r.status === "error") throw new Error(errorText(r.error));
-        return r.files;
-      });
-    view.list.catch(() => { view.list = null; });   // hata olursa bir sonraki seçişte tekrar istensin
-  }
-  view.list
-    .then((files) => {
-      if (run !== restoreRun || (!noCatalog && !$("rjob-" + n).querySelector('input[value="runs"]').checked)) return;
-      const groups = groupByFolder(files);
-      if (!groups.length) { restoreBody(n, note + `<p class="hint msg">${esc(t("restore.empty"))}</p>`); return; }
-      restoreBody(n, note + groups.map((g) => `
-          <div class="rfolder">
-            <button class="rf-toggle" type="button" aria-expanded="false">
-              <span class="arrow">▸</span>
-              <span class="fname">${esc(g.folder ? folderTime(g.folder) : t("restore.no_folder"))}</span>
-              <span class="meta">${esc(t("restore.files", { n: g.files.length }))}</span>
-            </button>
-            <div class="rf-files" hidden>${g.files.map((f) => `
-              <label class="rfile">
-                <input type="checkbox" data-job="${n}" data-path="${esc(f.path)}">
-                <span class="name">${esc(f.name)}</span>
-                <span class="meta">${esc(sizeText(f.size))} · ${esc(timeText(f.modified))}</span>
-                <span class="rstate"></span>
-              </label>`).join("")}
-            </div>
-          </div>`).join(""));
+// Arama: listedeki satırlar gizlenir (işaretler kaybolmaz)
+function filterRestoreFiles() {
+  const q = $("r-search").value.trim().toLocaleLowerCase();
+  $("restore-jobs").querySelectorAll(".rfile").forEach((row) => {
+    row.hidden = Boolean(q) && !(row.dataset.name || row.querySelector(".name").textContent.toLocaleLowerCase()).includes(q);
+  });
+}
+$("r-search").addEventListener("input", filterRestoreFiles);
+
+// Katalogu olmayan iş: hedefteki tarih klasörleri servisten istenir (makine çevrimiçi olmalı)
+function showRestoreFolders(run) {
+  $("restore-jobs").innerHTML = `<p class="hint msg">${esc(t("restore.no_catalog"))}</p><p class="hint msg">${esc(t("restore.waiting"))}</p>`;
+  postJson("/restore/list", { job_id: R.job.id })
+    .then((r) => waitRequest(r.id, run))
+    .then((r) => {
+      if (run !== restoreRun) return;
+      if (r.status === "error") throw new Error(errorText(r.error));
+      const groups = groupByFolder(r.files);
+      const note = `<p class="hint msg">${esc(t("restore.no_catalog"))}</p>`;
+      if (!groups.length) { $("restore-jobs").innerHTML = note + `<p class="hint msg">${esc(t("restore.empty"))}</p>`; return; }
+      $("restore-jobs").innerHTML = note + groups.map((g) => `
+        <div class="rfolder">
+          <button class="rf-toggle" type="button" aria-expanded="false">
+            <span class="arrow">▸</span>
+            <span class="fname">${esc(g.folder ? folderTime(g.folder) : t("restore.no_folder"))}</span>
+            <span class="meta">${esc(t("restore.files", { n: g.files.length }))}</span>
+          </button>
+          <div class="rf-files" hidden>${g.files.map((f) => `
+            <label class="rfile">
+              <input type="checkbox" data-path="${esc(f.path)}">
+              <span class="name">${esc(f.name)}</span>
+              <span class="meta">${esc(sizeText(f.size))} · ${esc(timeText(f.modified))}</span>
+              <span class="rstate"></span>
+            </label>`).join("")}
+          </div>
+        </div>`).join("");
+      filterRestoreFiles();
       $("restore-foot").hidden = false;
       updateRestoreCount();
     })
     .catch((error) => {
       if (error.message === "cancelled" || run !== restoreRun) return;
-      restoreBody(n, note + `<p class="hint msg">${esc(t("restore.list_failed", { error: error.message }))}</p>`);
+      $("restore-jobs").innerHTML = `<p class="hint msg">${esc(t("restore.list_failed", { error: error.message }))}</p>`;
     });
 }
 
-// Görünüm ya da tarih değişince listeyi yenile (o görünümde işaretlenenler de gider)
-$("restore-jobs").addEventListener("change", (e) => {
-  const box = e.target.closest(".rjob");
-  if (!box || !e.target.closest(".rjob-bar")) return;
-  const n = Number(box.dataset.n);
-  const state = box.querySelector('input[value="state"]').checked;
-  box.querySelector(".rdate").hidden = !state;
-  if (state) showRestoreState(n, restoreRun);
-  else showRestoreRuns(n, restoreRun, false);
-  updateRestoreCount();
+// ---- Takvim: yedek olan günler tıklanabilir (altında nokta), diğerleri soluk ----
+function renderCalendar() {
+  const days = new Set(R.runs.map(runDay));
+  const [y, m] = R.month.split("-").map(Number);
+  const first = new Date(y, m - 1, 1);
+  const lead = (first.getDay() + 6) % 7;   // pazartesi başlar
+  const count = new Date(y, m, 0).getDate();
+  const today = dayKey(apiNow());
+  let cells = "";
+  for (let i = 0; i < lead; i++) cells += "<span></span>";
+  for (let d = 1; d <= count; d++) {
+    const key = `${y}-${pad(m)}-${pad(d)}`;
+    const has = days.has(key);
+    cells += `<button type="button" class="cd${has ? " has" : ""}${key === R.day ? " sel" : ""}${key === today ? " today" : ""}"
+      data-day="${key}"${has ? "" : " disabled"} aria-pressed="${key === R.day}">${d}</button>`;
+  }
+  const keys = [...days].sort();
+  const minMonth = keys.length ? keys[0].slice(0, 7) : R.month, maxMonth = keys.length ? keys[keys.length - 1].slice(0, 7) : R.month;
+  $("r-cal").innerHTML = `
+    <div class="cal-head">
+      <button type="button" class="cal-nav" data-nav="-1" aria-label="${esc(t("restore.prev_month"))}"${R.month <= minMonth ? " disabled" : ""}>‹</button>
+      <b>${esc(monthName(m - 1))} ${y}</b>
+      <button type="button" class="cal-nav" data-nav="1" aria-label="${esc(t("restore.next_month"))}"${R.month >= maxMonth ? " disabled" : ""}>›</button>
+    </div>
+    <div class="cal-grid">${[0, 1, 2, 3, 4, 5, 6].map((i) => `<span class="cw">${esc(dayLabel(i))}</span>`).join("")}${cells}</div>`;
+}
+function closeCalendar() {
+  $("r-cal").hidden = true;
+  $("r-date").setAttribute("aria-expanded", "false");
+}
+$("r-date").addEventListener("click", () => {
+  if (!$("r-cal").hidden) { closeCalendar(); return; }
+  R.month = R.day ? R.day.slice(0, 7) : R.month;
+  renderCalendar();
+  $("r-cal").hidden = false;
+  $("r-date").setAttribute("aria-expanded", "true");
+  const sel = $("r-cal").querySelector(".cd.sel") || $("r-cal").querySelector(".cd.has");
+  if (sel) sel.focus();
 });
+$("r-cal").addEventListener("click", (e) => {
+  const nav = e.target.closest(".cal-nav");
+  if (nav) {
+    const [y, m] = R.month.split("-").map(Number);
+    const d = new Date(y, m - 1 + Number(nav.dataset.nav), 1);
+    R.month = d.getFullYear() + "-" + pad(d.getMonth() + 1);
+    renderCalendar();
+    return;
+  }
+  const day = e.target.closest(".cd.has");
+  if (!day) return;
+  closeCalendar();
+  $("r-date").focus();
+  if (day.dataset.day !== R.day) selectDay(day.dataset.day);
+});
+document.addEventListener("click", (e) => { if (!$("r-cal").hidden && !e.target.closest(".cal-wrap")) closeCalendar(); });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("r-cal").hidden) { closeCalendar(); $("r-date").focus(); } });
 
 function updateRestoreCount() {
   const count = $("restore-jobs").querySelectorAll(".rfile input:checked").length;
   $("restore-count").textContent = t("restore.selected", { n: count });
+  // Dosyalar makineden gelir: makine kapalıyken istek bekler
+  $("restore-offline").hidden = !R.machine || machineState(R.machine).online;
 }
 
 function downloadOne(box, run) {
-  const job = restoreJobs[Number(box.dataset.job)];
+  const job = R.job;
   const state = box.closest(".rfile").querySelector(".rstate");
   state.classList.remove("err");
   state.textContent = t("restore.preparing");
@@ -1617,6 +1705,8 @@ function jobDetail(j, s) {
 makeDropdown($("job-machine"), `<svg class="ji" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M8 20h8M12 16v4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`);
 makeDropdown($("job-state"), `<i class="dot"></i>`);
 ["log-client", "log-level", "log-since"].forEach((id) => makeDropdown($(id)));
+makeDropdown($("r-machine"), `<svg class="ji" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M8 20h8M12 16v4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`);
+makeDropdown($("r-job"), `<svg class="ji" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h4l2 2h9A1.5 1.5 0 0 1 21 8.5v9a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>`);
 $("job-search").addEventListener("input", render);
 
 // Genel bakış'taki "İşe git": İşler'e geç, işi göster ve birkaç saniye vurgula

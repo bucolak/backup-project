@@ -31,7 +31,7 @@
   "page.logs.title": "Logs",
   "page.logs.desc": "The latest 500 lines from your machines, refreshed every 5 seconds.",
   "page.restore.title": "Restore",
-  "page.restore.desc": "Open a backup folder and select the files you want to download.",
+  "page.restore.desc": "Pick a machine, a job and a date, then select the files to download.",
   "page.settings.title": "Settings",
   "page.settings.desc": "Machines, notification channels and account.",
   "days.short": [
@@ -180,7 +180,6 @@
   "restore.view": "View",
   "restore.view_state": "As of date",
   "restore.view_runs": "Backed up that day",
-  "restore.date": "Backup date",
   "restore.loading": "Loading…",
   "restore.state_empty": "No files in this backup.",
   "restore.state_hint": "The source folder as it was at this backup ({n} files). Each file comes from its latest backup up to then.",
@@ -574,8 +573,6 @@
   "jobs.restore": "Restore",
   "jobs.no_channels": "no channels",
   "form.advanced": "Advanced",
-  "restore.back": "Jobs",
-  "restore.job": "{machine} · {source} → {target}",
   "logs.since": "Time",
   "logs.since_all": "All",
   "logs.since_today": "Today",
@@ -749,5 +746,16 @@
   "rules.desc": "Which notifications go to which channels. Channels for a single job are chosen in the job form.",
   "settings.preferences": "Preferences",
   "settings.security": "Security",
-  "settings.password": "Password"
+  "settings.password": "Password",
+  "tab.restore": "Restore",
+  "restore.job_label": "Job",
+  "restore.pick_date": "Pick a backup date",
+  "restore.day_runs": "Backups on this day",
+  "restore.no_runs_day": "No backups on this day.",
+  "restore.search": "Search files",
+  "restore.run_hint": "Files copied in this backup ({n}).",
+  "restore.offline_note": "The machine is offline: files are downloaded when it comes online.",
+  "restore.no_jobs": "No jobs yet. Add a backup job first.",
+  "restore.prev_month": "Previous month",
+  "restore.next_month": "Next month"
 }
