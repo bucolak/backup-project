@@ -299,7 +299,9 @@ function timeText(iso) {
 }
 
 // ---- Loglar sekmesi ----
+let logsRequest = 0;   // sadece en son isteğin cevabı gösterilir (eski, filtresiz cevap sonradan gelip üzerine yazmasın)
 function loadLogs() {
+  const request = ++logsRequest;
   const params = new URLSearchParams();
   if ($("log-client").value) params.set("machine_id", $("log-client").value);
   if ($("log-level").value) params.set("level", $("log-level").value);
@@ -316,6 +318,7 @@ function loadLogs() {
       return response.json();
     })
     .then((rows) => {
+      if (request !== logsRequest) return;
       $("log-error").hidden = true;
       $("logs").innerHTML = rows.length ? rows.map((r) => `
         <div class="log">
@@ -806,10 +809,11 @@ $("mdrawer-body").addEventListener("click", (e) => {
       $("job-machine").value = id;
       render();
     } else {
-      showTab("logs");
+      // Filtre sayfa açılmadan seçilir: loglar tek istekte, doğrudan bu makineninkiler gelir
+      updateLogClients();
       $("log-client").value = id;
+      showTab("logs");
       syncDropdowns();
-      loadLogs();
     }
     return;
   }

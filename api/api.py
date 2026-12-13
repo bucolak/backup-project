@@ -1226,6 +1226,28 @@ def fill_job(job, body):
     job.keep = body.get("keep")
 
 
+def check_channel_ids(account_id, channel_ids):
+    # İşe ya da kurala seçilen kanallar bu hesabın olmalı (panel sadece kendi kanallarını gösterir ama istek elle de
+    # gönderilebilir). Bu hesabın işlerinde/kurallarında zaten kayıtlı olanlar bilinir; yeni bir kanal varsa bildirim
+    # sisteminden hesabın kanalları alınıp bakılır (ulaşılamazsa 503: kanal doğrulanamadığı için kaydedilmez).
+    if (not isinstance(channel_ids, list) or len(channel_ids) > 100
+            or not all(isinstance(c, str) and 0 < len(c) <= 200 for c in channel_ids)):
+        raise HTTPException(400, "bad_channels")
+    wanted = set(channel_ids)
+    if not wanted:
+        return
+    with Session() as db:
+        known = set(db.scalars(select(JobChannel.channel_id).join(Job, Job.id == JobChannel.job_id)
+                               .where(Job.machine_id.in_(own_machines(account_id)))))
+        for rule in db.scalars(select(NotificationRule).where(NotificationRule.account_id == account_id)):
+            known.update(rule.channel_ids or [])
+    if wanted <= known:
+        return
+    own = {c["id"] for c in notification_proxy("GET", "/channels", params={"owner": notification_owner(account_id)})}
+    if not wanted <= own:
+        raise HTTPException(400, "channel_not_found")
+
+
 def write_job_channels(db, job_id, body):
     # İşin kanalları: eskiler silinir, gönderilenler yazılır
     db.execute(delete(JobChannel).where(JobChannel.job_id == job_id))
@@ -1236,6 +1258,7 @@ def write_job_channels(db, job_id, body):
 @app.post("/jobs", status_code=201)
 def add_job(body: dict = Body(), account_id: int = Depends(require_login)):
     # Panel: yeni iş -> {"id"}
+    check_channel_ids(account_id, body.get("channel_ids") or [])
     with Session() as db, db.begin():
         check_job_body(db, body, account_id)
         job = Job()
@@ -1249,6 +1272,7 @@ def add_job(body: dict = Body(), account_id: int = Depends(require_login)):
 @app.put("/jobs/{job_id}")
 def update_job(job_id: int, body: dict = Body(), account_id: int = Depends(require_login)):
     # Panel: işi düzenle. Numarası değişmez: açık sorunları, geçmişi ve kanalları işle birlikte kalır.
+    check_channel_ids(account_id, body.get("channel_ids") or [])
     with Session() as db, db.begin():
         job = own_job(db, job_id, account_id)
         check_job_body(db, body, account_id, job_id)
@@ -1327,9 +1351,12 @@ def save_logs(entries: list = Body(), machine_id: str = Depends(require_machine)
     return {"saved": len(entries)}
 
 
+LOGS_LIMIT = 500   # Loglar sayfasında bir seferde en fazla bu kadar satır
+
+
 @app.get("/logs")
 def get_logs(machine_id: Optional[str] = None, level: Optional[str] = None, since: Optional[str] = None,
-             q: Optional[str] = None, limit: int = 500, account_id: int = Depends(require_login)):
+             q: Optional[str] = None, limit: int = LOGS_LIMIT, account_id: int = Depends(require_login)):
     # Panel: bu hesabın en yeni log satırları; makineye, seviyeye, başlangıç zamanına (since, "YYYY-AA-GG...")
     # ve aramaya (q: satırın değerlerinde ya da eski biçimdeki mesajında geçen yazı) göre filtrelenebilir.
     # Makinenin adı da gelir: hesaptan çıkarılmış makinenin eski logları da adıyla görünsün.
@@ -1345,6 +1372,7 @@ def get_logs(machine_id: Optional[str] = None, level: Optional[str] = None, sinc
         # Değerler (dosya yolları, makine adları...) params'ta JSON olarak duruyor; JSON'da \ iki kez yazılır
         query = query.where(or_(cast(Log.params, Text).like("%" + q.replace("\\", "\\\\") + "%"),
                                 Log.message.like("%" + q + "%"), Log.code.like("%" + q + "%")))
+    limit = max(1, min(limit, LOGS_LIMIT))   # elle büyük bir sayı istenirse de en fazla LOGS_LIMIT satır
     query = query.order_by(Log.time.desc(), Log.id.desc()).limit(limit)
     with Session() as db:
         rows = db.execute(query).all()
@@ -2366,9 +2394,7 @@ def put_notification_rule(kind: str, body: dict = Body(), account_id: int = Depe
     if kind not in RULE_KINDS:
         raise HTTPException(404, "rule_not_found")
     channel_ids = body.get("channel_ids")
-    if (not isinstance(channel_ids, list) or len(channel_ids) > 100
-            or not all(isinstance(c, str) and 0 < len(c) <= 200 for c in channel_ids)):
-        raise HTTPException(400, "bad_channels")
+    check_channel_ids(account_id, channel_ids)
     settings = None
     if kind == "weekly_report":
         weekday, at = body.get("weekday"), body.get("time")

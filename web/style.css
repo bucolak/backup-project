@@ -79,7 +79,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
 .side { background: var(--side); color: var(--side-fg); display: flex; flex-direction: column; gap: 22px; padding: 20px 14px;
   position: sticky; top: 0; height: 100vh; overflow-x: hidden; overflow-y: auto; }
 .side-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 18px; color: #fff; padding: 2px 10px 0; letter-spacing: -0.01em; white-space: nowrap; }
+.brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 18px; color: #fff; padding: 2px 10px 0; letter-spacing: .04em; white-space: nowrap; }
 .brand svg { color: var(--band-accent); flex: none; }
 .side-toggle { border: 0; background: none; color: var(--side-muted); width: 30px; height: 30px; border-radius: 7px; display: grid; place-items: center; flex: none; padding: 0; }
 .side-toggle:hover { background: var(--side-hover); color: #fff; }
@@ -104,7 +104,6 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
 .collapsed .side-head { flex-direction: column; gap: 14px; }
 .collapsed .brand { padding: 2px 0 0; }
 .collapsed .brand span, .collapsed .tab > span:not(.tab-badge), .collapsed .user b, .collapsed .user .uname, .collapsed #logout-btn span { display: none; }
-.collapsed .side-toggle svg { transform: rotate(180deg); }
 .collapsed .tab { justify-content: center; padding: 11px 0; }
 .collapsed .tab-badge { position: absolute; top: 3px; right: 6px; margin: 0; padding: 0 5px; line-height: 16px; font-size: 10.5px; }
 .collapsed .user { padding: 14px 0 0; align-items: center; }
@@ -405,8 +404,9 @@ button.group-head:hover { background: var(--surface-2); }
 
 /* Ayarlar: üstte kendi menüsü (sekmeler) */
 .settings { display: flex; flex-direction: column; gap: 22px; }
-.subnav { display: flex; gap: 26px; border-bottom: 1px solid var(--line); overflow-x: auto; }
-.sub { display: flex; align-items: center; gap: 8px; border: 0; background: none; padding: 10px 2px; margin-bottom: -1px; border-bottom: 2px solid transparent;
+.subnav { display: flex; gap: 26px; box-shadow: inset 0 -1px 0 var(--line); overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
+.subnav::-webkit-scrollbar { display: none; }
+.sub { display: flex; align-items: center; gap: 8px; border: 0; background: none; padding: 10px 2px; border-bottom: 2px solid transparent;
   color: var(--muted); font-weight: 500; white-space: nowrap; }
 .sub svg { flex: none; }
 .sub:hover { color: var(--fg); }

@@ -13,7 +13,7 @@ Zamanlar ISO yazısı olarak tutulur ("2026-11-30T03:00:00"): servisler ve panel
 import json
 import os
 
-from sqlalchemy import JSON, ForeignKey, Integer, Text, UniqueConstraint, create_engine, event
+from sqlalchemy import JSON, ForeignKey, Index, Integer, Text, UniqueConstraint, create_engine, event
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "backup.db")
@@ -237,7 +237,7 @@ class Log(Base):
     # Servislerin gönderdiği log satırları. code + params: cümle değil kod ve değerler
     # (panel cümleyi dil dosyasından kurar: log.copied + {"path": ...}); message: kodu olmayan eski biçim satırlar
     __tablename__ = "logs"
-    __table_args__ = {"sqlite_autoincrement": True}
+    __table_args__ = (Index("ix_logs_account_time", "account_id", "time"), {"sqlite_autoincrement": True})
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     machine_id: Mapped[str | None] = mapped_column(Text)
     account_id: Mapped[int | None] = mapped_column(Integer)
@@ -267,7 +267,8 @@ class Run(Base):
     # Biten her çalışma (Genel bakış: zaman çizelgesi ve son 14 gün). 30 günden eskiler silinir.
     # İş silinince çalışmaları da silinir (CASCADE).
     __tablename__ = "runs"
-    __table_args__ = (UniqueConstraint("job_id", "finished"), {"sqlite_autoincrement": True})
+    __table_args__ = (UniqueConstraint("job_id", "finished"), Index("ix_runs_machine_finished", "machine_id", "finished"),
+                      {"sqlite_autoincrement": True})
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     machine_id: Mapped[str | None] = mapped_column(Text)
     job_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("jobs.id", ondelete="CASCADE"))
@@ -283,7 +284,7 @@ class Event(Base):
     # Cümle saklanmaz: olayın türü (kind), işi (job) ve değerleri (params); panel cümleyi dil dosyasından kurar.
     # job: o anki "kaynak -> hedef" yazısı (iş sonradan değişse de olay o anki hâlini gösterir)
     __tablename__ = "events"
-    __table_args__ = {"sqlite_autoincrement": True}
+    __table_args__ = (Index("ix_events_account_time", "account_id", "time"), {"sqlite_autoincrement": True})
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     account_id: Mapped[int | None] = mapped_column(Integer)
     machine_id: Mapped[str | None] = mapped_column(Text)
