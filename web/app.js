@@ -105,7 +105,9 @@ function makeDropdown(select, iconHtml = "") {
   };
   const open = () => {
     dropdowns.forEach((d) => d !== api && d.close());
-    menu.innerHTML = [...select.options].map((o, i) => `<li role="option" tabindex="-1" data-i="${i}"
+    // Zorunlu alanda boş seçenek ("Makine seç") sadece yer tutucu: listede gösterilmez
+    const placeholder = select.getAttribute("aria-required") === "true";
+    menu.innerHTML = [...select.options].map((o, i) => placeholder && !o.value ? "" : `<li role="option" tabindex="-1" data-i="${i}"
       aria-selected="${i === select.selectedIndex}">${esc(o.textContent)}</li>`).join("");
     menu.hidden = false;
     button.setAttribute("aria-expanded", "true");
@@ -128,7 +130,7 @@ function makeDropdown(select, iconHtml = "") {
     if (e.key === "ArrowDown") { e.preventDefault(); (items[at + 1] || items[at]).focus(); }
     else if (e.key === "ArrowUp") { e.preventDefault(); (items[at - 1] || items[at]).focus(); }
     else if (e.key === "Enter" || e.key === " ") { e.preventDefault(); if (at >= 0) choose(at); }
-    else if (e.key === "Escape" || e.key === "Tab") { e.preventDefault(); close(true); }
+    else if (e.key === "Escape" || e.key === "Tab") { e.preventDefault(); e.stopPropagation(); close(true); }   // Escape formu kapatmasın
   });
   select.addEventListener("change", sync);
   new MutationObserver(sync).observe(select, { childList: true, subtree: true, characterData: true });
@@ -1043,7 +1045,8 @@ document.addEventListener("click", (e) => {
 // Pencere (tarayıcının confirm() / prompt() kutuları yerine). Promise: Onayla -> true, Vazgeç / Esc / dışına
 // tıklama -> false. code verilirse kopyalanabilir bir kod gösterilir ve tek buton (Kapat) olur. input verilirse
 // (başlangıç değeri) bir yazı kutusu olur: Onayla -> yazılan, Vazgeç -> null. danger: false ise Onayla mavi.
-function askConfirm({ title, text, ok, cancel = null, code = null, input = null, danger = true }) {
+// check verilirse (yazısı) bir onay kutusu olur: Onayla -> { checked }, Vazgeç -> false.
+function askConfirm({ title, text, ok, cancel = null, code = null, input = null, danger = true, check = null }) {
   const dialog = $("dialog");
   const field = $("dialog-input");
   $("dialog-title").textContent = title;
@@ -1057,6 +1060,9 @@ function askConfirm({ title, text, ok, cancel = null, code = null, input = null,
   $("dialog-code-value").textContent = code || "";
   $("dialog-copy").textContent = t("common.copy");
   field.hidden = input === null;
+  $("dialog-check").hidden = !check;
+  $("dialog-check-text").textContent = check || "";
+  $("dialog-check-box").checked = false;
   field.value = input === null ? "" : input;
   const opener = document.activeElement;
   dialog.hidden = false;
@@ -1064,7 +1070,8 @@ function askConfirm({ title, text, ok, cancel = null, code = null, input = null,
   if (input !== null) { field.focus(); field.select(); } else (code ? $("dialog-copy") : $("dialog-cancel")).focus();
   return new Promise((resolve) => {
     const close = (confirmed) => {
-      const answer = input === null ? confirmed : (confirmed ? field.value : null);
+      const answer = check ? (confirmed && { checked: $("dialog-check-box").checked })
+        : input === null ? confirmed : (confirmed ? field.value : null);
       dialog.hidden = true;
       $("dialog-ok").removeEventListener("click", yes);
       $("dialog-cancel").removeEventListener("click", no);
@@ -1180,7 +1187,6 @@ setInterval(() => { if (loggedIn && !$("logs-view").hidden) loadLogs(); }, 5000)
 // klasör açılınca dosyaları görünür.
 // Hedef türü ne olursa olsun liste ve dosyalar servisten gelir (servis 5 saniyede bir sorar).
 let restoreRun = 0;      // başka makine seçilirse eski isteklerin cevapları yok sayılsın
-const FOLDER_RE = /^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}$/;   // servisin oluşturduğu tarih klasörü adı
 
 function sizeText(bytes) {
   if (bytes < 1024) return t("size.b", { n: bytes });
@@ -1210,26 +1216,17 @@ function waitRequest(id, alive) {
   });
 }
 
-// Dosyaları tarih klasörlerine ayır: "2026-11-23_02-00-00/alt/a.txt" -> klasör "2026-11-23_02-00-00", ad "alt/a.txt"
-function groupByFolder(files) {
-  const groups = {};
-  files.forEach((f) => {
-    const slash = f.path.indexOf("/");
-    const first = slash > 0 ? f.path.slice(0, slash) : "";
-    const folder = FOLDER_RE.test(first) ? first : "";   // tarih klasörü dışındakiler: eski yedekler
-    const name = folder ? f.path.slice(slash + 1) : f.path;
-    (groups[folder] = groups[folder] || []).push({ ...f, name });
-  });
-  // En yeni klasör en üstte; klasörsüz eski yedekler en altta
-  return Object.keys(groups).sort((a, b) => (a === "" ? 1 : b === "" ? -1 : b.localeCompare(a)))
-    .map((folder) => ({ folder, files: groups[folder].sort((x, y) => x.name.localeCompare(y.name)) }));
-}
-
 // ---- Geri yükle sayfası ----
 // Makine -> iş -> tarih (takvim: yedek olan günler işaretli) -> o günün yedekleri -> dosyalar.
 // Liste sunucudaki katalogdan gelir (anında; makine kapalıyken de). Sadece indirirken servise gidilir.
 // Katalogu olmayan işlerde (eski yedekler) hedefteki klasörler servisten istenir.
 const R = { machine: "", job: null, runs: [], day: null, run: null, month: null, want: null };
+
+// Silinen ya da kaynağı/hedefi değişen işlerin eski yedekleri (arşiv). Geri yükle'de işin adıyla, yanında
+// "(silinmiş iş)" / "(eski ayar)" yazarak listelenir. Seçenek değeri: iş "j<id>", arşiv "a<id>".
+let archives = [];
+const archiveItem = (a) => ({ ...a, id: "a" + a.id, archive: a.id });
+const restoreBase = (job) => job.archive ? "/archives/" + job.archive : "/jobs/" + job.id;
 
 // Seçilen dosyalar: makine, iş ya da tarih değişince kaybolmaz; Geri yükle sayfasından çıkınca temizlenir.
 // Anahtar "işId|yol" -> { job, path, name, folder, state, err }
@@ -1269,7 +1266,12 @@ function showRestore(job) {
 }
 
 function initRestore() {
-  const ids = [...new Set(jobs.map((j) => j.machine_id))].filter((id) => id in machines)
+  apiJson("/archives").catch(() => archives).then((list) => { archives = list; buildRestore(); });
+}
+
+function buildRestore() {
+  if ($("restore-view").hidden) return;
+  const ids = [...new Set(jobs.map((j) => j.machine_id).concat(archives.map((a) => a.machine_id)))].filter((id) => id in machines)
     .sort((a, b) => machineName(a).localeCompare(machineName(b)));
   // İş yoksa (ya da makineler silindiyse): filtreler ve eski seçim gizlenir, sadece boş durum yazısı
   const empty = !ids.length;
@@ -1294,8 +1296,12 @@ function initRestore() {
 
 function fillRestoreJobs(wantJob) {
   R.machine = $("r-machine").value;
-  const list = jobs.filter((j) => j.machine_id === R.machine);
-  $("r-job").innerHTML = list.map((j) => `<option value="${j.id}">${esc(j.source + " → " + typeLabel(j.target_type) + " · " + j.target)}</option>`).join("");
+  // Önce makinenin işleri, sonra eski yedekleri (silinmiş iş / eski ayar)
+  const list = jobs.filter((j) => j.machine_id === R.machine)
+    .concat(archives.filter((a) => a.machine_id === R.machine).map(archiveItem));
+  const label = (j) => j.source + " → " + typeLabel(j.target_type) + " · " + j.target
+    + (j.archive ? " " + t("restore.archive_" + j.reason) : "");
+  $("r-job").innerHTML = list.map((j) => `<option value="${esc(String(j.id))}">${esc(label(j))}</option>`).join("");
   const keep = list.find((j) => j.id === wantJob) || list.find((j) => R.job && j.id === R.job.id) || list[0];
   $("r-job").value = keep ? String(keep.id) : "";
   syncDropdowns();
@@ -1315,7 +1321,10 @@ const runTime = (r) => r.folder.slice(11, 16).replace("-", ":");   // -> "02:00"
 
 function loadRestoreJob() {
   const run = ++restoreRun;
-  R.job = jobs.find((j) => String(j.id) === $("r-job").value) || null;
+  const value = $("r-job").value;
+  const archive = value.startsWith("a") && archives.find((a) => "a" + a.id === value);
+  R.job = archive ? archiveItem(archive) : jobs.find((j) => String(j.id) === value) || null;
+  showArchiveBar();
   R.runs = []; R.day = null; R.run = null;
   $("r-search").value = "";
   closeCalendar();
@@ -1323,14 +1332,19 @@ function loadRestoreJob() {
   updateRestoreCount();
   $("r-runs").innerHTML = "";
   if (!R.job) return;
-  apiJson("/jobs/" + R.job.id + "/catalog")
+  apiJson(restoreBase(R.job) + "/catalog")
     .catch(() => [])
     .then((runs) => {
       if (run !== restoreRun) return;
       R.runs = runs;
       $("r-grid").classList.toggle("nocat", !runs.length);
       $("r-date").disabled = !runs.length;
-      if (!runs.length) { $("r-date-text").textContent = "—"; showRestoreFolders(run); return; }
+      if (!runs.length) {   // bu işin henüz yedeği yok (ilk yedek alınınca burada görünür)
+        $("r-date-text").textContent = "—";
+        $("restore-jobs").innerHTML = `<p class="hint msg">${esc(t("restore.no_backups"))}</p>`;
+        updateRestoreCount();
+        return;
+      }
       selectDay(runDay(runs[0]));   // en yeni yedeğin günü
     });
 }
@@ -1369,7 +1383,7 @@ function loadRestoreFiles() {
   if (!R.run) { $("restore-jobs").innerHTML = ""; updateRestoreCount(); return; }
   const only = document.querySelector('input[name="r-view"]:checked').value === "run";
   $("restore-jobs").innerHTML = `<p class="hint msg">${esc(t("restore.loading"))}</p>`;
-  apiJson("/jobs/" + R.job.id + "/catalog/" + R.run + (only ? "?only=run" : ""))
+  apiJson(restoreBase(R.job) + "/catalog/" + R.run + (only ? "?only=run" : ""))
     .then((files) => {
       if (run !== restoreRun) return;
       if (!files.length) { $("restore-jobs").innerHTML = `<p class="hint msg">${esc(t("restore.state_empty"))}</p>`; updateRestoreCount(); return; }
@@ -1400,42 +1414,6 @@ function filterRestoreFiles() {
   });
 }
 $("r-search").addEventListener("input", filterRestoreFiles);
-
-// Katalogu olmayan iş: hedefteki tarih klasörleri servisten istenir (makine çevrimiçi olmalı)
-function showRestoreFolders(run) {
-  $("restore-jobs").innerHTML = `<p class="hint msg">${esc(t("restore.no_catalog"))}</p><p class="hint msg">${esc(t("restore.waiting"))}</p>`;
-  postJson("/restore/list", { job_id: R.job.id })
-    .then((r) => waitRequest(r.id, () => run === restoreRun))
-    .then((r) => {
-      if (run !== restoreRun) return;
-      if (r.status === "error") throw new Error(errorText(r.error));
-      const groups = groupByFolder(r.files);
-      const note = `<p class="hint msg">${esc(t("restore.no_catalog"))}</p>`;
-      if (!groups.length) { $("restore-jobs").innerHTML = note + `<p class="hint msg">${esc(t("restore.empty"))}</p>`; return; }
-      $("restore-jobs").innerHTML = note + groups.map((g) => `
-        <div class="rfolder">
-          <button class="rf-toggle" type="button" aria-expanded="false">
-            <span class="arrow">▸</span>
-            <span class="fname">${esc(g.folder ? folderTime(g.folder) : t("restore.no_folder"))}</span>
-            <span class="meta">${esc(t("restore.files", { n: g.files.length }))}</span>
-          </button>
-          <div class="rf-files" hidden>${g.files.map((f) => { const a = rowAttrs(f.path, f.name, g.folder); return `
-            <label class="rfile">
-              ${a.box}
-              <span class="name">${esc(f.name)}</span>
-              <span class="meta">${esc(sizeText(f.size))} · ${esc(timeText(f.modified))}</span>
-              ${a.state}
-            </label>`; }).join("")}
-          </div>
-        </div>`).join("");
-      filterRestoreFiles();
-      updateRestoreCount();
-    })
-    .catch((error) => {
-      if (error.message === "cancelled" || run !== restoreRun) return;
-      $("restore-jobs").innerHTML = `<p class="hint msg">${esc(t("restore.list_failed", { error: error.message }))}</p>`;
-    });
-}
 
 // ---- Takvim: yedek olan günler tıklanabilir (altında nokta), diğerleri soluk ----
 function renderCalendar() {
@@ -1493,6 +1471,27 @@ $("r-cal").addEventListener("click", (e) => {
 });
 document.addEventListener("click", (e) => { if (!$("r-cal").hidden && !e.target.closest(".cal-wrap")) closeCalendar(); });
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("r-cal").hidden) { closeCalendar(); $("r-date").focus(); } });
+
+// Eski yedek seçiliyken: ne olduğu ve "Bu yedekleri sil" (servis hedeften siler; makine kapalıysa açılınca)
+function showArchiveBar() {
+  const a = R.job && R.job.archive ? R.job : null;
+  $("r-archive").hidden = !a;
+  if (!a) return;
+  const when = dateText(a.archived_at);
+  $("r-archive-text").textContent = a.deleting ? t("restore.archive_deleting")
+    : a.delete_error ? t("restore.archive_delete_failed")
+    : t(a.reason === "deleted" ? "restore.archive_note_deleted" : "restore.archive_note_changed", { date: when });
+  $("r-archive-delete").hidden = a.deleting;
+  $("r-archive-delete").textContent = t(a.delete_error ? "restore.archive_retry" : "restore.archive_delete");
+}
+$("r-archive-delete").addEventListener("click", () => {
+  const a = R.job;
+  askConfirm({ title: t("restore.archive_delete_title"), text: t("restore.archive_delete_text", { target: typeLabel(a.target_type) + " · " + a.target }),
+    ok: t("restore.archive_delete") })
+    .then((yes) => yes && postJson("/archives/" + a.archive + "/delete", {}))
+    .then((r) => { if (r) initRestore(); })
+    .catch((error) => showApiError(t("jobs.save_failed", { error: error.message })));
+});
 
 function updateRestoreCount() {
   const n = picks.size;
@@ -1554,7 +1553,7 @@ function setPickState(key, text, err) {
 
 function downloadOne(key, p, run) {
   setPickState(key, t("restore.preparing"), false);
-  postJson("/restore/file", { job_id: p.job.id, path: p.path })
+  postJson("/restore/file", p.job.archive ? { archive_id: p.job.archive, path: p.path } : { job_id: p.job.id, path: p.path })
     .then((r) => waitRequest(r.id, () => run === pickRun))
     .then((r) => {
       if (r.status === "error") throw new Error(errorText(r.error));
@@ -1668,6 +1667,16 @@ function samePath(a, b) {
   return /^[a-z]:/i.test(x) ? x.replace(/\//g, "\\").toLowerCase() === y.replace(/\//g, "\\").toLowerCase() : x === y;
 }
 
+// İki klasör aynı mı ya da biri ötekinin içinde mi (API'deki path_overlaps ile aynı kural)
+function pathOverlaps(a, b) {
+  const clean = (p) => {
+    p = p.trim().replace(/[\\/]+$/, "");
+    return /^[a-z]:/i.test(p) ? [p.replace(/\//g, "\\").toLowerCase(), "\\"] : [p, "/"];
+  };
+  const [x, sep] = clean(a), [y] = clean(b);
+  return x === y || x.startsWith(y + sep) || y.startsWith(x + sep);
+}
+
 function validate(job) {
   if (!job.machine_id) return t("form.error_machine");
   if (!job.source) return t("form.error_source");
@@ -1682,10 +1691,13 @@ function validate(job) {
   }
   if (jobs.some((j, i) => i !== editIndex && j.machine_id === job.machine_id && j.target_type === job.target_type
     && samePath(j.source, job.source) && samePath(j.target, job.target))) return t("form.error_duplicate");
-  // Aynı hedef klasörü başka bir iş kullanıyor mu (bulutta bütün makineler, yerelde sadece aynı makine; API de bakar)
+  // Taşı dosyaları kaynaktan siler: aynı (ya da iç içe) kaynağı kullanan başka iş olamaz (API de bakar)
+  if (jobs.some((j, i) => i !== editIndex && j.machine_id === job.machine_id && [j.mode, job.mode].includes("move")
+    && pathOverlaps(j.source, job.source))) return t("form.error_source_move_shared");
+  // Aynı (ya da iç içe) hedef klasörü başka bir iş kullanıyor mu (bulutta bütün makineler, yerelde sadece aynı makine; API de bakar)
   const cloud = targetInfo(job.target_type).cloud_account;
   if (jobs.some((j, i) => i !== editIndex && j.target_type === job.target_type && (cloud || j.machine_id === job.machine_id)
-    && samePath(j.target, job.target))) return t("form.error_target_in_use");
+    && pathOverlaps(j.target, job.target))) return t("form.error_target_in_use");
 
   const s = job.schedule;
   if (s.type !== "interval" && !/^([01]\d|2[0-3]):[0-5]\d$/.test(s.time || "")) return t("form.error_time");
@@ -1766,6 +1778,9 @@ const jicon = (name) => `<svg class="ji" width="16" height="16" viewBox="0 0 24 
 
 // İşin durumu (rozet): sürüyor / sorun / son sonuç başarılı ya da hatalı / bekliyor
 function jobBadge(j, s) {
+  // Servis durdurulmuşken zamanı geçen yedek: servis tekrar çalışana kadar "Kaçırıldı"
+  const missed = overview && overview.problems.find((p) => p.kind === "missed" && p.job_id === j.id);
+  if (missed && !(s && s.state === "running")) return `<span class="pill bad" title="${esc(problemDetail("missed", missed.params))}">${esc(t("state.missed"))}</span>`;
   if (!s) return `<span class="pill">${esc(t("status.none"))}</span>`;
   if (s.state === "running") return `<span class="pill run">${esc(t("state.running"))}</span>`;
   if (s.state === "waiting_access" || s.state === "waiting_retry") return `<span class="pill bad">${esc(t("state." + s.state))}</span>`;
@@ -1807,7 +1822,7 @@ function render() {
     return `<section class="box list jgroup">
       <button class="group-head" type="button" data-group="${esc(id)}" aria-expanded="${open}">
         <span class="dot ${st.online ? "" : "off"}"></span><b>${esc(machineName(id))}</b>
-        <span class="pill ${st.online ? "ok" : ""}">${esc(capitalize(stateText))}</span>
+        <span class="pill ${st.online ? "ok" : st.stopped ? "bad" : ""}">${esc(capitalize(stateText))}</span>
         <span class="gcount">${esc(countText("overview.sum_jobs", jobs.filter((j) => j.machine_id === id).length))}</span>
         <svg class="chev" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
       </button>
@@ -1862,6 +1877,8 @@ function jobDetail(j, s) {
 makeDropdown($("job-machine"), `<svg class="ji" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M8 20h8M12 16v4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`);
 makeDropdown($("job-state"), `<i class="dot"></i>`);
 ["log-client", "log-level", "log-since"].forEach((id) => makeDropdown($(id)));
+// İş formundaki seçim kutuları da aynı görünümde
+["machine", "target-type", "type"].forEach((id) => makeDropdown($(id)));
 makeDropdown($("r-machine"), `<svg class="ji" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M8 20h8M12 16v4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`);
 makeDropdown($("r-job"), `<svg class="ji" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h4l2 2h9A1.5 1.5 0 0 1 21 8.5v9a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>`);
 $("job-search").addEventListener("input", render);
@@ -1904,6 +1921,7 @@ function fillForm(job) {
   DAYS.forEach((d) => { $("day-" + d).checked = (job.schedule.days || []).includes(d); });
   channels.forEach((c) => { $("job-channel-" + c.id).checked = (job.channel_ids || []).includes(c.id); });
   updateScheduleFields();
+  syncDropdowns();
 }
 
 // Form açılınca hedef türleri yeniden alınır: sunucuda şirkete yeni bulut hesabı eklendiyse listede çıksın
@@ -1949,7 +1967,9 @@ function openForm(open, index = null) {
   form.hidden = !open;
   $("drawer-backdrop").hidden = !open;
   $("form-error").hidden = true;
-  if (open) $("machine").focus();
+  syncDropdowns();   // form.reset() seçim kutularının değerini değiştirdi
+  updateMachineNote();
+  if (open) $("machine-dd").focus();
 }
 
 addBtn.addEventListener("click", () => openForm(true));
@@ -1960,6 +1980,16 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !form.hi
 $("type").addEventListener("change", updateScheduleFields);
 $("target-type").addEventListener("change", updateTargetField);
 $("machine").addEventListener("change", updateTargetField);   // bulut türlerinde örnek yolda makinenin adı var
+$("machine").addEventListener("change", updateMachineNote);
+
+// Seçilen makine çevrimiçi değilse bilgi: iş yine kaydedilir, makine (ya da servis) açılınca başlar
+function updateMachineNote() {
+  const id = $("machine").value;
+  const st = id ? machineState(id) : null;
+  const note = !st || st.online ? "" : t(st.stopped ? "form.machine_stopped_note" : "form.machine_offline_note");
+  $("machine-note").textContent = note;
+  $("machine-note").hidden = !note;
+}
 
 form.addEventListener("submit", (e) => {
   e.preventDefault();
@@ -2018,8 +2048,15 @@ $("list").addEventListener("click", (e) => {
   }
   const btn = e.target.closest(".del");
   if (!btn) return;
-  saveJob("DELETE", "/jobs/" + jobs[Number(btn.dataset.i)].id);
-  if (editIndex !== null) openForm(false);   // liste yenilenince sıralar kayar, açık düzenlemeyi kapat
+  // Sor: yedekler kalsın mı (varsayılan; Geri yükle'de "silinmiş iş" olarak görünür) yoksa onlar da silinsin mi
+  const job = jobs[Number(btn.dataset.i)];
+  askConfirm({ title: t("jobs.delete_title"), text: t("jobs.delete_text", { source: job.source }), ok: t("jobs.delete_ok"),
+    check: t("jobs.delete_backups") })
+    .then((answer) => {
+      if (!answer) return;
+      saveJob("DELETE", "/jobs/" + job.id + "?backups=" + (answer.checked ? "delete" : "keep"));
+      if (editIndex !== null) openForm(false);   // liste yenilenince sıralar kayar, açık düzenlemeyi kapat
+    });
 });
 
 // ---- Giriş ----
@@ -2525,16 +2562,19 @@ function nextRunText(schedule, lastRunIso) {
 function machineState(id) {
   const row = statuses[id];
   const seen = row ? new Date(row.updated_at) : null;
-  const online = seen && (apiNow() - seen) / 1000 < ONLINE_SECONDS;
+  // Servis makinede durdurulduysa makine her yerde "Servis durduruldu" görünür (son haber yeni olsa bile çevrimiçi değil)
+  const stopped = Boolean(row && row.stopped);
+  const online = !stopped && seen && (apiNow() - seen) / 1000 < ONLINE_SECONDS;
   const offlineProblem = overview && overview.problems.some((p) => p.machine_id === id && p.kind === "offline");
   const running = row && online && row.status.jobs.some((j) => j.state === "running");
   // Bilgisayar normal kapatıldı (servis kapanırken haber verdi): "offline" yerine "shut down"
   const shutdown = !online && row && row.shutdown_at ? row.shutdown_at : null;
-  return { row, seen, online, offlineProblem, running, shutdown };
+  return { row, seen, online, stopped, offlineProblem, running, shutdown };
 }
 
-// Çevrimiçi değilken yazan kelime: normal kapatıldıysa "shut down", değilse "offline"
+// Çevrimiçi değilken yazan kelime: servis durdurulduysa "service stopped", normal kapatıldıysa "shut down", değilse "offline"
 function offlineWord(st) {
+  if (st.stopped) return t("machines.stopped");
   return st.shutdown ? t("overview.shut_down") : t("overview.offline");
 }
 
@@ -2612,7 +2652,8 @@ function renderOverview() {
         const st = machineState(id);
         const active = st.running ? st.row.status.active.length : 0;
         let state = t("overview.online"), cls = "on";
-        if (st.offlineProblem) { state = t("overview.unreachable"); cls = "bad"; }
+        if (st.stopped) { state = t("machines.stopped").toLocaleLowerCase(t("app.html_lang")); cls = "bad"; }   // diğerleri gibi küçük harf
+        else if (st.offlineProblem) { state = t("overview.unreachable"); cls = "bad"; }
         else if (!st.online) { state = offlineWord(st); cls = "off"; }
         else if (active) { state = t("overview.copying", { n: active }); cls = "run"; }
         return `<div class="mach">

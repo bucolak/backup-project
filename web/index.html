@@ -194,6 +194,7 @@
       <div class="field">
         <label class="req" for="machine" data-t="common.machine"></label>
         <select id="machine" aria-required="true"><option value="" data-t="common.pick_machine"></option></select>
+        <p class="hint" id="machine-note" hidden></p>
       </div>
       <div class="field">
         <label class="req" for="source" data-t="form.source"></label>
@@ -351,6 +352,10 @@
     </div>
     <p class="error" id="r-error" role="alert" hidden></p>
     <div class="box empty" id="r-empty" hidden></div>
+    <div class="box rarchive" id="r-archive" hidden>
+      <p class="hint" id="r-archive-text"></p>
+      <button class="btn danger-line" type="button" id="r-archive-delete" data-t="restore.archive_delete"></button>
+    </div>
     <div class="restore-grid" id="r-grid">
       <section class="box rruns">
         <div class="box-head"><h2 data-t="restore.day_runs"></h2></div>
@@ -572,6 +577,7 @@
     <h3 id="dialog-title"></h3>
     <p id="dialog-text"></p>
     <input class="dialog-input" id="dialog-input" type="text" maxlength="100" hidden>
+    <label class="dialog-check" id="dialog-check" hidden><input type="checkbox" id="dialog-check-box"><span id="dialog-check-text"></span></label>
     <div class="dialog-code" id="dialog-code" hidden>
       <code id="dialog-code-value"></code>
       <button class="btn" type="button" id="dialog-copy"></button>

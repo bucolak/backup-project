@@ -1611,7 +1611,14 @@ def handle_restores():
         try:
             # Hedef türü ne olursa olsun aynı akış: listeyi ya da dosyayı hedeften al, API'ye gönder
             target = get_target({"target": r["target"], "target_type": r["target_type"]})
-            if r["kind"] == "list":
+            if r["kind"] == "delete":
+                # Silinen işin eski yedekleri: sadece servisin kendi tarih klasörleri silinir (yoksa atlanır)
+                folders = [f for f in r.get("files") or [] if isinstance(f, str) and FOLDER_PATTERN.match(f)]
+                for folder in folders:
+                    target.remove_folder(folder)
+                api_post(base + "/done", b"{}")
+                log.info("log.archive_deleted", target=r["target"], count=len(folders))
+            elif r["kind"] == "list":
                 files = target.list()
                 api_post(base + "/list", json.dumps(files, ensure_ascii=False).encode("utf-8"))
                 log.info("log.restore_list_sent", target=r["target"], count=len(files))
@@ -1884,4 +1891,4 @@ if __name__ == "__main__":
         sys.exit(0)
     signal.signal(signal.SIGTERM, handle_stop)
     signal.signal(signal.SIGINT, handle_stop)
-    run()
+    run()

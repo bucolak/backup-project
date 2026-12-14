@@ -752,6 +752,13 @@ form.srow { flex-direction: unset; }
 .dialog p { margin: 0 0 20px; color: var(--muted); font-size: 14px; line-height: 1.5; white-space: pre-line; overflow-wrap: break-word; }
 .dialog-input { width: 100%; margin: -6px 0 20px; }
 .dialog-input[hidden] { display: none; }
+.dialog-check { display: flex; align-items: flex-start; gap: 9px; margin: -6px 0 20px; font-size: 14px; cursor: pointer; }
+.dialog-check[hidden] { display: none; }
+.dialog-check input { width: 16px; height: 16px; margin-top: 2px; accent-color: var(--danger); flex: none; }
+.rarchive { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 18px; }
+.rarchive[hidden] { display: none; }
+.rarchive .hint { margin: 0; }
+.rarchive .btn { flex: none; }
 .dialog-code { display: flex; gap: 8px; align-items: center; margin: -6px 0 20px; }
 .dialog-code[hidden] { display: none; }
 .dialog-code code { flex: 1; font-family: var(--font-mono); font-size: 18px; letter-spacing: .06em; padding: 9px 12px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface-2); user-select: all; }

@@ -189,6 +189,26 @@ class CatalogRun(Base):
     deleted: Mapped[list | None] = mapped_column(Json)
 
 
+class JobArchive(Base):
+    # Silinen işin ya da kaynağı/hedefi değişen işin eski yedekleri: hedefte durmaya devam eder, Geri yükle'de
+    # "(silinmiş iş)" / "(eski ayar)" olarak görünür ve oradan silinebilir. Otomatik silinmez.
+    # reason: deleted (iş silindi) / changed (kaynağı, hedefi ya da makinesi değişti)
+    # runs: işin katalog kayıtları olduğu gibi [{id, folder, changed, deleted}] (yenisi eklenmez)
+    # delete_request_id: yedekleri silme isteği (servis hedefteki klasörleri silince arşiv de silinir)
+    __tablename__ = "job_archives"
+    __table_args__ = {"sqlite_autoincrement": True}
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    account_id: Mapped[int] = mapped_column(Integer, ForeignKey("accounts.id", ondelete="CASCADE"), index=True)
+    machine_id: Mapped[str] = mapped_column(Text)
+    source: Mapped[str] = mapped_column(Text)
+    target_type: Mapped[str] = mapped_column(Text)
+    target: Mapped[str] = mapped_column(Text)
+    reason: Mapped[str] = mapped_column(Text)
+    archived_at: Mapped[str] = mapped_column(Text)
+    runs: Mapped[list | None] = mapped_column(Json)
+    delete_request_id: Mapped[int | None] = mapped_column(Integer)
+
+
 class CloudAccount(Base):
     # Şirketlerin bulut hesapları (pCloud, Google Drive): her şirketin her türden bir hesabı olur. Şimdilik sunucuda
     # add_cloud.py ile eklenir (v2'de admin hesabından panelle).

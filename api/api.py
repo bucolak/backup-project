@@ -24,7 +24,7 @@ from sqlalchemy.exc import IntegrityError
 from starlette.background import BackgroundTask
 
 # Veritabanı bağlantısı ve tablolar models.py'de (SQLAlchemy)
-from models import (Account, AuthCode, CatalogRun, ChannelCheck, CloudAccount, EnrollCode, Event, Job, JobChannel, JobHealth, Log,
+from models import (Account, AuthCode, CatalogRun, ChannelCheck, CloudAccount, EnrollCode, Event, Job, JobArchive, JobChannel, JobHealth, Log,
                     LoginSession, Machine, NotificationRule, MachineStatus, Problem, RemovalCode, RestoreRequest, Run, Session, TrustedDevice)
 import cloud   # şirketlerin bulut hesaplarının token'ları (şifreli)
 
@@ -1069,6 +1069,7 @@ def finish_removal(db, machine, how, via=None):
     # Bildirim, makinenin işlerinin kanallarına gider: işler silinmeden önce
     notify(db, account_id, machine.id, name, "removed" if how in ("removed", "uninstalled") else "removed_" + how)
     db.execute(delete(Job).where(Job.machine_id == machine.id))
+    db.execute(delete(JobArchive).where(JobArchive.machine_id == machine.id))   # servis yok: indirilemez, silinemez
     machine.account_id = None
     machine.removal_warned_at = None
     # Panelin "Removed machines" listesinde görünsün (hangi hesaptan, ne zaman, nasıl)
@@ -1182,6 +1183,15 @@ def same_path(a, b):
     return x == y
 
 
+def path_overlaps(a, b):
+    # İki klasör aynı mı ya da biri ötekinin içinde mi (same_path ile aynı kurallar; kaynak ve hedef için)
+    def clean(p):
+        p = (p or "").strip().rstrip("\\/")
+        return (p.replace("/", "\\").lower(), "\\") if re.match(r"^[A-Za-z]:", p) else (p, "/")
+    (x, sep), (y, _) = clean(a), clean(b)
+    return x == y or x.startswith(y + sep) or y.startswith(x + sep)
+
+
 def check_job_body(db, job, account_id, job_id=None):
     # Panelden gelen iş: makinesi bu hesabın olmalı, hedef türü yazılmış olmalı, aynı makinede aynı kaynak ve hedefle
     # başka iş olmamalı (servis işleri kaynak + hedefle tanır; ikisi birbirine karışır). job_id: düzenlenen iş
@@ -1192,14 +1202,20 @@ def check_job_body(db, job, account_id, job_id=None):
     for other in db.scalars(select(Job).where(Job.machine_id == job["machine_id"], Job.target_type == job["target_type"])):
         if other.id != job_id and same_path(other.source, job.get("source")) and same_path(other.target, job.get("target")):
             raise HTTPException(409, "job_duplicate")
-    # Aynı hedef klasörü iki iş kullanamaz: tarih klasörleri karışır, "son N yedek" ayarları çakışır.
+    # Taşı dosyaları kaynaktan siler: aynı kaynağı (ya da iç içe klasörü) kullanan başka iş o dosyaları göremez
+    for other in db.scalars(select(Job).where(Job.machine_id == job["machine_id"])):
+        if (other.id != job_id and "move" in (other.mode, job.get("mode", "copy"))
+                and path_overlaps(other.source, job.get("source"))):
+            raise HTTPException(409, "job_source_move_shared")
+    # Aynı hedef klasörü (ya da iç içe klasörleri) iki iş kullanamaz: tarih klasörleri karışır, "son N yedek"
+    # ayarları çakışır.
     # Bulut hedefi şirketin ortak hesabı: bütün makinelerin işlerine bakılır. Yerel hedef: sadece aynı makine.
     if TARGET_TYPES.get(job["target_type"], {}).get("cloud_account"):
         same_place = Job.machine_id.in_(own_machines(account_id))
     else:
         same_place = Job.machine_id == job["machine_id"]
     for other in db.scalars(select(Job).where(same_place, Job.target_type == job["target_type"])):
-        if other.id != job_id and same_path(other.target, job.get("target")):
+        if other.id != job_id and path_overlaps(other.target, job.get("target")):   # aynı ya da iç içe
             raise HTTPException(409, "job_target_in_use")
     # Bulut hesabı isteyen tür: şirketin sunucuda o türden hesabı olmalı
     if TARGET_TYPES.get(job["target_type"], {}).get("cloud_account") and db.scalar(
@@ -1293,17 +1309,23 @@ def update_job(job_id: int, body: dict = Body(), account_id: int = Depends(requi
             db.execute(delete(JobHealth).where(JobHealth.job_id == job_id))
             db.execute(delete(Run).where(Run.job_id == job_id))
         if (job.machine_id, job.source, (job.target_type, job.target)) != (old_machine, old_source, old_target):
-            # Kaynak ya da hedef değişti: katalog eski klasörleri anlatıyor, yeni yedeklerle uyuşmaz
-            db.execute(delete(CatalogRun).where(CatalogRun.job_id == job_id))
+            # Kaynak ya da hedef değişti: eski yedekler eski klasörde kalır, "(eski ayar)" olarak ayrıca görünür
+            archive_catalog(db, account_id, job_id, old_machine, old_source, old_target[0], old_target[1], "changed")
         write_job_channels(db, job_id, body)
     return {"saved": True}
 
 
 @app.delete("/jobs/{job_id}")
-def delete_job(job_id: int, account_id: int = Depends(require_login)):
+def delete_job(job_id: int, backups: str = "keep", account_id: int = Depends(require_login)):
     # Panel: işi sil. Kanal bağları, sağlık kaydı ve geçmişi CASCADE ile silinir; açık sorunları burada.
+    # backups=keep: yedekler hedefte kalır, Geri yükle'de "(silinmiş iş)" olarak görünür.
+    # backups=delete: yedekler de silinir (servis hedefteki tarih klasörlerini siler; makine kapalıysa açılınca).
     with Session() as db, db.begin():
-        own_job(db, job_id, account_id)
+        job = own_job(db, job_id, account_id)
+        archive = archive_catalog(db, account_id, job_id, job.machine_id, job.source, job.target_type, job.target,
+                                  "deleted")
+        if archive is not None and backups == "delete":
+            request_archive_delete(db, archive)
         db.execute(delete(Problem).where(Problem.job_id == job_id))
         db.execute(delete(Job).where(Job.id == job_id))
     return {"deleted": True}
@@ -1324,6 +1346,12 @@ def save_status(status: dict = Body(), machine_id: str = Depends(require_machine
                 # Servis yeniden çalışıyor: "durduruldu" sorunu kapanır, loga da yazılır
                 add_event_log(db, machine_id, machine.account_id, "log.service_running_again", {"name": machine.name})
                 close_problem(db, machine.account_id, machine_id, machine.name, "stopped", 0, "", [])
+                # Kaçan yedekler: servis şimdi hemen alır; "tekrar çalışıyor" bildirimi gitti, ayrıca bildirilmez
+                for missed in db.scalars(select(Problem).where(Problem.machine_id == machine_id,
+                                                               Problem.kind == "missed")).all():
+                    job = db.get(Job, missed.job_id)
+                    close_problem(db, machine.account_id, machine_id, machine.name, "missed", missed.job_id,
+                                  job.source + " -> " + job.target if job else "", [], send=False)
             check_status(db, machine_id, status)   # sorun açıldı / düzeldi mi? (bildirim)
     return {"saved": True, "remove": remove}
 
@@ -1573,6 +1601,109 @@ def get_catalog_state(job_id: int, run_id: int, only: Optional[str] = None, acco
             for path, (folder, zipped, size, modified) in sorted(files.items())]
 
 
+# ---------------- Eski yedekler (silinen ya da değişen işler) ----------------
+def archive_catalog(db, account_id, job_id, machine_id, source, target_type, target, reason):
+    # İşin katalog kayıtları arşive taşınır (yedekleri hedefte kalır). Kaydı yoksa (hiç yedek yok) arşiv oluşmaz.
+    runs = db.scalars(select(CatalogRun).where(CatalogRun.job_id == job_id).order_by(CatalogRun.id)).all()
+    if not runs:
+        return None
+    archive = JobArchive(account_id=account_id, machine_id=machine_id, source=source, target_type=target_type,
+                         target=target, reason=reason, archived_at=datetime.now().isoformat(timespec="seconds"),
+                         runs=[{"id": r.id, "folder": r.folder, "changed": r.changed or {}, "deleted": r.deleted or []}
+                               for r in runs])
+    db.add(archive)
+    db.execute(delete(CatalogRun).where(CatalogRun.job_id == job_id))
+    db.flush()
+    return archive
+
+
+def request_archive_delete(db, archive):
+    # Arşivin yedeklerini silme isteği: servis hedefteki tarih klasörlerini siler (/restore/requests/{id}/done),
+    # sonra arşiv silinir. Bekleyen istek varsa yenisi açılmaz.
+    if archive.delete_request_id:
+        pending = db.get(RestoreRequest, archive.delete_request_id)
+        if pending is not None and pending.status == "pending":
+            return pending.id
+    request = RestoreRequest(machine_id=archive.machine_id, source=archive.source, target=archive.target,
+                             target_type=archive.target_type, kind="delete", status="pending",
+                             files=sorted({run["folder"] for run in archive.runs or []}),
+                             created_at=datetime.now().isoformat(timespec="seconds"))
+    db.add(request)
+    db.flush()
+    archive.delete_request_id = request.id
+    return request.id
+
+
+def own_archive(db, archive_id, account_id):
+    # Arşiv bu hesabın ve makinesi hâlâ bu hesapta olmalı
+    archive = db.scalar(select(JobArchive).where(JobArchive.id == archive_id, JobArchive.account_id == account_id,
+                                                 JobArchive.machine_id.in_(own_machines(account_id))))
+    if archive is None:
+        raise HTTPException(404, "archive_not_found")
+    return archive
+
+
+def archive_state(archive, run_id, only=None):
+    # Arşivde kaynağın o yedekteki hali (catalog_state ile aynı kural) ya da only=run: sadece o yedekte kopyalananlar
+    files = {}
+    for run in archive.runs or []:
+        if run["id"] > run_id:
+            break
+        if only == "run" and run["id"] != run_id:
+            continue
+        for path in run.get("deleted") or []:
+            files.pop(path, None)
+        files.update(run.get("changed") or {})
+    return files
+
+
+@app.get("/archives")
+def get_archives(account_id: int = Depends(require_login)):
+    # Panel (Geri yükle): silinen / değişen işlerin eski yedekleri. deleting: silme isteği bekliyor;
+    # delete_error: servis silemedi (tekrar denenebilir)
+    with Session() as db:
+        rows = db.scalars(select(JobArchive).where(JobArchive.account_id == account_id,
+                                                   JobArchive.machine_id.in_(own_machines(account_id)))
+                          .order_by(JobArchive.id.desc())).all()
+        result = []
+        for a in rows:
+            request = db.get(RestoreRequest, a.delete_request_id) if a.delete_request_id else None
+            result.append({"id": a.id, "machine_id": a.machine_id, "source": a.source, "target_type": a.target_type,
+                           "target": a.target, "reason": a.reason, "archived_at": a.archived_at,
+                           "deleting": bool(request and request.status == "pending"),
+                           "delete_error": request.error if request is not None and request.status == "error" else None})
+        return result
+
+
+@app.get("/archives/{archive_id}/catalog")
+def get_archive_runs(archive_id: int, account_id: int = Depends(require_login)):
+    # Panel (Geri yükle): arşivdeki yedekler, en yenisi en üstte (/jobs/{id}/catalog ile aynı biçim)
+    with Session() as db:
+        archive = own_archive(db, archive_id, account_id)
+        return [{"id": r["id"], "folder": r["folder"], "files": len(r.get("changed") or {})}
+                for r in reversed(archive.runs or [])]
+
+
+@app.get("/archives/{archive_id}/catalog/{run_id}")
+def get_archive_state(archive_id: int, run_id: int, only: Optional[str] = None,
+                      account_id: int = Depends(require_login)):
+    # Panel (Geri yükle): arşivde kaynağın o yedekteki hali (/jobs/{id}/catalog/{run_id} ile aynı biçim)
+    with Session() as db:
+        archive = own_archive(db, archive_id, account_id)
+        if not any(r["id"] == run_id for r in archive.runs or []):
+            raise HTTPException(404, "catalog_not_found")
+        files = archive_state(archive, run_id, only)
+    return [{"path": path, "folder": folder, "size": size, "modified": modified, "copy": copy_path(folder, path, zipped)}
+            for path, (folder, zipped, size, modified) in sorted(files.items())]
+
+
+@app.post("/archives/{archive_id}/delete")
+def delete_archive(archive_id: int, account_id: int = Depends(require_login)):
+    # Panel (Geri yükle): eski yedekleri hedeften sil. Servis siler (makine kapalıysa açılınca), sonra arşiv kalkar.
+    with Session() as db, db.begin():
+        return {"id": request_archive_delete(db, own_archive(db, archive_id, account_id))}
+
+
 @app.post("/restore/list")
 def restore_list(job: dict = Body(), account_id: int = Depends(require_login)):
     # Body: {"job_id"} -> işin hedefindeki dosyaları listeleme isteği
@@ -1581,7 +1712,16 @@ def restore_list(job: dict = Body(), account_id: int = Depends(require_login)):
 
 @app.post("/restore/file")
 def restore_file(job: dict = Body(), account_id: int = Depends(require_login)):
-    # Body: {"job_id", "path"} -> tek bir dosyayı getirme isteği
+    # Body: {"job_id", "path"} ya da {"archive_id", "path"} (eski yedek) -> tek bir dosyayı getirme isteği
+    if job.get("archive_id") is not None:
+        with Session() as db, db.begin():
+            archive = own_archive(db, job.get("archive_id"), account_id)
+            request = RestoreRequest(machine_id=archive.machine_id, source=archive.source, target=archive.target,
+                                     target_type=archive.target_type, kind="file", path=job.get("path"),
+                                     status="pending", created_at=datetime.now().isoformat(timespec="seconds"))
+            db.add(request)
+            db.flush()
+            return {"id": request.id}
     return create_restore(job.get("job_id"), "file", account_id, job.get("path"))
 
 
@@ -1619,8 +1759,9 @@ def restore_pending(machine_id: str = Depends(require_machine)):
     with Session() as db:
         rows = db.scalars(select(RestoreRequest).where(RestoreRequest.machine_id == machine_id,
                                                        RestoreRequest.status == "pending").order_by(RestoreRequest.id))
-        return [{"id": r.id, "kind": r.kind, "target": r.target, "target_type": r.target_type, "path": r.path}
-                for r in rows]
+        # files: silme isteğinde silinecek tarih klasörleri
+        return [{"id": r.id, "kind": r.kind, "target": r.target, "target_type": r.target_type, "path": r.path,
+                 "files": r.files if r.kind == "delete" else None} for r in rows]
 
 
 @app.post("/restore/requests/{request_id}/list")
@@ -1640,6 +1781,16 @@ async def restore_file_done(request_id: int, request: Request, machine_id: str =
         async for chunk in request.stream():
             f.write(chunk)
     set_restore(request_id, "ready")
+    return {"saved": True}
+
+
+@app.post("/restore/requests/{request_id}/done")
+def restore_delete_done(request_id: int, machine_id: str = Depends(require_machine)):
+    # Servis: silme isteğindeki klasörleri hedeften sildi -> arşiv kalkar
+    own_request(request_id, machine_id)
+    with Session() as db, db.begin():
+        db.execute(update(RestoreRequest).where(RestoreRequest.id == request_id).values(status="ready"))
+        db.execute(delete(JobArchive).where(JobArchive.delete_request_id == request_id))
     return {"saved": True}
 
 
@@ -2033,19 +2184,22 @@ def add_event(db, account_id, machine_id, kind, job=None, params=None, time=None
                  kind=kind, job=job, params=params or {}))
 
 
-def open_problem(db, account_id, machine_id, machine_name, kind, job_id, job_text, details, params, service_time=None):
+def open_problem(db, account_id, machine_id, machine_name, kind, job_id, job_text, details, params, service_time=None,
+                 send=True):
     # Sorun zaten açıksa hiçbir şey yapma (sorun başına tek bildirim).
     # job_id: sorunun işi (makinenin kendisiyle ilgili sorunda 0); job_text: olay akışı için "kaynak -> hedef"
     # details: bildirim için satırlar; params: panel için değerler (panel cümleyi dil dosyasından kurar)
+    # send=False: bildirim gönderilmez (aynı olayın devamı; ilki zaten bildirildi)
     if db.get(Problem, (machine_id, kind, job_id)) is not None:
         return
     db.add(Problem(machine_id=machine_id, kind=kind, job_id=job_id, opened_at=datetime.now().isoformat(timespec="seconds"),
                    params=params, service_time=service_time))
-    notify(db, account_id, machine_id, machine_name, kind, details, job_id, params)
+    if send:
+        notify(db, account_id, machine_id, machine_name, kind, details, job_id, params)
     add_event(db, account_id, machine_id, "problem", job_text, dict(params, problem=kind))
 
 
-def close_problem(db, account_id, machine_id, machine_name, kind, job_id, job_text, details):
+def close_problem(db, account_id, machine_id, machine_name, kind, job_id, job_text, details, send=True):
     # Sorun açıksa kapat ve "düzeldi" bildirimi gönder (sorunun ne kadar sürdüğüyle)
     problem = db.get(Problem, (machine_id, kind, job_id))
     if problem is None:
@@ -2053,8 +2207,9 @@ def close_problem(db, account_id, machine_id, machine_name, kind, job_id, job_te
     db.delete(problem)
     db.flush()
     seconds = (datetime.now() - datetime.fromisoformat(problem.opened_at)).total_seconds()
-    notify(db, account_id, machine_id, machine_name, kind + "_ok",
-           list(details) + [("mail.row.duration", {"duration": seconds}, False)], job_id)
+    if send:
+        notify(db, account_id, machine_id, machine_name, kind + "_ok",
+               list(details) + [("mail.row.duration", {"duration": seconds}, False)], job_id)
     add_event(db, account_id, machine_id, "resolved", job_text, {"problem": kind, "seconds": int(seconds)})
 
 
@@ -2175,6 +2330,27 @@ def last_due_time(schedule, last_run, now):
     return None
 
 
+def check_missed(db, machine, status, stopped, now):
+    # Servis durdurulmuşken zamanı geçen (10 dakika) her yedek: o işte "kaçan yedek" sorunu. Sadece ilki bildirilir
+    # (servis tekrar çalışana kadar diğer yedekler de alınamayacak, bildirim bunu da söyler); diğerleri panelde görünür.
+    # Servis tekrar çalışınca hepsi kapanır (save_status) ve kaçan yedekler hemen alınır.
+    stopped_at = datetime.fromisoformat(stopped.opened_at)
+    last_runs = {job.get("id"): job.get("last_run") for job in (status.status or {}).get("jobs", [])}
+    first = db.scalar(select(Problem.job_id).where(Problem.machine_id == machine.id, Problem.kind == "missed")
+                      .limit(1)) is None
+    for job in db.scalars(select(Job).where(Job.machine_id == machine.id)).all():
+        last_run = datetime.fromisoformat(last_runs[job.id]) if last_runs.get(job.id) else None
+        due = last_due_time(job.schedule, last_run, now)
+        if due is None or due < stopped_at or now - due < OFFLINE_AFTER or (last_run and last_run >= due):
+            continue
+        open_problem(db, machine.account_id, machine.id, machine.name, "missed", job.id, job.source + " -> " + job.target,
+                     [("mail.row.source", job.source, True),
+                      ("mail.row.target", {"target": job.target, "type": job.target_type}, True),
+                      ("mail.row.due", {"date": due}, False)],
+                     {"due": due.isoformat(timespec="minutes")}, send=first)
+        first = False
+
+
 def check_offline():
     # B: bir işin zamanı geldikten 10 dakika sonra makineden hâlâ hiç haber yoksa
     # (işin zamanından beri tek bir durum bile gelmediyse) "ulaşılamıyor".
@@ -2184,8 +2360,10 @@ def check_offline():
         machines = db.execute(select(Machine, MachineStatus).join(MachineStatus, MachineStatus.machine_id == Machine.id)
                               .where(Machine.account_id.is_not(None), Machine.removal_requested_at.is_(None))).all()
         for machine, status in machines:
-            if db.get(Problem, (machine.id, "stopped", 0)) is not None:
-                continue   # servis durduruldu: ayrı sorun açık, "ulaşılamıyor" ayrıca açılmaz
+            stopped = db.get(Problem, (machine.id, "stopped", 0))
+            if stopped is not None:
+                check_missed(db, machine, status, stopped, now)   # "ulaşılamıyor" açılmaz; kaçan yedekler işaretlenir
+                continue
             last_seen = datetime.fromisoformat(status.updated_at)
             last_runs = {job.get("id"): job.get("last_run") for job in (status.status or {}).get("jobs", [])}
             missed = []
