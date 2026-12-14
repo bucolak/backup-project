@@ -1508,6 +1508,8 @@ function watchArchiveDelete(a) {
       if (r.status !== "error") {
         $("r-done").textContent = t("restore.archive_deleted_ok", { target: typeLabel(a.target_type) + " · " + a.target });
         $("r-done").hidden = false;
+        clearTimeout(watchArchiveDelete.timer);   // birkaç saniye sonra kendiliğinden kaybolur
+        watchArchiveDelete.timer = setTimeout(() => { $("r-done").hidden = true; }, 6000);
       }
       initRestore();
     })

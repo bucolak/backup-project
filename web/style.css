@@ -760,7 +760,7 @@ form.srow { flex-direction: unset; }
 .rarchive .hint { margin: 0; }
 .rarchive .btn { flex: none; }
 .rarchive.busy .hint { color: var(--fg); }
-.ok-note { margin: 0; padding: 12px 18px; border-radius: 10px; background: var(--good); color: var(--good-fg); font-size: 14px; font-weight: 500; }
+.ok-note { margin: 0; padding: 12px 18px; border-radius: 10px; border: 1px solid color-mix(in srgb, var(--good) 25%, transparent); background: var(--good-soft); color: var(--good-fg); font-size: 14px; font-weight: 500; }
 .ok-note[hidden] { display: none; }
 .dialog-code { display: flex; gap: 8px; align-items: center; margin: -6px 0 20px; }
 .dialog-code[hidden] { display: none; }
