@@ -303,7 +303,24 @@ fieldset { border: 0; padding: 0; margin: 0; display: flex; flex-direction: colu
 .rf-toggle .fname { font-family: var(--font-mono); font-size: 14px; font-weight: 500; }
 .rf-toggle .meta { margin-left: auto; color: var(--muted); font-size: 12px; }
 .rf-files { border-top: 1px dashed var(--line); padding-left: 22px; background: var(--surface); }
-.restore-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 18px; position: sticky; bottom: 12px; box-shadow: 0 6px 20px rgba(28,37,53,.12); }
+.restore-foot { display: flex; flex-direction: column; gap: 10px; padding: 12px 18px; position: sticky; bottom: 12px; box-shadow: 0 6px 20px rgba(28,37,53,.12); }
+.rfoot-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
+.rfoot-row #restore-download { margin-left: auto; }
+#restore-count { color: var(--accent); text-decoration: none; font-size: 13px; font-weight: 500; display: inline-flex; align-items: center; gap: 6px; }
+#restore-count::after { content: "▸"; font-size: 11px; }
+#restore-count[aria-expanded="true"]::after { content: "▾"; }
+#restore-count:disabled { color: var(--muted); cursor: default; }
+#restore-count:disabled::after { content: none; }
+#restore-clear { font-size: 13px; }
+.rpicked { max-height: 240px; overflow: auto; border: 1px solid var(--line); border-radius: 7px; }
+.rpick { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 2px 12px; align-items: center; padding: 8px 6px 8px 12px; font-size: 13px; }
+.rpick + .rpick { border-top: 1px solid var(--line); }
+.rpick .name { font-family: var(--font-mono); overflow-wrap: anywhere; min-width: 0; }
+.rpick .meta { grid-column: 1; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.rpick .rstate { grid-row: 1 / span 2; grid-column: 2; font-size: 12px; color: var(--accent); }
+.rpick .rstate.err { color: var(--err); font-weight: 600; }
+.rpick-x { grid-row: 1 / span 2; grid-column: 3; border: 0; background: none; color: var(--muted); font-size: 18px; line-height: 1; width: 28px; height: 28px; border-radius: 6px; cursor: pointer; }
+.rpick-x:hover { background: var(--surface-2); color: var(--fg); }
 
 /* Loglar */
 .filters { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; }

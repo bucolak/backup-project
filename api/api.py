@@ -1192,6 +1192,15 @@ def check_job_body(db, job, account_id, job_id=None):
     for other in db.scalars(select(Job).where(Job.machine_id == job["machine_id"], Job.target_type == job["target_type"])):
         if other.id != job_id and same_path(other.source, job.get("source")) and same_path(other.target, job.get("target")):
             raise HTTPException(409, "job_duplicate")
+    # Aynı hedef klasörü iki iş kullanamaz: tarih klasörleri karışır, "son N yedek" ayarları çakışır.
+    # Bulut hedefi şirketin ortak hesabı: bütün makinelerin işlerine bakılır. Yerel hedef: sadece aynı makine.
+    if TARGET_TYPES.get(job["target_type"], {}).get("cloud_account"):
+        same_place = Job.machine_id.in_(own_machines(account_id))
+    else:
+        same_place = Job.machine_id == job["machine_id"]
+    for other in db.scalars(select(Job).where(same_place, Job.target_type == job["target_type"])):
+        if other.id != job_id and same_path(other.target, job.get("target")):
+            raise HTTPException(409, "job_target_in_use")
     # Bulut hesabı isteyen tür: şirketin sunucuda o türden hesabı olmalı
     if TARGET_TYPES.get(job["target_type"], {}).get("cloud_account") and db.scalar(
             select(CloudAccount.id).where(CloudAccount.account_id == account_id,

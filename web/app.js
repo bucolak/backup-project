@@ -254,8 +254,12 @@ function saveJob(method, url, job) {
     body: job === undefined ? undefined : JSON.stringify(job)
   })
     .then((response) => {
-      if (!response.ok) throw new Error(t("error.http", { status: response.status }));
-      $("api-error").hidden = true;
+      if (response.ok) { $("api-error").hidden = true; return; }
+      // API'nin bilinen hata kodu varsa onun yazısı (örneğin hedef klasörü başka iş kullanıyor)
+      return response.json().catch(() => ({})).then((data) => {
+        const key = "form.error_" + String(data.detail).replace(/^job_/, "");
+        throw new Error(typeof data.detail === "string" && key in TEXTS ? t(key) : t("error.http", { status: response.status }));
+      });
     })
     .catch((error) => showApiError(t("jobs.save_failed", { error: error.message })))
     .finally(load);
@@ -363,6 +367,7 @@ function showTab(name) {
   });
   closeMachineDrawer();
   restoreRun++;   // geri yükleme sayfasından çıkıldıysa bekleyen istekler yok sayılsın
+  if (name !== "restore" && picks.size) clearPicks();   // seçilen dosyalar sayfadan çıkınca temizlenir
   // Sayfa başlığı ve açıklaması, sekmeye göre
   $("page-title").textContent = t("page." + name + ".title");
   $("page-desc").textContent = t("page." + name + ".desc");
@@ -1195,12 +1200,13 @@ function postJson(url, body) {
   return apiJson(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 }
 
-// İstek "pending" olduğu sürece 2 saniyede bir sor; bitince sonucu döndür
-function waitRequest(id, run) {
+// İstek "pending" olduğu sürece 2 saniyede bir sor; bitince sonucu döndür.
+// alive(): istek hâlâ geçerli mi (sayfadan çıkıldıysa ya da seçim temizlendiyse yok sayılır)
+function waitRequest(id, alive) {
   return apiJson("/restore/requests/" + id).then((r) => {
-    if (run !== restoreRun) throw new Error("cancelled");
+    if (!alive()) throw new Error("cancelled");
     if (r.status !== "pending") return r;
-    return new Promise((resolve) => setTimeout(resolve, 2000)).then(() => waitRequest(id, run));
+    return new Promise((resolve) => setTimeout(resolve, 2000)).then(() => waitRequest(id, alive));
   });
 }
 
@@ -1225,6 +1231,37 @@ function groupByFolder(files) {
 // Katalogu olmayan işlerde (eski yedekler) hedefteki klasörler servisten istenir.
 const R = { machine: "", job: null, runs: [], day: null, run: null, month: null, want: null };
 
+// Seçilen dosyalar: makine, iş ya da tarih değişince kaybolmaz; Geri yükle sayfasından çıkınca temizlenir.
+// Anahtar "işId|yol" -> { job, path, name, folder, state, err }
+const picks = new Map();
+let pickRun = 0;   // seçim temizlenince bekleyen indirmeler yok sayılsın
+const pickKey = (jobId, path) => jobId + "|" + path;
+
+function clearPicks() {
+  picks.clear();
+  pickRun++;
+  $("restore-jobs").querySelectorAll(".rfile input").forEach((box) => {
+    box.checked = false;
+    const state = box.closest(".rfile").querySelector(".rstate");
+    state.textContent = "";
+    state.classList.remove("err");
+  });
+  updateRestoreCount();
+}
+
+// Listedeki bir dosyanın kutusu ve durum yazısı (seçili makine/iş/tarihin listesindeyse)
+function visibleBox(key) {
+  return [...$("restore-jobs").querySelectorAll(".rfile input")].find((box) => R.job && pickKey(R.job.id, box.dataset.path) === key);
+}
+
+function rowAttrs(path, name, folder) {
+  const p = R.job && picks.get(pickKey(R.job.id, path));
+  return {
+    box: `<input type="checkbox" data-path="${esc(path)}" data-file="${esc(name)}" data-folder="${esc(folder || "")}"${p ? " checked" : ""}>`,
+    state: `<span class="rstate${p && p.err ? " err" : ""}">${esc(p ? p.state : "")}</span>`,
+  };
+}
+
 // İşler'deki ya da makine panelindeki "Geri yükle": o makine ve iş seçili açılır
 function showRestore(job) {
   R.want = job ? { machine: job.machine_id, job: job.id } : null;
@@ -1243,7 +1280,8 @@ function initRestore() {
     restoreRun++;   // bekleyen istekler yok sayılsın
     Object.assign(R, { machine: "", job: null, runs: [], day: null, run: null });
     closeCalendar();
-    $("restore-foot").hidden = true;
+    $("restore-jobs").innerHTML = "";
+    clearPicks();
     $("r-empty").textContent = t("restore.no_jobs");
     return;
   }
@@ -1281,8 +1319,8 @@ function loadRestoreJob() {
   R.runs = []; R.day = null; R.run = null;
   $("r-search").value = "";
   closeCalendar();
-  $("restore-foot").hidden = true;
   $("restore-jobs").innerHTML = `<p class="hint msg">${esc(t("restore.loading"))}</p>`;
+  updateRestoreCount();
   $("r-runs").innerHTML = "";
   if (!R.job) return;
   apiJson("/jobs/" + R.job.id + "/catalog")
@@ -1328,24 +1366,23 @@ $("r-runs").addEventListener("click", (e) => {
 // Seçili yedeğin dosyaları: "o anki hali" (kaynağın o andaki hali) ya da "sadece bu yedekte kopyalananlar"
 function loadRestoreFiles() {
   const run = ++restoreRun;
-  if (!R.run) { $("restore-jobs").innerHTML = ""; $("restore-foot").hidden = true; return; }
+  if (!R.run) { $("restore-jobs").innerHTML = ""; updateRestoreCount(); return; }
   const only = document.querySelector('input[name="r-view"]:checked').value === "run";
   $("restore-jobs").innerHTML = `<p class="hint msg">${esc(t("restore.loading"))}</p>`;
   apiJson("/jobs/" + R.job.id + "/catalog/" + R.run + (only ? "?only=run" : ""))
     .then((files) => {
       if (run !== restoreRun) return;
-      if (!files.length) { $("restore-jobs").innerHTML = `<p class="hint msg">${esc(t("restore.state_empty"))}</p>`; $("restore-foot").hidden = true; return; }
+      if (!files.length) { $("restore-jobs").innerHTML = `<p class="hint msg">${esc(t("restore.state_empty"))}</p>`; updateRestoreCount(); return; }
       $("restore-jobs").innerHTML = `<p class="hint msg">${esc(only ? t("restore.run_hint", { n: files.length }) : t("restore.state_hint", { n: files.length }))}</p>
-        <div class="rf-files flat">${files.map((f) => `
+        <div class="rf-files flat">${files.map((f) => { const a = rowAttrs(f.copy, f.path, f.folder); return `
           <label class="rfile" data-name="${esc(f.path.toLocaleLowerCase())}">
-            <input type="checkbox" data-path="${esc(f.copy)}">
+            ${a.box}
             <span class="name">${esc(f.path)}</span>
             <span class="meta">${esc(sizeText(f.size))} · ${esc(timeText(f.modified))}${only ? "" : " · " + esc(t("restore.from", { date: folderTime(f.folder) }))}</span>
-            <span class="rstate"></span>
-          </label>`).join("")}
+            ${a.state}
+          </label>`; }).join("")}
         </div>`;
       filterRestoreFiles();
-      $("restore-foot").hidden = false;
       updateRestoreCount();
     })
     .catch((error) => {
@@ -1368,7 +1405,7 @@ $("r-search").addEventListener("input", filterRestoreFiles);
 function showRestoreFolders(run) {
   $("restore-jobs").innerHTML = `<p class="hint msg">${esc(t("restore.no_catalog"))}</p><p class="hint msg">${esc(t("restore.waiting"))}</p>`;
   postJson("/restore/list", { job_id: R.job.id })
-    .then((r) => waitRequest(r.id, run))
+    .then((r) => waitRequest(r.id, () => run === restoreRun))
     .then((r) => {
       if (run !== restoreRun) return;
       if (r.status === "error") throw new Error(errorText(r.error));
@@ -1382,17 +1419,16 @@ function showRestoreFolders(run) {
             <span class="fname">${esc(g.folder ? folderTime(g.folder) : t("restore.no_folder"))}</span>
             <span class="meta">${esc(t("restore.files", { n: g.files.length }))}</span>
           </button>
-          <div class="rf-files" hidden>${g.files.map((f) => `
+          <div class="rf-files" hidden>${g.files.map((f) => { const a = rowAttrs(f.path, f.name, g.folder); return `
             <label class="rfile">
-              <input type="checkbox" data-path="${esc(f.path)}">
+              ${a.box}
               <span class="name">${esc(f.name)}</span>
               <span class="meta">${esc(sizeText(f.size))} · ${esc(timeText(f.modified))}</span>
-              <span class="rstate"></span>
-            </label>`).join("")}
+              ${a.state}
+            </label>`; }).join("")}
           </div>
         </div>`).join("");
       filterRestoreFiles();
-      $("restore-foot").hidden = false;
       updateRestoreCount();
     })
     .catch((error) => {
@@ -1459,19 +1495,67 @@ document.addEventListener("click", (e) => { if (!$("r-cal").hidden && !e.target.
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("r-cal").hidden) { closeCalendar(); $("r-date").focus(); } });
 
 function updateRestoreCount() {
-  const count = $("restore-jobs").querySelectorAll(".rfile input:checked").length;
-  $("restore-count").textContent = t("restore.selected", { n: count });
-  // Dosyalar makineden gelir: makine kapalıyken istek bekler
-  $("restore-offline").hidden = !R.machine || machineState(R.machine).online;
+  const n = picks.size;
+  const list = [...picks.values()];
+  const jobCount = new Set(list.map((p) => p.job.id)).size;
+  $("restore-count").textContent = countText("restore.selected", n) + (jobCount > 1 ? " · " + t("restore.jobs_n", { n: jobCount }) : "");
+  $("restore-count").disabled = !n;
+  $("restore-clear").hidden = !n;
+  $("restore-download").disabled = !n;
+  if (!n) showPicked(false);
+  else if (!$("restore-picked").hidden) renderPicked();
+  // Dosyalar makineden gelir: seçilenlerin makinelerinden biri kapalıysa istek bekler
+  const ids = n ? list.map((p) => p.job.machine_id) : R.machine ? [R.machine] : [];
+  $("restore-offline").hidden = ids.every((id) => machineState(id).online);
+  $("restore-foot").hidden = !n && !$("restore-jobs").querySelector(".rfile");
 }
 
-function downloadOne(box, run) {
-  const job = R.job;
-  const state = box.closest(".rfile").querySelector(".rstate");
-  state.classList.remove("err");
-  state.textContent = t("restore.preparing");
-  postJson("/restore/file", { job_id: job.id, path: box.dataset.path })
-    .then((r) => waitRequest(r.id, run))
+// Seçilenler listesi: sayıya tıklayınca açılır; dosya tek tek çıkarılabilir
+function renderPicked() {
+  $("restore-picked").innerHTML = [...picks.entries()].map(([key, p]) => `
+    <div class="rpick" data-key="${esc(key)}">
+      <span class="name">${esc(p.name)}</span>
+      <span class="meta">${esc(machineName(p.job.machine_id) + " · " + p.job.source + " → " + typeLabel(p.job.target_type) + (p.folder ? " · " + folderTime(p.folder) : ""))}</span>
+      <span class="rstate${p.err ? " err" : ""}">${esc(p.state)}</span>
+      <button type="button" class="rpick-x" aria-label="${esc(t("restore.remove"))}" title="${esc(t("restore.remove"))}">×</button>
+    </div>`).join("");
+}
+function showPicked(open) {
+  $("restore-picked").hidden = !open;
+  $("restore-count").setAttribute("aria-expanded", String(open));
+  if (open) renderPicked();
+}
+$("restore-count").addEventListener("click", () => showPicked($("restore-picked").hidden));
+$("restore-clear").addEventListener("click", clearPicks);
+$("restore-picked").addEventListener("click", (e) => {
+  const x = e.target.closest(".rpick-x");
+  if (!x) return;
+  const key = x.closest(".rpick").dataset.key;
+  picks.delete(key);
+  const box = visibleBox(key);
+  if (box) box.checked = false;
+  updateRestoreCount();
+});
+
+// İndirme durumu hem listedeki satırda hem seçilenler listesinde gösterilir
+function setPickState(key, text, err) {
+  const p = picks.get(key);
+  if (!p) return;
+  p.state = text; p.err = err;
+  const box = visibleBox(key);
+  const rows = [box && box.closest(".rfile"), [...$("restore-picked").querySelectorAll(".rpick")].find((row) => row.dataset.key === key)];
+  rows.forEach((row) => {
+    if (!row) return;
+    const state = row.querySelector(".rstate");
+    state.textContent = text;
+    state.classList.toggle("err", err);
+  });
+}
+
+function downloadOne(key, p, run) {
+  setPickState(key, t("restore.preparing"), false);
+  postJson("/restore/file", { job_id: p.job.id, path: p.path })
+    .then((r) => waitRequest(r.id, () => run === pickRun))
     .then((r) => {
       if (r.status === "error") throw new Error(errorText(r.error));
       // Tarayıcının normal indirmesi: dosya İndirilenler klasörüne iner
@@ -1481,12 +1565,11 @@ function downloadOne(box, run) {
       document.body.appendChild(a);
       a.click();
       a.remove();
-      state.textContent = t("restore.downloaded");
+      setPickState(key, t("restore.downloaded"), false);
     })
     .catch((error) => {
       if (error.message === "cancelled") return;
-      state.classList.add("err");
-      state.textContent = t("restore.failed", { error: error.message });
+      setPickState(key, t("restore.failed", { error: error.message }), true);
     });
 }
 
@@ -1497,10 +1580,17 @@ $("restore-jobs").addEventListener("click", (e) => {
   toggle.setAttribute("aria-expanded", String(open));
   toggle.nextElementSibling.hidden = !open;   // klasörün dosyalarını aç / kapat
 });
-$("restore-jobs").addEventListener("change", updateRestoreCount);
+$("restore-jobs").addEventListener("change", (e) => {
+  const box = e.target.closest(".rfile input");
+  if (!box || !R.job) return;
+  const key = pickKey(R.job.id, box.dataset.path);
+  if (box.checked) picks.set(key, { job: R.job, path: box.dataset.path, name: box.dataset.file, folder: box.dataset.folder, state: "", err: false });
+  else picks.delete(key);
+  updateRestoreCount();
+});
 $("restore-download").addEventListener("click", () => {
-  const run = restoreRun;
-  $("restore-jobs").querySelectorAll(".rfile input:checked").forEach((box) => downloadOne(box, run));
+  const run = pickRun;
+  picks.forEach((p, key) => downloadOne(key, p, run));
 });
 
 function showApiError(message) {
@@ -1592,6 +1682,10 @@ function validate(job) {
   }
   if (jobs.some((j, i) => i !== editIndex && j.machine_id === job.machine_id && j.target_type === job.target_type
     && samePath(j.source, job.source) && samePath(j.target, job.target))) return t("form.error_duplicate");
+  // Aynı hedef klasörü başka bir iş kullanıyor mu (bulutta bütün makineler, yerelde sadece aynı makine; API de bakar)
+  const cloud = targetInfo(job.target_type).cloud_account;
+  if (jobs.some((j, i) => i !== editIndex && j.target_type === job.target_type && (cloud || j.machine_id === job.machine_id)
+    && samePath(j.target, job.target))) return t("form.error_target_in_use");
 
   const s = job.schedule;
   if (s.type !== "interval" && !/^([01]\d|2[0-3]):[0-5]\d$/.test(s.time || "")) return t("form.error_time");

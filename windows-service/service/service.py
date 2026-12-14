@@ -535,6 +535,8 @@ def load_state():
                 catalog_sent[key] = {path: list(value) for path, value in entry["catalog"].items()}
             if entry.get("catalog_queue"):
                 catalog_queue[key] = list(entry["catalog_queue"])
+            if entry.get("result"):
+                last_results[key] = dict(entry["result"])
 
             retry = entry.get("retry")
             if retry:
@@ -552,7 +554,7 @@ def save_state():
     """Son çalışma zamanlarını ve bekleyen yeniden denemeleri state.json'a yazar."""
     with running_lock:
         data = {}
-        for key in set(last_runs) | set(retries) | set(backed_up) | set(catalog_sent) | set(catalog_queue):
+        for key in set(last_runs) | set(retries) | set(backed_up) | set(catalog_sent) | set(catalog_queue) | set(last_results):
             last_run = last_runs.get(key)
             retry = retries.get(key)
             data[state_key(key)] = {
@@ -561,6 +563,7 @@ def save_state():
                 "files": backed_up.get(key),
                 "catalog": catalog_sent.get(key),
                 "catalog_queue": catalog_queue.get(key) or None,
+                "result": last_results.get(key),   # son çalışmanın sonucu: servis yeniden başlayınca panelde kaybolmasın
                 "retry": {
                     "paths": list(retry["paths"]),
                     "at": datetime.fromtimestamp(retry["at"]).isoformat(timespec="seconds"),
@@ -2009,6 +2012,9 @@ class BackupService(win32serviceutil.ServiceFramework):
                                     paths = [p for p in paths if p not in done]
                             if not paths:
                                 log.info("log.job_nothing_to_copy", source=job["source"], target=job["target"])
+                                with running_lock:
+                                    # Kopyalanacak dosya yok: çalışma yine de başarılı (0 dosya); panelde son sonuç olarak görünür
+                                    last_results[key] = {"finished": now_text(), "files": 0, "failed": 0}
                                 record_catalog(job, key, folder, listed, True)   # kopyalanacak yok ama silinen olabilir
                                 save_state()
                                 continue

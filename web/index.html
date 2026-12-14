@@ -368,9 +368,13 @@
       </section>
     </div>
     <div class="box restore-foot" id="restore-foot" hidden>
-      <span class="hint" id="restore-count"></span>
-      <span class="hint warn-note" id="restore-offline" data-t="restore.offline_note" hidden></span>
-      <button class="btn primary" type="button" id="restore-download" data-t="restore.download"></button>
+      <div class="rpicked" id="restore-picked" hidden></div>
+      <div class="rfoot-row">
+        <button class="link-btn" type="button" id="restore-count" aria-expanded="false" aria-controls="restore-picked"></button>
+        <button class="link-btn" type="button" id="restore-clear" data-t="restore.clear" hidden></button>
+        <span class="hint warn-note" id="restore-offline" data-t="restore.offline_note" hidden></span>
+        <button class="btn primary" type="button" id="restore-download" data-t="restore.download"></button>
+      </div>
     </div>
   </div>
 
