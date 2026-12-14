@@ -91,7 +91,7 @@ def process_callbacks():
         secret = security.get("callback_secret")
         ok = False
         if not secret:
-            log.error("callback_secret ayarlanmamış, sonuç imzalanamadı: %s", message["id"])
+            log.error("callback_secret is not set, could not sign the result: %s", message["id"])
         else:
             body = json.dumps(payload).encode("utf-8")   # imza tam olarak gönderilen bu baytlardan hesaplanır
             signature = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
@@ -108,14 +108,14 @@ def process_callbacks():
                                        callback_next_at=later(RETRY_DELAYS[attempts - 1]))
         else:
             queue_store.update_message(message["id"], callback_status="failed", callback_attempts=attempts)
-            log.error("Sonuç bildirilemedi (%s): %s", message["id"], message["callback_url"])
+            log.error("Could not report the result (%s): %s", message["id"], message["callback_url"])
 
 
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     registry = Registry()
     registry.start()   # türleri yükler, settings.json'u 30 sn'de bir kontrol eder
-    log.info("İşçi başladı")
+    log.info("Worker started")
     while True:
         try:
             process_messages(registry)

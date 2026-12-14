@@ -19,35 +19,35 @@ from models import Account, Session
 
 
 def main():
-    company = input("Şirket adı: ").strip()
-    username = input("Kullanıcı adı: ").strip()
-    email = input("E-posta: ").strip()
-    password = getpass.getpass("Şifre: ")
-    if getpass.getpass("Şifre (tekrar): ") != password:
-        print("Şifreler aynı değil, hesap açılmadı.")
+    company = input("Company name: ").strip()
+    username = input("Username: ").strip()
+    email = input("E-mail: ").strip()
+    password = getpass.getpass("Password: ")
+    if getpass.getpass("Password (again): ") != password:
+        print("The passwords do not match. The account was not created.")
         return
     if not company or not username or not password:
-        print("Şirket adı, kullanıcı adı ve şifre boş olamaz, hesap açılmadı.")
+        print("Company name, username and password cannot be empty. The account was not created.")
         return
     if not EMAIL_PATTERN.match(email):
-        print("E-posta adresi geçerli değil, hesap açılmadı.")
+        print("The e-mail address is not valid. The account was not created.")
         return
     if len(password) < PASSWORD_MIN_LENGTH:
-        print("Şifre en az %d karakter olmalı, hesap açılmadı." % PASSWORD_MIN_LENGTH)
+        print("The password must be at least %d characters. The account was not created." % PASSWORD_MIN_LENGTH)
         return
 
     now = datetime.now().isoformat(timespec="seconds")
     try:
         with Session() as db, db.begin():
             if db.scalar(select(Account.id).where(func.lower(Account.email) == email.lower())):
-                print("Bu e-postayla bir hesap zaten var, hesap açılmadı.")
+                print("An account with this e-mail already exists. The account was not created.")
                 return
             db.add(Account(username=username, company=company, email=email, created_at=now, email_verified_at=now,
                            **new_password_fields(password)))
     except IntegrityError:
-        print("Bu kullanıcı adıyla bir hesap zaten var, hesap açılmadı.")
+        print("An account with this username already exists. The account was not created.")
         return
-    print("Hesap açıldı:", username)
+    print("Account created:", username)
 
 
 if __name__ == "__main__":

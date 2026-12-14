@@ -30,7 +30,7 @@ auth_url = "https://my.pcloud.com/oauth2/authorize?" + urlencode({
     "response_type": "code",
     "redirect_uri": REDIRECT_URI,
 })
-print("Tarayıcı açılmazsa bu adrese gidin:")
+print("If the browser does not open, go to this address:")
 print(auth_url)
 webbrowser.open(auth_url)
 
@@ -38,7 +38,7 @@ server = HTTPServer(("localhost", PORT), Handler)
 server.handle_request()
 
 if result.get("error") or not result.get("code"):
-    print("Giriş başarısız:", result.get("error"))
+    print("Login failed:", result.get("error"))
     exit()
 
 response = requests.get("https://" + result["hostname"] + "/oauth2_token", params={
@@ -49,9 +49,9 @@ response = requests.get("https://" + result["hostname"] + "/oauth2_token", param
 data = response.json()
 
 if data["result"] != 0:
-    print("Token hatası:", data.get("error"))
+    print("Token error:", data.get("error"))
 else:
     with open(os.path.join(SERVICE_DIR, "pcloud_token.json"), "w", encoding="utf-8") as f:
         json.dump({"api": "https://" + result["hostname"],
                    "access_token": data["access_token"]}, f, indent=4)
-    print("Token pcloud_token.json dosyasına kaydedildi")
+    print("Token saved to pcloud_token.json")

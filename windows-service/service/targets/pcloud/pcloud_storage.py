@@ -61,7 +61,7 @@ class PCloudStorage:
             speed = done_mb / (now - start) if now > start else 0
             print(f"  {file_name}: {done_mb:.1f}/{total_mb:.1f} MB ({percent}%) {speed:.2f} MB/s", flush=True)
 
-        print(f"pCloud'a yükleniyor: {file_name} ({total_mb:.1f} MB)", flush=True)
+        print(f"Uploading to pCloud: {file_name} ({total_mb:.1f} MB)", flush=True)
         with open(temp_path, "rb") as f:
             encoder = MultipartEncoder(fields={"file": (file_name, f)})
             monitor = MultipartEncoderMonitor(encoder, on_progress)

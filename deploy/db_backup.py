@@ -62,7 +62,7 @@ def copy_channels(target):
         with open(target, "w", encoding="utf-8") as f:
             f.write(text)
         return True
-    raise RuntimeError("channels.json okunamadı (geçerli JSON değil)")
+    raise RuntimeError("Could not read channels.json (not valid JSON)")
 
 
 class PCloud:
@@ -75,7 +75,7 @@ class PCloud:
     def check(self, response):
         data = response.json()
         if data.get("result") != 0:
-            raise RuntimeError("pCloud hatası: %s" % data.get("error"))
+            raise RuntimeError("pCloud error: %s" % data.get("error"))
         return data
 
     def call(self, method, params):
@@ -110,12 +110,12 @@ def main():
         with tarfile.open(archive, "w:gz") as tar:
             for file_name in files:
                 tar.add(os.path.join(work, file_name), arcname=file_name)
-        log("Yedek hazır: %s (%.1f KB; %s)" % (name, os.path.getsize(archive) / 1024, ", ".join(files)))
+        log("Backup ready: %s (%.1f KB; %s)" % (name, os.path.getsize(archive) / 1024, ", ".join(files)))
 
         pcloud = PCloud()
         folder_id = pcloud.folder(FOLDER_NAME)
         pcloud.upload(archive, folder_id)
-        log("pCloud'a yüklendi: %s/%s" % (FOLDER_NAME, name))
+        log("Uploaded to pCloud: %s/%s" % (FOLDER_NAME, name))
 
     # Eski yedekler: sadece bu betiğin adlandırdığı dosyalar, tarihi KEEP_DAYS günden eski olanlar
     limit = (now - timedelta(days=KEEP_DAYS)).strftime("%Y-%m-%d")
@@ -123,12 +123,12 @@ def main():
         match = NAME_RE.match(item.get("name", ""))
         if not item.get("isfolder") and match and match.group(1) < limit:
             pcloud.delete(item["fileid"])
-            log("Eski yedek silindi: %s" % item["name"])
+            log("Old backup deleted: %s" % item["name"])
 
 
 if __name__ == "__main__":
     try:
         main()
     except Exception as error:
-        log("Yedek alınamadı: %s" % error)
+        log("Backup failed: %s" % error)
         sys.exit(1)   # systemd çalışmayı "failed" olarak işaretlesin

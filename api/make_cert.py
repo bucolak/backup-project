@@ -38,7 +38,7 @@ def save_cert(cert, name):
 def main():
     addresses = sys.argv[1:]
     if not addresses:
-        print("Kullanım: python make_cert.py 127.0.0.1 localhost 192.168.89.1")
+        print("Usage: python make_cert.py 127.0.0.1 localhost 192.168.89.1")
         sys.exit(1)
 
     os.makedirs(CERT_DIR, exist_ok=True)
@@ -95,8 +95,8 @@ def main():
     save_cert(ca_cert, "ca.crt")
     save_key(server_key, "server.key")
     save_cert(server_cert, "server.crt")
-    print("Sertifikalar üretildi:", CERT_DIR)
-    print("Geçerli adresler:", ", ".join(addresses))
+    print("Certificates created:", CERT_DIR)
+    print("Valid addresses:", ", ".join(addresses))
 
 
 if __name__ == "__main__":

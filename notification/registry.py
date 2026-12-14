@@ -51,7 +51,7 @@ class Registry:
         try:
             mtime = os.path.getmtime(SETTINGS_PATH)
         except OSError as error:
-            log.error("settings.json bulunamadı: %s", error)
+            log.error("settings.json not found: %s", error)
             return
         if mtime == self.mtime:
             return   # değişmemiş: bir şey yapma
@@ -60,7 +60,7 @@ class Registry:
                 settings = json.load(f)
         except (OSError, ValueError) as error:
             # Dosya o an yarım kaydedilmiş olabilir: mevcut türlerle devam et, sonraki kontrolde tekrar dene
-            log.error("settings.json okunamadı, mevcut ayarlarla devam ediliyor: %s", error)
+            log.error("Could not read settings.json, continuing with the current settings: %s", error)
             return
         self.mtime = mtime
 
@@ -83,7 +83,7 @@ class Registry:
         self.providers = providers   # tek adımda yerine konur (atomic swap)
         for provider in old:
             provider.close()
-        log.info("Bildirim türleri yüklendi: %s", ", ".join(sorted(providers)) or "yok")
+        log.info("Notification types loaded: %s", ", ".join(sorted(providers)) or "none")
 
     def create(self, name, settings):
         """providers/<name>.py dosyasından türün nesnesini oluşturur; olmazsa None (loga yazılır)."""
@@ -91,10 +91,10 @@ class Registry:
             module = importlib.import_module("providers." + name)
             cls = getattr(module, "PROVIDER")
             if not (isinstance(cls, type) and issubclass(cls, Provider)):
-                raise TypeError("PROVIDER bir Provider class'ı değil")
+                raise TypeError("PROVIDER is not a Provider class")
             return cls(settings)
         except Exception as error:
-            log.error("Bildirim türü yüklenemedi, atlanıyor (%s): %s", name, error)
+            log.error("Could not load the notification type, skipping it (%s): %s", name, error)
             return None
 
     def start(self):
@@ -109,4 +109,4 @@ class Registry:
             try:
                 self.refresh()
             except Exception:
-                log.exception("settings.json kontrolü başarısız")
+                log.exception("The settings.json check failed")

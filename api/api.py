@@ -70,7 +70,7 @@ def languages():
                         _languages[code] = (changed, json.load(f))
                 found[code] = _languages[code]
             except (OSError, ValueError) as error:
-                log.warning("Dil dosyası okunamadı (%s): %s", name, error)
+                log.warning("Could not read the language file (%s): %s", name, error)
         _languages.clear()
         _languages.update(found)
     return {code: texts for code, (_, texts) in _languages.items()}
@@ -366,10 +366,10 @@ def send_auth_email(email, kind, code, lang, params=None):
     try:
         response = notification_request(settings, "POST", "/messages", json=message)
     except requests.RequestException:
-        log.warning("Kod e-postası gönderilemedi: bildirim sistemine ulaşılamadı")
+        log.warning("Could not send the code e-mail: the notification system is unreachable")
         raise HTTPException(503, "email_unavailable")
     if response.status_code != 202:
-        log.warning("Kod e-postası gönderilemedi: %s %s", response.status_code, response.text[:200])
+        log.warning("Could not send the code e-mail: %s %s", response.status_code, response.text[:200])
         raise HTTPException(503, "email_unavailable")
 
 
@@ -1916,7 +1916,7 @@ def check_reports():
                 continue   # seçili kanalların hiçbiri onaylı değil
             settings = notification_settings()
             if settings is None:
-                log.warning("Haftalık rapor gönderilemedi (hesap %s): bildirim sistemi ayarlı değil", rule.account_id)
+                log.warning("Could not send the weekly report (account %s): the notification system is not set up", rule.account_id)
                 continue
             account = db.get(Account, rule.account_id)
             title, plain, body = build_report(account.company or account.username, report_data(db, rule.account_id, now),
@@ -1928,9 +1928,9 @@ def check_reports():
             try:
                 response = notification_request(settings, "POST", "/messages", json=message)
                 if response.status_code != 202:
-                    log.warning("Haftalık rapor kabul edilmedi (hesap %s): HTTP %s", rule.account_id, response.status_code)
+                    log.warning("The weekly report was not accepted (account %s): HTTP %s", rule.account_id, response.status_code)
             except requests.RequestException as error:
-                log.warning("Haftalık rapor gönderilemedi (hesap %s): %s", rule.account_id, error)
+                log.warning("Could not send the weekly report (account %s): %s", rule.account_id, error)
 
 
 def notification_settings():
@@ -1939,7 +1939,7 @@ def notification_settings():
         with open(NOTIFICATION_PATH, encoding="utf-8") as f:
             return json.load(f)
     except (OSError, ValueError) as error:
-        log.warning("notification.json okunamadı: %s", error)
+        log.warning("Could not read notification.json: %s", error)
         return None
 
 
@@ -1958,7 +1958,7 @@ def notification_failed_log(machine_id, account_id, kind, error, db=None):
     # Gönderilemeyen bildirim o makinenin loglarına ERROR satırı olarak yazılır (kod + değerler).
     # error: bildirim sisteminin hata kodu (invalid_channel, auth_failed ...) -> dil dosyasında notification.error.<kod>
     # db: o an açık bir işlem (transaction) varsa log ona eklenir; yoksa (arka plandaki gönderim) yeni oturum açılır
-    log.warning("Bildirim gönderilemedi (%s, %s): %s", machine_id, kind, error)
+    log.warning("Could not send the notification (%s, %s): %s", machine_id, kind, error)
     if account_id is None:
         return   # makine artık bir hesapta değil: sadece API'nin kendi log'una
     entry = Log(machine_id=machine_id, account_id=account_id, time=datetime.now().isoformat(timespec="milliseconds"),
@@ -2209,19 +2209,19 @@ def offline_loop():
         try:
             check_offline()
         except Exception:
-            log.exception("Ulaşılamıyor kontrolü başarısız")
+            log.exception("The unreachable-machine check failed")
         try:
             check_removals()
         except Exception:
-            log.exception("Kaldırma kontrolü başarısız")
+            log.exception("The removal check failed")
         try:
             remove_expired()
         except Exception:
-            log.exception("Süresi dolan oturumlar silinemedi")
+            log.exception("Could not delete expired sessions")
         try:
             check_reports()
         except Exception:
-            log.exception("Haftalık rapor kontrolü başarısız")
+            log.exception("The weekly report check failed")
 
 
 # ---------------- Genel bakış ----------------
@@ -2404,7 +2404,7 @@ def send_channel_code(account_id, channel):
     except requests.RequestException:
         raise HTTPException(503, "code_not_sent")
     if response.status_code != 202:
-        log.warning("Kanal onay kodu gönderilemedi: %s %s", response.status_code, response.text[:200])
+        log.warning("Could not send the channel verification code: %s %s", response.status_code, response.text[:200])
         raise HTTPException(503, "code_not_sent")
 
 
@@ -2581,4 +2581,4 @@ async def notification_callback(request: Request, x_signature: Optional[str] = H
         with Session() as db:
             machine = db.get(Machine, machine_id)
         notification_failed_log(machine_id, machine.account_id if machine else None, kind, result.get("error") or "unknown")
-    return {"received": True}
+    return {"received": True}

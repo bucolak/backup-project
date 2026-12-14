@@ -114,5 +114,5 @@ if __name__ == "__main__":
     # (bu dosya servis klasörünün targets/gdrive/ klasöründe; servis token'ı servis klasöründe arar)
     folder = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
     get_credentials(os.path.join(folder, "token.json"), os.path.join(folder, "credentials.json"), interactive=True)
-    print("token.json oluşturuldu:", folder)
+    print("token.json created:", folder)
     sys.exit(0)
