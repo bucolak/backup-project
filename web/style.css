@@ -759,6 +759,9 @@ form.srow { flex-direction: unset; }
 .rarchive[hidden] { display: none; }
 .rarchive .hint { margin: 0; }
 .rarchive .btn { flex: none; }
+.rarchive.busy .hint { color: var(--fg); }
+.ok-note { margin: 0; padding: 12px 18px; border-radius: 10px; background: var(--good); color: var(--good-fg); font-size: 14px; font-weight: 500; }
+.ok-note[hidden] { display: none; }
 .dialog-code { display: flex; gap: 8px; align-items: center; margin: -6px 0 20px; }
 .dialog-code[hidden] { display: none; }
 .dialog-code code { flex: 1; font-family: var(--font-mono); font-size: 18px; letter-spacing: .06em; padding: 9px 12px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface-2); user-select: all; }

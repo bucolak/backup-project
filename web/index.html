@@ -259,6 +259,7 @@
           <label><input type="radio" name="mode" value="copy" checked><span data-t="mode.copy"></span></label>
           <label><input type="radio" name="mode" value="move"><span data-t="mode.move"></span></label>
         </div>
+        <p class="hint" id="move-note" data-t="form.move_unavailable" hidden></p>
       </fieldset>
       <fieldset class="field">
         <div class="legend-row"><legend data-t="form.compression"></legend><button class="tip" type="button" data-t-aria-label="form.compression_about" data-t-tip="form.compression_tip">!</button></div>
@@ -352,6 +353,7 @@
     </div>
     <p class="error" id="r-error" role="alert" hidden></p>
     <div class="box empty" id="r-empty" hidden></div>
+    <p class="ok-note" id="r-done" role="status" hidden></p>
     <div class="box rarchive" id="r-archive" hidden>
       <p class="hint" id="r-archive-text"></p>
       <button class="btn danger-line" type="button" id="r-archive-delete" data-t="restore.archive_delete"></button>

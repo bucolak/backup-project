@@ -1679,6 +1679,7 @@ def get_archives(account_id: int = Depends(require_login)):
             result.append({"id": a.id, "machine_id": a.machine_id, "source": a.source, "target_type": a.target_type,
                            "target": a.target, "reason": a.reason, "archived_at": a.archived_at,
                            "deleting": bool(request and request.status == "pending"),
+                           "delete_request_id": a.delete_request_id,
                            "delete_error": restore_error_value(request) if request is not None and request.status == "error"
                            else None})
         return result

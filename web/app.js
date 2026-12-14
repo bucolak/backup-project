@@ -369,7 +369,8 @@ function showTab(name) {
   });
   closeMachineDrawer();
   restoreRun++;   // geri yükleme sayfasından çıkıldıysa bekleyen istekler yok sayılsın
-  if (name !== "restore" && picks.size) clearPicks();   // seçilen dosyalar sayfadan çıkınca temizlenir
+  if (name !== "restore" && picks.size) clearPicks();
+  if (name !== "restore") $("r-done").hidden = true;   // seçilen dosyalar sayfadan çıkınca temizlenir
   // Sayfa başlığı ve açıklaması, sekmeye göre
   $("page-title").textContent = t("page." + name + ".title");
   $("page-desc").textContent = t("page." + name + ".desc");
@@ -1307,8 +1308,8 @@ function fillRestoreJobs(wantJob) {
   syncDropdowns();
   loadRestoreJob();
 }
-$("r-machine").addEventListener("change", () => fillRestoreJobs(null));
-$("r-job").addEventListener("change", loadRestoreJob);
+$("r-machine").addEventListener("change", () => { $("r-done").hidden = true; fillRestoreJobs(null); });
+$("r-job").addEventListener("change", () => { $("r-done").hidden = true; loadRestoreJob(); });
 
 // Tarih klasörünün adı -> tarih ve saat: "2026-12-07_02-00-00" -> "07.12.2026 02:00"
 function folderTime(folder) {
@@ -1477,19 +1478,55 @@ function showArchiveBar() {
   const a = R.job && R.job.archive ? R.job : null;
   $("r-archive").hidden = !a;
   if (!a) return;
-  const when = dateText(a.archived_at);
-  $("r-archive-text").textContent = a.deleting ? t("restore.archive_deleting")
-    : a.delete_error ? t("restore.archive_delete_failed", { error: errorText(a.delete_error) })
-    : t(a.reason === "deleted" ? "restore.archive_note_deleted" : "restore.archive_note_changed", { date: when });
-  $("r-archive-delete").hidden = a.deleting;
+  const where = typeLabel(a.target_type) + " · " + a.target;
+  let text;
+  if (a.deleting) {
+    // Silmeyi makinedeki servis yapar: makine kapalıysa açılınca
+    text = t("restore.archive_deleting") + (machineState(a.machine_id).online ? "" : " " + t("restore.archive_deleting_offline"));
+    watchArchiveDelete(a);
+  } else if (a.delete_error) {
+    text = t("restore.archive_delete_failed", { error: errorText(a.delete_error) });
+  } else {
+    text = t(a.reason === "deleted" ? "restore.archive_note_deleted" : "restore.archive_note_changed",
+      { date: dateText(a.archived_at), target: where });
+  }
+  $("r-archive-text").textContent = text;
+  $("r-archive").classList.toggle("busy", Boolean(a.deleting));
+  $("r-archive-delete").hidden = Boolean(a.deleting);
   $("r-archive-delete").textContent = t(a.delete_error ? "restore.archive_retry" : "restore.archive_delete");
 }
+
+// Silme isteği bitene kadar 2 saniyede bir sorulur; bitince sonuç gösterilir (silindi -> listeden kalkar)
+let archiveWatch = null;
+function watchArchiveDelete(a) {
+  if (!a.delete_request_id || archiveWatch === a.delete_request_id) return;
+  archiveWatch = a.delete_request_id;
+  const run = pickRun;   // Geri yükle sayfasından çıkılınca bırakılır
+  waitRequest(a.delete_request_id, () => run === pickRun && archiveWatch === a.delete_request_id)
+    .then((r) => {
+      archiveWatch = null;
+      if (r.status !== "error") {
+        $("r-done").textContent = t("restore.archive_deleted_ok", { target: typeLabel(a.target_type) + " · " + a.target });
+        $("r-done").hidden = false;
+      }
+      initRestore();
+    })
+    .catch(() => { archiveWatch = null; });
+}
+
 $("r-archive-delete").addEventListener("click", () => {
   const a = R.job;
   askConfirm({ title: t("restore.archive_delete_title"), text: t("restore.archive_delete_text", { target: typeLabel(a.target_type) + " · " + a.target }),
     ok: t("restore.archive_delete") })
     .then((yes) => yes && postJson("/archives/" + a.archive + "/delete", {}))
-    .then((r) => { if (r) initRestore(); })
+    .then((r) => {
+      if (!r) return;
+      // Hemen "siliniyor" göster, sonucu bekle
+      Object.assign(a, { deleting: true, delete_error: null, delete_request_id: r.id });
+      const stored = archives.find((x) => x.id === a.archive);
+      if (stored) Object.assign(stored, { deleting: true, delete_error: null, delete_request_id: r.id });
+      showArchiveBar();
+    })
     .catch((error) => showApiError(t("jobs.save_failed", { error: error.message })));
 });
 
@@ -1969,6 +2006,7 @@ function openForm(open, index = null) {
   $("form-error").hidden = true;
   syncDropdowns();   // form.reset() seçim kutularının değerini değiştirdi
   updateMachineNote();
+  updateMoveOption();
   if (open) $("machine-dd").focus();
 }
 
@@ -1981,6 +2019,24 @@ $("type").addEventListener("change", updateScheduleFields);
 $("target-type").addEventListener("change", updateTargetField);
 $("machine").addEventListener("change", updateTargetField);   // bulut türlerinde örnek yolda makinenin adı var
 $("machine").addEventListener("change", updateMachineNote);
+$("machine").addEventListener("change", updateMoveOption);
+$("source").addEventListener("input", updateMoveOption);
+
+// Aynı makinede bu kaynağı (ya da iç içe bir klasörü) başka bir iş kullanıyorsa Taşı seçilemez; sebebi altında yazar.
+// (Taşı dosyaları kaynaktan siler, öteki iş onları göremez. API de aynı kuralla engeller.)
+function updateMoveOption() {
+  const machineId = $("machine").value, source = $("source").value.trim();
+  const shared = Boolean(machineId && source && jobs.some((j, i) => i !== editIndex && j.machine_id === machineId
+    && pathOverlaps(j.source, source)));
+  const move = form.querySelector('input[name="mode"][value="move"]');
+  move.disabled = shared;
+  if (shared && move.checked) {
+    const copy = form.querySelector('input[name="mode"][value="copy"]');
+    copy.checked = true;
+    copy.dispatchEvent(new Event("change", { bubbles: true }));   // "son N yedek" alanı da güncellensin
+  }
+  $("move-note").hidden = !shared;
+}
 
 // Seçilen makine çevrimiçi değilse bilgi: iş yine kaydedilir, makine (ya da servis) açılınca başlar
 function updateMachineNote() {
@@ -1998,6 +2054,7 @@ form.addEventListener("submit", (e) => {
   if (error) {
     $("form-error").textContent = error;
     $("form-error").hidden = false;
+    $("form-error").scrollIntoView({ block: "center", behavior: "smooth" });   // form uzun: hata görünsün
     return;
   }
   const save = () => {
@@ -2021,7 +2078,14 @@ form.addEventListener("submit", (e) => {
       danger: false
     }).then((yes) => {
       if (yes) save();
-      else { const first = $("job-channels").querySelector("input"); if (first) first.focus(); }
+      else {
+        // "Kanal seç": bildirim kanalları bölümüne kay, kısa vurgula
+        const section = $("job-channels").closest(".fsec");
+        section.scrollIntoView({ block: "center", behavior: "smooth" });
+        flash(section);
+        const first = $("job-channels").querySelector("input");
+        if (first) first.focus({ preventScroll: true });
+      }
     });
     return;
   }
