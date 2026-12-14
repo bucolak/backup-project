@@ -651,7 +651,7 @@ form.srow { flex-direction: unset; }
 .ic.bad, .bad .ic { color: var(--bad); }
 .ic.warn { color: var(--warn-c); } .ic.info { color: var(--accent); }
 .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: var(--good); flex: none; }
-.dot.off { background: #94a3b8; }
+.dot.off { background: #94a3b8; } .dot.bad { background: var(--bad); } .dot.run { background: var(--accent); }
 
 .summary { display: flex; flex-wrap: wrap; align-items: center; padding: 14px 6px; }
 .summary { gap: 0; }

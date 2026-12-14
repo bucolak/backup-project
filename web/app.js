@@ -94,7 +94,9 @@ function makeDropdown(select, iconHtml = "") {
 
   const sync = () => {
     const option = select.options[select.selectedIndex];
-    button.innerHTML = `${iconHtml}<span class="dd-val">${esc(option ? option.textContent : "")}</span>
+    // iconHtml bir fonksiyonsa seçili değere göre çizilir (durum filtresindeki renkli nokta gibi)
+    const icon = typeof iconHtml === "function" ? iconHtml(select.value) : iconHtml;
+    button.innerHTML = `${icon}<span class="dd-val">${esc(option ? option.textContent : "")}</span>
       <svg class="dd-chev" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
     if (!label && select.getAttribute("aria-label")) button.setAttribute("aria-label", select.getAttribute("aria-label") + ": " + (option ? option.textContent : ""));
   };
@@ -1285,6 +1287,7 @@ function buildRestore() {
     closeCalendar();
     $("restore-jobs").innerHTML = "";
     clearPicks();
+    showArchiveBar();   // eski yedek kutusu (ör. az önce silinen) açık kalmasın
     $("r-empty").textContent = t("restore.no_jobs");
     return;
   }
@@ -1914,7 +1917,8 @@ function jobDetail(j, s) {
 ["job-machine", "job-state"].forEach((id) => $(id).addEventListener("change", render));
 // Filtreler: açılır seçim kutuları (İşler ve Loglar)
 makeDropdown($("job-machine"), `<svg class="ji" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M8 20h8M12 16v4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`);
-makeDropdown($("job-state"), `<i class="dot"></i>`);
+// Nokta seçilen durumun rengini alır: hepsi gri, sorunlu kırmızı, çalışan mavi, sorunsuz yeşil
+makeDropdown($("job-state"), (value) => `<i class="dot ${{ "": "off", problem: "bad", running: "run", ok: "" }[value] ?? "off"}"></i>`);
 ["log-client", "log-level", "log-since"].forEach((id) => makeDropdown($(id)));
 // İş formundaki seçim kutuları da aynı görünümde
 ["machine", "target-type", "type"].forEach((id) => makeDropdown($(id)));
