@@ -779,7 +779,7 @@
   "restore.archive_note_deleted": "These backups belong to a job deleted on {date}. They are still on the target: you can download them here or delete them.",
   "restore.archive_note_changed": "These backups were taken before the job's source or target was changed on {date}. They are still on the old target: you can download them here or delete them.",
   "restore.archive_deleting": "These backups are being deleted. If the machine is offline, they are deleted when it comes online.",
-  "restore.archive_delete_failed": "These backups could not be deleted. Try again; if it keeps failing, check the machine's logs.",
+  "restore.archive_delete_failed": "These backups could not be deleted: {error}. Try again; if it keeps failing, check the machine's logs.",
   "restore.archive_delete": "Delete these backups",
   "restore.archive_retry": "Try again",
   "restore.archive_delete_title": "Delete old backups",

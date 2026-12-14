@@ -1657,6 +1657,14 @@ def archive_state(archive, run_id, only=None):
     return files
 
 
+def restore_error_value(request):
+    # İsteğin hatası: kod + değerler (JSON) ya da eski kayıtlarda düz yazı
+    try:
+        return json.loads(request.error) if request.error else "—"
+    except ValueError:
+        return request.error
+
+
 @app.get("/archives")
 def get_archives(account_id: int = Depends(require_login)):
     # Panel (Geri yükle): silinen / değişen işlerin eski yedekleri. deleting: silme isteği bekliyor;
@@ -1671,7 +1679,8 @@ def get_archives(account_id: int = Depends(require_login)):
             result.append({"id": a.id, "machine_id": a.machine_id, "source": a.source, "target_type": a.target_type,
                            "target": a.target, "reason": a.reason, "archived_at": a.archived_at,
                            "deleting": bool(request and request.status == "pending"),
-                           "delete_error": request.error if request is not None and request.status == "error" else None})
+                           "delete_error": restore_error_value(request) if request is not None and request.status == "error"
+                           else None})
         return result
 
 
@@ -2759,4 +2768,4 @@ async def notification_callback(request: Request, x_signature: Optional[str] = H
         with Session() as db:
             machine = db.get(Machine, machine_id)
         notification_failed_log(machine_id, machine.account_id if machine else None, kind, result.get("error") or "unknown")
-    return {"received": True}
+    return {"received": True}

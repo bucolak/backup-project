@@ -806,7 +806,7 @@
   "restore.archive_note_deleted": "Bu yedekler {date} tarihinde silinen bir işe ait. Hedefte duruyorlar: buradan indirebilir ya da silebilirsin.",
   "restore.archive_note_changed": "Bu yedekler, işin kaynağı ya da hedefi {date} tarihinde değiştirilmeden önce alındı. Eski hedefte duruyorlar: buradan indirebilir ya da silebilirsin.",
   "restore.archive_deleting": "Bu yedekler siliniyor. Makine çevrimdışıysa, açılınca silinecek.",
-  "restore.archive_delete_failed": "Bu yedekler silinemedi. Tekrar dene; sorun sürerse makinenin loglarına bak.",
+  "restore.archive_delete_failed": "Bu yedekler silinemedi: {error}. Tekrar dene; sorun sürerse makinenin loglarına bak.",
   "restore.archive_delete": "Bu yedekleri sil",
   "restore.archive_retry": "Tekrar dene",
   "restore.archive_delete_title": "Eski yedekleri sil",

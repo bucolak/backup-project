@@ -1479,7 +1479,7 @@ function showArchiveBar() {
   if (!a) return;
   const when = dateText(a.archived_at);
   $("r-archive-text").textContent = a.deleting ? t("restore.archive_deleting")
-    : a.delete_error ? t("restore.archive_delete_failed")
+    : a.delete_error ? t("restore.archive_delete_failed", { error: errorText(a.delete_error) })
     : t(a.reason === "deleted" ? "restore.archive_note_deleted" : "restore.archive_note_changed", { date: when });
   $("r-archive-delete").hidden = a.deleting;
   $("r-archive-delete").textContent = t(a.delete_error ? "restore.archive_retry" : "restore.archive_delete");
