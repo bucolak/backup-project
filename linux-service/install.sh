@@ -106,6 +106,22 @@ main() {
         [ -f "$INSTALL_DIR/machine.json" ] || fail "a setup code is needed. Copy the command from the panel: Settings > Machines > Add a machine."
         echo "No code given: updating the installed service."
     else
+        # 0. Servis zaten kurulu ve makine bir hesaptaysa yeni kodla tekrar eklenemez (Windows kurulumu da kod sormaz):
+        #    yoksa aynı bilgisayar panelde iki kez görünür ve kaldırma kodu sorulmadan başka hesaba geçebilir.
+        #    Makine artık hiçbir hesapta değilse (panelden çıkmış) eski kimlik bırakılır, kodla yeniden eklenir.
+        if [ -f "$INSTALL_DIR/machine.json" ]; then
+            ID=$(machine_field id "$INSTALL_DIR/machine.json")
+            [ -n "$ID" ] || fail "could not read this machine's identity ($INSTALL_DIR/machine.json)."
+            STATUS=$(curl -sS -m 15 -o /dev/null -w "%{http_code}" -X POST "$API_URL/removal-codes/check" \
+                     -H "Content-Type: application/json" -d "{\"machine_id\": \"$ID\", \"code\": \"\"}") \
+                || fail "cannot reach the server: $API_URL"
+            if [ "$STATUS" = "400" ]; then
+                fail "this machine is already added to an account. To add it to another account, first uninstall it with a removal code (panel: Settings > Machines > Removal code). To update it, run the command without a code."
+            elif [ "$STATUS" != "200" ]; then
+                fail "could not check this machine on the server (HTTP $STATUS). Try again."
+            fi
+        fi
+
         # 1. Önce kod kontrolü: yanlışsa hiçbir şey kurulmaz
         printf "Checking setup code... "
         ANSWER=$(curl -sS -X POST "$API_URL/machines/enroll/check" -H "Content-Type: application/json" \
