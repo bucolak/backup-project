@@ -1422,6 +1422,17 @@ def get_logs(machine_id: Optional[str] = None, level: Optional[str] = None, sinc
 # Hedef türü ne olursa olsun aynı akış: istek tabloya yazılır, servis 5 saniyede bir sorar,
 # listeyi/dosyayı hedeften alıp API'ye gönderir. API hedef türlerini bilmez, bulut token'ı tutmaz.
 
+def restore_path_ok(path):
+    # Geri yüklenecek dosya hedefteki bir tarih klasörünün içinde olmalı: "2026-12-07_02-00-00/a/b.txt".
+    # ".." ya da tam yol (C:\..., /etc/...) olamaz: servis makinede yönetici yetkisiyle çalışır, hedefin dışındaki
+    # bir dosyayı okuyup sunucuya göndermesin.
+    if not isinstance(path, str) or "\\" in path or "\0" in path:
+        return False
+    parts = path.split("/")
+    return (len(parts) >= 2 and BACKUP_FOLDER.match(parts[0]) is not None
+            and all(part not in ("", ".", "..") for part in parts))
+
+
 def create_restore(job_id, kind, account_id, path=None):
     # İsteği kaydeder; servis alıp yerine getirene kadar "pending" kalır.
     # İş bu hesabın bir makinesine ait olmalı; isteğe işin o anki makinesi, yolları ve hedef türü yazılır.
@@ -1723,6 +1734,8 @@ def restore_list(job: dict = Body(), account_id: int = Depends(require_login)):
 @app.post("/restore/file")
 def restore_file(job: dict = Body(), account_id: int = Depends(require_login)):
     # Body: {"job_id", "path"} ya da {"archive_id", "path"} (eski yedek) -> tek bir dosyayı getirme isteği
+    if not restore_path_ok(job.get("path")):
+        raise HTTPException(400, "restore_path_invalid")
     if job.get("archive_id") is not None:
         with Session() as db, db.begin():
             archive = own_archive(db, job.get("archive_id"), account_id)
