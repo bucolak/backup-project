@@ -43,14 +43,18 @@ class PCloudStorage:
         data = self.call("createfolderifnotexists", {"folderid": parent_id, "name": name})
         return data["metadata"]["folderid"]
 
-    def upload_with_progress(self, temp_path, parent_id, file_name, progress=None):
-        total_mb = os.path.getsize(temp_path) / 1024 / 1024
+    def upload_with_progress(self, source, parent_id, file_name, progress=None):
+        # source: dosyanın yolu ya da açık bir dosya (servis, okurken parmak izini hesaplayan bir okuyucu verir).
+        # pCloud'un belgelenmiş yükleme yolu tek istek: parçalı yükleme yöntemi (upload_create...) belgelenmemiş
+        opened = isinstance(source, str)
+        f = open(source, "rb") if opened else source
+        total_mb = os.fstat(f.fileno()).st_size / 1024 / 1024
         start = time.time()
         last_print = {"time": 0}
 
         def on_progress(monitor):
             if progress:
-                progress(monitor.bytes_read, monitor.len)   # ilerlemeyi çağırana bildir (panel için)
+                progress(monitor.bytes_read, monitor.len)   # ilerlemeyi çağırana bildir
             now = time.time()
             finished = monitor.bytes_read >= monitor.len
             if now - last_print["time"] < 2 and not finished:
@@ -62,7 +66,7 @@ class PCloudStorage:
             print(f"  {file_name}: {done_mb:.1f}/{total_mb:.1f} MB ({percent}%) {speed:.2f} MB/s", flush=True)
 
         print(f"Uploading to pCloud: {file_name} ({total_mb:.1f} MB)", flush=True)
-        with open(temp_path, "rb") as f:
+        try:
             encoder = MultipartEncoder(fields={"file": (file_name, f)})
             monitor = MultipartEncoderMonitor(encoder, on_progress)
             response = requests.post(
@@ -71,11 +75,14 @@ class PCloudStorage:
                 data=monitor,
                 headers={**self.headers, "Content-Type": monitor.content_type},
             )
+        finally:
+            if opened:
+                f.close()
 
         data = response.json()
         if data["result"] != 0:
             raise PCloudError(data.get("error"))
-        print(f"Bitti: {file_name}, {time.time() - start:.1f} sn", flush=True)
+        print(f"Done: {file_name}, {time.time() - start:.1f} s", flush=True)
         return data   # pCloud'un cevabı: yüklenen dosyanın bilgileri ve hash'leri (checksums)
 
     def save(self, temp_path, goreli_yol, progress=None):

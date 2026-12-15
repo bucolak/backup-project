@@ -68,6 +68,18 @@ class Target:
     def display(self, rel):
         return self.full(rel)
 
+    def lock_backup_folder(self, rel):
+        """Linux: yedeğin tarih klasörünü sadece root açabilsin (servis root olarak çalışır). Yoksa kaynakta sadece
+        sahibinin okuyabildiği bir dosya, yedekte makinedeki herkesin okuyabileceği hale gelirdi.
+        Geri yükleme panelden yapılır (servis yapar), kimse bir şey kaybetmez. Windows'ta klasör izinleri üst
+        klasörden gelir, dokunulmaz."""
+        if os.name != "posix":
+            return
+        try:
+            os.chmod(self.svc.lp(self.full(rel.split("/")[0])), 0o700)
+        except OSError:
+            pass   # izin değiştirilemedi (ör. ağ klasörü): yedek yine alınır
+
     def check(self):
         # Hedef: klasör oluşturulabiliyor mu, içine yazılabiliyor mu
         try:
@@ -85,6 +97,7 @@ class Target:
         target_path = self.full(rel)
         src_info = os.stat(lp(src))
         os.makedirs(lp(os.path.dirname(target_path)), exist_ok=True)
+        self.lock_backup_folder(rel)
 
         # Önce geçici dosyaya yaz; doğrulanmadan hedefe dokunma
         # Rastgele kod: aynı dosyaya aynı anda yazan iki kopyalama birbirine karışmasın
@@ -162,6 +175,7 @@ class Target:
         if not os.path.exists(source) and os.path.exists(target):
             return   # önceki denemede taşınmış
         os.makedirs(os.path.dirname(target), exist_ok=True)
+        self.lock_backup_folder(dst)
         os.replace(source, target)
 
     def remove_folder(self, name):

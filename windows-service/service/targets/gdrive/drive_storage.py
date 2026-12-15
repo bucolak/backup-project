@@ -109,6 +109,35 @@ class DriveStorage:
         return self.service.files().create(body=body, media_body=media, fields="id, md5Checksum").execute()
 
 
+    def save_stream(self, reader, goreli_yol, chunk_size, stopping=None):
+        """Açık bir dosyayı parçalar halinde yükler (Drive'ın devam ettirilebilir yüklemesi): her parça ayrı istek;
+        bir parça kopar ya da Drive geçici hata verirse sadece o parça tekrar gönderilir (5 deneme).
+        Yüklenen dosyanın bilgilerini (id, md5Checksum) döndürür."""
+        from googleapiclient.http import MediaIoBaseUpload
+
+        parts = goreli_yol.split("/")
+        if any(p in ("", ".", "..") for p in parts):
+            raise InvalidPathError(goreli_yol)
+        parent_id = self.root_id
+        for folder_name in parts[:-1]:
+            parent_id = self.get_or_create_folder(folder_name, parent_id)
+
+        file_name = parts[-1]
+        media = MediaIoBaseUpload(reader, mimetype="application/octet-stream", chunksize=chunk_size, resumable=True)
+        existing_id = self.find(file_name, parent_id)
+        if existing_id:
+            request = self.service.files().update(fileId=existing_id, media_body=media, fields="id, md5Checksum")
+        else:
+            request = self.service.files().create(body={"name": file_name, "parents": [parent_id]},
+                                                  media_body=media, fields="id, md5Checksum")
+        response = None
+        while response is None:
+            if stopping is not None and stopping.is_set():
+                raise InterruptedError()   # servis duruyor
+            _, response = request.next_chunk(num_retries=5)
+        return response
+
+
 if __name__ == "__main__":
     # Bir kez elle çalıştırılır: tarayıcıda Google hesabıyla izin verilir, token.json servis klasörüne yazılır
     # (bu dosya servis klasörünün targets/gdrive/ klasöründe; servis token'ı servis klasöründe arar)

@@ -268,11 +268,11 @@ fieldset { border: 0; padding: 0; margin: 0; display: flex; flex-direction: colu
 .state.problem { background: var(--err); color: var(--surface); }
 .ok { color: var(--accent); }
 .bad { color: var(--err); font-weight: 600; }
-.file { display: grid; grid-template-columns: minmax(0, 1fr) 140px 44px; gap: 10px; align-items: center; }
+.file { display: grid; grid-template-columns: minmax(0, 1fr) 140px minmax(44px, auto); gap: 10px; align-items: center; }
 .file .name { font-family: var(--font-mono); font-size: 12px; overflow-wrap: anywhere; min-width: 0; color: var(--fg); }
 .bar { height: 6px; background: var(--accent-soft); border-radius: 3px; overflow: hidden; }
 .bar i { display: block; height: 100%; background: var(--accent); }
-.file .pct { text-align: right; font-variant-numeric: tabular-nums; }
+.file .pct { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 
 /* Makineler sekmesi */
 .trash { border: 0; background: none; color: var(--muted); padding: 6px; border-radius: 7px; display: inline-flex; }

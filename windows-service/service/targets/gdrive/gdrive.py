@@ -4,6 +4,7 @@ Hedef "backup-project/linux-vm" ise ilk klasör (backup-project) kök, kalanı d
 Fonksiyonların açıklaması için targets/local.py'nin başına bakın.
 """
 import hashlib
+import os
 from datetime import datetime, timedelta, timezone
 
 FOLDER_MIME = "application/vnd.google-apps.folder"
@@ -80,18 +81,19 @@ class Target:
         svc = self.svc
         info["status"] = "uploading"
 
-        # Yüklemeden önce dosyanın parmak izlerini hesapla (Drive md5 veriyor)
+        # Parmak izleri (Drive md5 veriyor) yüklenirken hesaplanır: dosya bir kez okunur
         sha256 = hashlib.sha256()
         md5 = hashlib.md5()
-        with open(svc.lp(src), "rb") as f:
-            while True:
-                chunk = f.read(svc.CHUNK_SIZE)
-                if not chunk:
-                    break
-                sha256.update(chunk)
-                md5.update(chunk)
+        size = os.path.getsize(svc.lp(src))
 
-        result = self.storage().save(src, "/".join(self.parts[1:] + rel.split("/")))
+        def on_progress(done):
+            info["copied"] = info["size"] * done // size if size else 0   # dosya boyutuna oranlanır
+
+        # Dosya boyutuna göre parçalarla, devam ettirilebilir yükleme: kopan parça tekrar gönderilir
+        with svc.HashingReader(src, (sha256, md5), on_progress) as reader:
+            result = self.storage().save_stream(reader, "/".join(self.parts[1:] + rel.split("/")),
+                                                svc.upload_chunk_size(size), svc.stopping)
+            reader.finish()
         info["copied"] = info["size"]
 
         # Doğrulama: Drive'ın aldığı dosya için hesapladığı md5, bizimkiyle aynı mı?

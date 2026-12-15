@@ -70,7 +70,7 @@ STATUS_PATH = os.path.join(DATA_DIR, "status.json")
 HISTORY_PATH = os.path.join(DATA_DIR, "history.json")
 TEMP_SUFFIX = ".bksvc.part"   # servisin geçici dosyalarının uzantısı; taramada atlanır
 WORKERS = 4
-CHUNK_SIZE = 1024 * 1024   # 1 MB
+CHUNK_SIZE = 8 * 1024 * 1024   # 8 MB: dosyalar bu büyüklükte parçalarla okunur ve yazılır
 DEFAULT_RETRY = {"count": 3, "delay": 60}   # 3 kez, 60 saniye arayla
 ACCESS_RECHECK = 60   # kaynak/hedef izin sorunu varsa kaç saniyede bir tekrar bakılacak
 # API'nin adresi DATA_DIR'deki server.json'da: {"api_url": "https://..."} (servis açılırken okunur: load_api_url)
@@ -794,6 +794,64 @@ def get_retry(job):
     return {**DEFAULT_RETRY, **job.get("retry", {})}
 
 
+def upload_chunk_size(size):
+    """Buluta yüklerken bir istekte gönderilecek parça. 16 MB'a kadar dosya tek istekte gider; 1 GB'a kadar 16 MB'lık,
+    daha büyükler 32 MB'lık parçalarla (daha az istek; kopan parçada en fazla 32 MB tekrar gönderilir).
+    Küçük parçalar yavaş: her parça ayrı bir istek, bekleme süresi parça sayısıyla artar."""
+    return 16 * 1024 * 1024 if size <= 1024 * 1024 * 1024 else 32 * 1024 * 1024
+
+
+class HashingReader:
+    """Dosyayı yüklenirken okur ve okunan baytlardan parmak izlerini (hash) hesaplar: dosya bir kez okunur.
+    Yükleme kopan bir parçayı geri sarıp tekrar gönderirse aynı baytlar iki kez hesaplanmaz.
+    progress(okunan bayt): ilerleme için; servis duruyorsa okuma durur (InterruptedError)."""
+
+    def __init__(self, path, hashes, progress=None):
+        self.file = open(lp(path), "rb")
+        self.hashes = hashes
+        self.progress = progress
+        self.hashed = 0   # baştan bu bayta kadar hash'e eklendi
+
+    def read(self, size=-1):
+        if stopping.is_set():
+            raise InterruptedError()   # servis duruyor
+        start = self.file.tell()
+        data = self.file.read(size)
+        end = start + len(data)
+        if start <= self.hashed < end:
+            fresh = data[self.hashed - start:]
+            for h in self.hashes:
+                h.update(fresh)
+            self.hashed = end
+            if self.progress:
+                self.progress(end)
+        return data
+
+    def finish(self):
+        """Yükleme dosyanın sonuna kadar okumadıysa kalanı da hash'e ekler (normalde bir şey kalmaz)."""
+        self.file.seek(self.hashed)
+        while self.read(CHUNK_SIZE):
+            pass
+
+    def seek(self, offset, whence=0):
+        return self.file.seek(offset, whence)
+
+    def tell(self):
+        return self.file.tell()
+
+    def fileno(self):
+        return self.file.fileno()   # boyutu öğrenmek için (yükleme kütüphaneleri)
+
+    def close(self):
+        self.file.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
 def calculate_hash(path):
     sha256 = hashlib.sha256()
     with open(lp(path), "rb") as f:
@@ -988,6 +1046,7 @@ def helpers():
     global _helpers
     if _helpers is None:
         _helpers = SimpleNamespace(
+            upload_chunk_size=upload_chunk_size, HashingReader=HashingReader, FOLDER_PATTERN=FOLDER_PATTERN,
             BASE_DIR=BASE_DIR, DATA_DIR=DATA_DIR, CHUNK_SIZE=CHUNK_SIZE, TEMP_SUFFIX=TEMP_SUFFIX, stopping=stopping,
             lp=lp, norm_path=norm_path, calculate_hash=calculate_hash, clear_readonly=clear_readonly,
             reserve_space=reserve_space, release_space=release_space, list_files=list_files,
@@ -1374,6 +1433,21 @@ def run_file(path, job, key, folder, verify_record=None):
                 log.error("log.job_failed", failed=failed_count, source=job["source"], target=job["target"])
 
 
+def measure_speed(info):
+    """Kopyalanan dosyanın hızı (bayt/sn): son ölçümden beri kopyalanan / geçen süre, eskisiyle yumuşatılarak
+    (anlık dalgalanmalar sayıyı zıplatmasın). Panel hızı ve kalan süreyi gösterir. Gönderilen kopya döner."""
+    now = time.monotonic()
+    copied = info.get("copied", 0)
+    sample = info.get("_sample")
+    if sample is None or copied < sample[1]:
+        info["_sample"] = (now, copied)
+    elif now - sample[0] >= 1:
+        rate = (copied - sample[1]) / (now - sample[0])
+        info["speed"] = rate if not info.get("speed") else 0.5 * info["speed"] + 0.5 * rate
+        info["_sample"] = (now, copied)
+    return {k: v for k, v in info.items() if not k.startswith("_")}
+
+
 def build_status():
     """Servisin anlık durumunu hazırlar: status.json'a da API'ye de bu gider."""
     with running_lock:
@@ -1415,7 +1489,7 @@ def build_status():
             "version": VERSION,        # servisin sürümü (panelde sistemin yanında)
             "config_errors": list(config_errors),
             "jobs": job_list,
-            "active": [dict(info) for info in active.values()]
+            "active": [measure_speed(info) for info in active.values()]
         }
     return data
 
@@ -1484,6 +1558,14 @@ def api_post(path, data, content_type="application/json"):
         pass
 
 
+def restore_path_ok(path):
+    """Geri yüklenecek yol "2026-12-07_02-00-00/alt/a.txt" gibi olmalı: ".." ya da tam yol olamaz."""
+    if not isinstance(path, str) or "\\" in path or "\0" in path:
+        return False
+    parts = path.split("/")
+    return len(parts) >= 2 and bool(FOLDER_PATTERN.match(parts[0])) and all(p not in ("", ".", "..") for p in parts)
+
+
 def handle_restores():
     """API'deki bekleyen geri yükleme isteklerini yerine getirir (bütün hedef türleri için aynı)."""
     if machine is None:
@@ -1500,6 +1582,9 @@ def handle_restores():
         try:
             # Hedef türü ne olursa olsun aynı akış: listeyi ya da dosyayı hedeften al, API'ye gönder
             target = get_target({"target": r["target"], "target_type": r["target_type"]})
+            if r["kind"] == "file" and not restore_path_ok(r.get("path")):
+                # İkinci kontrol (API de bakar): sadece bir yedeğin tarih klasörünün içindeki dosya; hedefin dışı olmaz
+                raise ServiceError("error.restore_path_invalid", path=str(r.get("path")))
             if r["kind"] == "delete":
                 # Silinen işin eski yedekleri: sadece servisin kendi tarih klasörleri silinir (yoksa atlanır)
                 folders = [f for f in r.get("files") or [] if isinstance(f, str) and FOLDER_PATTERN.match(f)]
@@ -2131,4 +2216,4 @@ if __name__ == "__main__":
     else:
         # Komut satırı (geliştirirken): install / start / stop / remove ... Kurulum dosyası servisi Windows'un kendi
         # aracıyla (sc.exe) kaydeder; derlenmiş programda bu komutlar servisi yanlış yola kaydedebilir.
-        win32serviceutil.HandleCommandLine(BackupService)
+        win32serviceutil.HandleCommandLine(BackupService)
