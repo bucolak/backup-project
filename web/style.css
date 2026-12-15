@@ -392,7 +392,7 @@ button.group-head:hover { background: var(--surface-2); }
 .path-line .mono { font-size: 12.5px; overflow-wrap: anywhere; }
 .path-line .src .mono { font-weight: 500; }
 .path-line .arrow { color: var(--muted); width: 16px; text-align: center; flex: none; }
-.path-line .ttype { font-size: 12px; font-weight: 600; color: var(--muted); }
+.path-line .ttype { font-size: 12px; font-weight: 600; color: var(--muted); flex: none; white-space: nowrap; overflow-wrap: normal; }
 .sub-line { display: flex; align-items: center; gap: 5px; font-size: 12px; color: var(--muted); }
 .sub-line .ji { width: 13px; height: 13px; }
 .cell { display: flex; align-items: center; gap: 7px; font-size: 13px; white-space: nowrap; min-width: 0; }
@@ -569,7 +569,7 @@ form.srow { flex-direction: unset; }
 @media (max-width: 760px) { .srow { grid-template-columns: minmax(0, 1fr); gap: 12px; } }
 
 /* Bildirim kanalları: kartlar */
-.ch-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 14px; padding: 18px; }
+.ch-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(320px, 100%), 1fr)); gap: 14px; padding: 18px; }
 .chc { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: start; gap: 12px; padding: 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
 .chc .chc-verify { grid-column: 1 / -1; border-top: 1px dashed var(--line); }
 .chc-t { flex: 1; min-width: 0; display: flex; flex-direction: column; }
