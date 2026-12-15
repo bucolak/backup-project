@@ -322,6 +322,10 @@ stopping = threading.Event()      # servis durduruluyor mu?
 last_api_check = 0                # API'ye en son ne zaman soruldu
 last_status_report = 0            # durum API'ye en son ne zaman gönderildi
 last_results = {}                 # (source, target) -> işin son çalışmasının sonucu
+job_owners = {}                   # (source, target) -> [iş numarası, hedef türü]: bu kayıtlar hangi işe ait.
+                                  # Aynı kaynak ve hedef klasörle başka bir iş gelirse (eski iş silinip yenisi açıldı
+                                  # ya da hedef türü değişti) kayıtlar sıfırlanır: yeni iş eskisinin yedeklerini devralmaz
+state_loaded = False              # state.json okundu mu (okunmadan kayıtlara dokunulmaz, dosyanın üstüne yazılmaz)
 api_error = False                 # API'ye ulaşılamadığı zaten loglandı mı?
 machine = None                    # bu makinenin API'deki kimliği: {"id", "secret"}; henüz yoksa None
 register_error = False            # kayıt hatası zaten loglandı mı?
@@ -509,14 +513,16 @@ def state_key(key):
 
 
 def load_state():
-    """Servis açılırken son çalışma zamanlarını ve bekleyen yeniden denemeleri state.json'dan okur."""
+    """Servis açılırken son çalışma zamanlarını ve bekleyen yeniden denemeleri state.json'dan okur;
+    sonra kayıtları şimdiki işlere bağlar (claim_state)."""
+    global state_loaded
     try:
         data = read_json(STATE_PATH)
     except FileNotFoundError:
-        return
+        data = {}
     except (OSError, ValueError) as error:
         log.error("log.state_unreadable", error=error_info(error))
-        return
+        data = {}
 
     for text_key, entry in data.items():
         source, _, target = text_key.partition("|")
@@ -537,6 +543,8 @@ def load_state():
                 catalog_queue[key] = list(entry["catalog_queue"])
             if entry.get("result"):
                 last_results[key] = dict(entry["result"])
+            if entry.get("job"):
+                job_owners[key] = list(entry["job"])
 
             retry = entry.get("retry")
             if retry:
@@ -548,13 +556,17 @@ def load_state():
                 }
         except (TypeError, ValueError, KeyError, AttributeError):
             log.error("log.state_bad_entry", key=text_key)
+    state_loaded = True
+    if claim_state(jobs):
+        save_state()
 
 
 def save_state():
     """Son çalışma zamanlarını ve bekleyen yeniden denemeleri state.json'a yazar."""
     with running_lock:
         data = {}
-        for key in set(last_runs) | set(retries) | set(backed_up) | set(catalog_sent) | set(catalog_queue) | set(last_results):
+        for key in (set(last_runs) | set(retries) | set(backed_up) | set(catalog_sent) | set(catalog_queue)
+                    | set(last_results) | set(job_owners)):
             last_run = last_runs.get(key)
             retry = retries.get(key)
             data[state_key(key)] = {
@@ -564,6 +576,7 @@ def save_state():
                 "catalog": catalog_sent.get(key),
                 "catalog_queue": catalog_queue.get(key) or None,
                 "result": last_results.get(key),   # son çalışmanın sonucu: servis yeniden başlayınca panelde kaybolmasın
+                "job": job_owners.get(key),        # bu kayıtların ait olduğu iş (numara, hedef türü)
                 "retry": {
                     "paths": list(retry["paths"]),
                     "at": datetime.fromtimestamp(retry["at"]).isoformat(timespec="seconds"),
@@ -748,7 +761,32 @@ def reload_config():
 
     jobs = valid_jobs
     config_errors = errors
+    if state_loaded and claim_state(valid_jobs):
+        save_state()
     log.info("log.config_loaded", valid=len(valid_jobs), skipped=len(data["jobs"]) - len(valid_jobs))
+
+
+def claim_state(job_list):
+    """Her işin kayıtları (son çalışma, yedeklenen dosyalar, katalog...) o işe ait olsun: aynı kaynak ve hedef
+    klasörün kayıtları başka bir işe aitse (iş numarası ya da hedef türü farklı) sıfırlanır, yeni iş baştan başlar.
+    Eski sürümden kalan, sahibi yazılmamış kayıtlar şimdiki işe verilir. Değişiklik olduysa True döner."""
+    changed = False
+    with running_lock:
+        for job in job_list:
+            key = (job["source"], job["target"])
+            owner = [job.get("id"), job.get("target_type")]
+            old = job_owners.get(key)
+            if old == owner or key in running:
+                continue   # aynı iş ya da şu an çalışıyor (bir sonraki okumada bakılır)
+            if old is not None:
+                for store in (last_runs, last_schedules, retries, catalog_sent, catalog_queue, backed_up,
+                              last_errors, access_problems, last_results):
+                    store.pop(key, None)
+                retention_checks.discard(key)
+                log.info("log.state_reset", source=job["source"], target=job["target"])
+            job_owners[key] = owner
+            changed = True
+    return changed
 
 
 def get_retry(job):
@@ -2093,4 +2131,4 @@ if __name__ == "__main__":
     else:
         # Komut satırı (geliştirirken): install / start / stop / remove ... Kurulum dosyası servisi Windows'un kendi
         # aracıyla (sc.exe) kaydeder; derlenmiş programda bu komutlar servisi yanlış yola kaydedebilir.
-        win32serviceutil.HandleCommandLine(BackupService)
+        win32serviceutil.HandleCommandLine(BackupService)

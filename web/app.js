@@ -214,7 +214,10 @@ function load() {
       if (!response.ok) throw new Error(t("error.http", { status: response.status }));
       return response.json();
     })
-    .then((data) => { jobs = data; render(); renderChannels(); renderMachines(); })
+    .then((data) => {
+      jobs = data; render(); renderChannels(); renderMachines();
+      if (!$("restore-view").hidden) initRestore();   // sayfa Geri yükle'de açıldıysa işler gelince doldurulur
+    })
     .catch((error) => showApiError(t("jobs.load_failed", { error: error.message })));
 }
 
@@ -383,6 +386,9 @@ function showTab(name) {
   if (name === "logs") { updateLogClients(); loadLogs(); }
   if (name === "settings") showSettings(currentSettings);
   if (name === "restore") initRestore();
+  if (name === "jobs") load();   // liste her girişte yeniden çekilir (API yeniden başladıysa boş kalmasın)
+  // Açık sayfa adreste durur (…/#jobs): sayfa yenilenince aynı sayfa açılır
+  try { history.replaceState(null, "", "#" + name); } catch { /* adres değiştirilemedi: önemli değil */ }
 }
 
 $("tab-overview").addEventListener("click", () => showTab("overview"));
@@ -832,7 +838,8 @@ function renderMachineDrawer() {
   if (!m) { closeMachineDrawer(); return; }
   const st = machineState(m.id);
   const row = machineRow(m);
-  const problems = overview ? overview.problems.filter((p) => p.machine_id === m.id) : [];
+  // "Servis durduruldu" en üstteki durumda zaten yazıyor: açık sorunlarda ikinci kez gösterilmez
+  const problems = overview ? overview.problems.filter((p) => p.machine_id === m.id && p.kind !== "stopped") : [];
   const mjobs = jobs.filter((j) => j.machine_id === m.id);
   const events = overview ? overview.events.filter((e) => e.machine_id === m.id).slice(0, 6) : [];
   $("mdrawer-title").textContent = m.name;
@@ -2415,7 +2422,8 @@ function showApp(firstSettings) {
     currentSettings = firstSettings;
     showTab("settings");
   } else {
-    showTab("overview");
+    const start = location.hash.slice(1);   // yenilemeden önce açık olan sayfa
+    showTab(TABS.includes(start) ? start : "overview");
   }
 }
 
