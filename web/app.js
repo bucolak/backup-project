@@ -1918,11 +1918,14 @@ function jobDetail(j, s) {
     .filter((a) => a.job_source === j.source && a.job_target === j.target)
     .forEach((a) => {
       const pct = a.size ? Math.min(100, Math.floor(a.copied * 100 / a.size)) : 0;
-      // Hız ve kalan süre (servis ölçer): "%42 · 1.6 MB/s · ~4 dk kaldı"
-      const speed = a.speed > 0 ? " · " + t("status.speed", { speed: sizeText(Math.round(a.speed)) })
+      // Üstte dosya ve yüzde, ortada çubuk, altta gönderilen miktar ile hız ve kalan süre (servis ölçer)
+      const done = a.size ? sizeText(a.copied || 0) + " / " + sizeText(a.size) : "";
+      const speed = a.speed > 0 ? t("status.speed", { speed: sizeText(Math.round(a.speed)) })
         + (a.size > a.copied ? " · " + t("status.left", { time: durationText((a.size - a.copied) / a.speed * 1000) }) : "") : "";
-      html += `<div class="file"><span class="name">${esc(a.source)}</span>
-        <span class="bar"><i style="width:${pct}%"></i></span><span class="pct">${esc(t("status.percent", { pct }) + speed)}</span></div>`;
+      html += `<div class="file">
+        <div class="file-top"><span class="name">${esc(a.source)}</span><span class="pct">${esc(t("status.percent", { pct }))}</span></div>
+        <span class="bar"><i style="width:${pct}%"></i></span>
+        <div class="file-info"><span>${esc(done)}</span><span>${esc(speed)}</span></div></div>`;
     });
   return html ? `<div class="job-status">${html}</div>` : "";
 }
