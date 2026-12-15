@@ -963,25 +963,28 @@ def get_removed_machines(account_id: int = Depends(require_login)):
     with Session() as db:
         machines = db.scalars(select(Machine).where(Machine.removed_account_id == account_id)
                               .order_by(Machine.removed_at.desc(), Machine.id))
-        return [{"id": m.id, "name": m.name, "removed_at": m.removed_at, "how": m.removed_how} for m in machines]
+        # delete_at: 45 gün sonra otomatik silineceği zaman (cleanup_removed); panel silme onayında gösterir
+        return [{"id": m.id, "name": m.name, "removed_at": m.removed_at, "how": m.removed_how,
+                 "delete_at": removed_delete_at(m)} for m in machines]
 
 
 @app.delete("/removed-machines/{machine_id}")
 def delete_removed_machine(machine_id: str, account_id: int = Depends(require_login)):
-    # Panel (çarpı): makine listeden kalkar. Makine kaydı ve logları kalır.
+    # Panel (çarpı, onaydan sonra): makine 45 günü beklemeden tamamen silinir (purge_machine)
     with Session() as db, db.begin():
-        result = db.execute(update(Machine).where(Machine.id == machine_id, Machine.removed_account_id == account_id)
-                            .values(removed_account_id=None))
-        if result.rowcount == 0:
+        machine = db.scalar(select(Machine).where(Machine.id == machine_id, Machine.removed_account_id == account_id))
+        if machine is None:
             raise HTTPException(404, "machine_not_found")
+        purge_machine(db, machine)
     return {"deleted": True}
 
 
 @app.delete("/removed-machines")
 def delete_all_removed_machines(account_id: int = Depends(require_login)):
-    # Panel ("Delete all"): listedeki bütün makineler listeden kalkar (kayıtları ve logları kalır)
+    # Panel ("Delete all", onaydan sonra): listedeki bütün makineler tamamen silinir
     with Session() as db, db.begin():
-        db.execute(update(Machine).where(Machine.removed_account_id == account_id).values(removed_account_id=None))
+        for machine in db.scalars(select(Machine).where(Machine.removed_account_id == account_id)).all():
+            purge_machine(db, machine)
     return {"deleted": True}
 
 
@@ -2404,6 +2407,47 @@ def check_offline():
                     {"due": due.isoformat(timespec="minutes"), "last_seen": last_seen.isoformat(timespec="minutes")})
 
 
+# Kaldırılan makineler 45 gün sonra otomatik silinir (cleanup_removed). Panel bu tarihi silme onayında gösterir.
+REMOVED_KEEP = timedelta(days=45)
+
+
+def removed_delete_at(machine):
+    if not machine.removed_at:
+        return None
+    return (datetime.fromisoformat(machine.removed_at) + REMOVED_KEEP).isoformat(timespec="seconds")
+
+
+def purge_machine(db, machine):
+    # Kaldırılmış makineyi tamamen sil: logları, olayları, yedek geçmişi, geri yükleme istekleri (indirilmemiş
+    # dosyalarıyla), durumu ve kaydı. "forgotten" makinenin kaydı kalır (sadece listeden düşer): servis makinede kalmış
+    # olabilir, bir gün açılırsa kaydı görüp kendini kaldırsın (kaldırınca nasıl kaldırıldığı değişir, sonra o da silinir).
+    db.execute(delete(Log).where(Log.machine_id == machine.id))
+    db.execute(delete(Event).where(Event.machine_id == machine.id))
+    db.execute(delete(Run).where(Run.machine_id == machine.id))
+    for request_id in db.scalars(select(RestoreRequest.id).where(RestoreRequest.machine_id == machine.id)).all():
+        path = os.path.join(RESTORE_DIR, str(request_id))
+        if os.path.exists(path):
+            os.remove(path)
+    db.execute(delete(RestoreRequest).where(RestoreRequest.machine_id == machine.id))
+    db.execute(delete(MachineStatus).where(MachineStatus.machine_id == machine.id))
+    if machine.removed_how == "forgotten":
+        machine.removed_account_id = None
+    else:
+        db.delete(machine)
+
+
+def cleanup_removed():
+    # Kaldırılalı 45 günü geçen makineler tamamen silinir (listeden çarpıyla daha önce silinmiş olsa da)
+    limit = (datetime.now() - REMOVED_KEEP).isoformat(timespec="seconds")
+    with Session() as db, db.begin():
+        # (listede olanlar + eski sürümde çarpıyla sadece listeden kaldırılmış olanlar; zaten temizlenmiş "forgotten" hariç)
+        old = db.scalars(select(Machine).where(
+            Machine.account_id.is_(None), Machine.removed_at <= limit,
+            or_(Machine.removed_account_id.is_not(None), Machine.removed_how.is_distinct_from("forgotten")))).all()
+        for machine in old:
+            purge_machine(db, machine)
+
+
 def offline_loop():
     while True:
         time.sleep(OFFLINE_CHECK_SECONDS)
@@ -2415,6 +2459,10 @@ def offline_loop():
             check_removals()
         except Exception:
             log.exception("The removal check failed")
+        try:
+            cleanup_removed()
+        except Exception:
+            log.exception("Could not delete old removed machines")
         try:
             remove_expired()
         except Exception:

@@ -59,14 +59,21 @@ function setSideCollapsed(collapsed) {
   toggle.setAttribute("aria-expanded", String(!collapsed));
   toggle.setAttribute("aria-label", t(collapsed ? "app.menu_expand" : "app.menu_collapse"));
   toggle.title = toggle.getAttribute("aria-label");
-  // Daraltılmışken yazılar gizli: üzerine gelince ad görünsün
-  document.querySelectorAll(".side .tab, #logout-btn").forEach((b) => {
-    b.title = collapsed ? b.querySelector("[data-t]").textContent : "";
-  });
+  sideTitles();
   try { localStorage.setItem("sideCollapsed", collapsed ? "1" : "0"); } catch (e) { /* hatırlanamaz, sorun değil */ }
 }
 document.getElementById("side-toggle").addEventListener("click", () =>
   setSideCollapsed(!document.getElementById("app").classList.contains("collapsed")));
+
+// Menü sadece ikonken (daraltılmış ya da dar ekran) yazılar gizli: üzerine gelince ad görünsün
+const narrowScreen = window.matchMedia("(max-width: 860px)");
+function sideTitles() {
+  const iconsOnly = narrowScreen.matches || document.getElementById("app").classList.contains("collapsed");
+  document.querySelectorAll(".side .tab, #logout-btn").forEach((b) => {
+    b.title = iconsOnly ? b.querySelector("[data-t]").textContent : "";
+  });
+}
+narrowScreen.addEventListener("change", sideTitles);
 
 // ---- Açılır seçim kutuları (filtreler): gerçek <select> gizli durur, değeri ve "change" olayı onda kalır ----
 // Üstte seçili seçeneğin yazısı, tıklayınca altta açılan liste. Seçenekler değişince (dil, makine listesi) kendini yeniler.
@@ -901,8 +908,9 @@ $("mdrawer-body").addEventListener("click", (e) => {
 });
 
 // ---- Kaldırılan makineler ----
-// Hesaptan çıkmış makineler (en son kaldırılan en üstte): ne zaman, nasıl. Çarpı: listeden silinir (onay sorulmaz);
-// "Delete all": hepsi (onay sorulur). Makinelerin geçmiş logları kalır. Liste boşsa kart görünmez.
+// Hesaptan çıkmış makineler (en son kaldırılan en üstte): ne zaman, nasıl. Kaldırıldıktan 45 gün sonra otomatik
+// silinirler. Çarpı / "Delete all": onaydan sonra hemen tamamen silinir (kaydı, logları, olayları, yedek geçmişi).
+// Liste boşsa kart görünmez.
 let removedList = [];
 
 function loadRemoved() {
@@ -929,6 +937,11 @@ function renderRemoved() {
     : "";
 }
 
+// Kaldırılan makine kaldırıldıktan kaç gün sonra otomatik silinir (API'nin verdiği silinme tarihinden)
+function removedDays(m) {
+  return m && m.removed_at && m.delete_at ? Math.round((new Date(m.delete_at) - new Date(m.removed_at)) / 864e5) : 45;
+}
+
 function removedFail(status) {
   $("removed-error").textContent = !status ? t("machines.network_failed") : t("machines.action_failed", { status });
   $("removed-error").hidden = false;
@@ -938,8 +951,16 @@ $("removed-list").addEventListener("click", (e) => {
   const btn = e.target.closest(".removed-delete");
   if (!btn) return;
   $("removed-error").hidden = true;
-  machineRequest("DELETE", "/removed-machines/" + encodeURIComponent(btn.dataset.id))
-    .then((status) => { if (status === 200 || status === 404) loadRemoved(); else removedFail(status); });
+  const m = removedList.find((x) => x.id === btn.dataset.id);
+  if (!m) return;
+  // Onayda: ne zaman otomatik silineceği (tarih + kaldırıldıktan kaç gün sonra) ve şimdi silmenin sonucu
+  askConfirm({
+    title: t("machines.delete_one_title", { name: m.name || m.id }),
+    text: t("machines.delete_one_text", { date: m.delete_at ? dateText(m.delete_at) : "—", days: removedDays(m) }),
+    ok: t("machines.delete_one_button")
+  })
+    .then((yes) => yes && machineRequest("DELETE", "/removed-machines/" + encodeURIComponent(m.id)))
+    .then((status) => { if (status === 200 || status === 404) loadRemoved(); else if (status !== false) removedFail(status); });   // false: vazgeçildi
 });
 
 $("removed-toggle").addEventListener("click", () => {
@@ -950,7 +971,8 @@ $("removed-toggle").addEventListener("click", () => {
 
 $("removed-delete-all").addEventListener("click", () => {
   $("removed-error").hidden = true;
-  askConfirm({ title: t("machines.delete_all_title"), text: t("machines.delete_all_text"), ok: t("machines.delete_all_button") })
+  askConfirm({ title: t("machines.delete_all_title", { count: removedList.length }),
+    text: t("machines.delete_all_text", { days: removedDays(removedList[0]) }), ok: t("machines.delete_all_button") })
     .then((yes) => yes && machineRequest("DELETE", "/removed-machines"))
     .then((status) => { if (status === 200) loadRemoved(); else if (status !== false) removedFail(status); });   // false: vazgeçildi
 });

@@ -111,8 +111,9 @@ class Machine(Base):
     # removal_warned_at: kaldırma 24 saattir bekliyor (sorun açıldı, bildirim gitti; panelde kırmızı)
     # removed_account_id / removed_at / removed_how: makine hesaptan çıkınca panelin "Removed machines" listesi için
     #   hangi hesaptan, ne zaman, nasıl çıktığı: removed (panelden) / tray, apps, command (makinede kaldırma koduyla:
-    #   tepsi ikonu, Windows Uygulamalar, Linux komutu; eski kayıtlarda uninstalled) / forced (kodsuz) / forgotten. Listeden silinince
-    #   removed_account_id boşalır (makine kaydı ve logları kalır).
+    #   tepsi ikonu, Windows Uygulamalar, Linux komutu; eski kayıtlarda uninstalled) / forced (kodsuz) / forgotten. 45 gün sonra ya da
+    #   panelden "şimdi sil" denince makine logları ve geçmişiyle tamamen silinir; "forgotten" makinenin kaydı kalır,
+    #   sadece removed_account_id boşalır (api.purge_machine).
     # Aynı hesapta iki makine aynı adı alamaz; farklı hesaplar aynı adı kullanabilir.
     __tablename__ = "machines"
     __table_args__ = (UniqueConstraint("account_id", "name"),)

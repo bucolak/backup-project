@@ -102,7 +102,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
 .link-btn:hover { color: var(--fg); }
 .side .link-btn { color: var(--side-muted); align-self: flex-start; margin-top: 6px; display: flex; align-items: center; gap: 7px; text-decoration: none; }
 .side .link-btn:hover { color: #fff; }
-/* Daraltılmış menü (sadece geniş ekranda; dar ekranda menü zaten üstte yatay) */
+/* Daraltılmış menü: sadece ikonlar. Geniş ekranda düğmeyle; dar ekranda (860px ve altı) hep böyle, menü solda kalır */
 @media (min-width: 861px) {
   .shell.collapsed { grid-template-columns: 72px minmax(0, 1fr); }
   .collapsed .side { padding-left: 12px; padding-right: 12px; }
@@ -268,7 +268,8 @@ fieldset { border: 0; padding: 0; margin: 0; display: flex; flex-direction: colu
 .state.problem { background: var(--err); color: var(--surface); }
 .ok { color: var(--accent); }
 .bad { color: var(--err); font-weight: 600; }
-.file { display: flex; flex-direction: column; gap: 7px; padding: 10px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
+.file { display: flex; flex-direction: column; gap: 7px; padding: 10px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface);
+  width: 100%; max-width: 440px; }   /* geniş ekranda boydan boya uzamasın; dar ekranda tam genişlik */
 .file-top, .file-info { display: flex; justify-content: space-between; align-items: baseline; gap: 4px 12px; }
 .file-info { flex-wrap: wrap; font-size: 12px; font-variant-numeric: tabular-nums; }
 .file .name { font-family: var(--font-mono); font-size: 12px; overflow-wrap: anywhere; min-width: 0; color: var(--fg); }
@@ -408,6 +409,10 @@ button.group-head:hover { background: var(--surface-2); }
   .jrows .job .route { grid-column: 1 / -1; }
   .jrows .job .acts { justify-self: end; }
 }
+/* Butonlar sığmıyorsa alt satıra geçer (yoksa son çalışma zamanının üstüne biner) */
+@container (max-width: 900px) {
+  .jrows .job .acts { grid-column: 1 / -1; }
+}
 @container (max-width: 640px) {
   .jrows .job { grid-template-columns: auto auto; }
   .jrows .job .acts { grid-column: 1 / -1; justify-self: start; }
@@ -448,6 +453,8 @@ button.group-head:hover { background: var(--surface-2); }
 .settings { display: flex; flex-direction: column; gap: 22px; }
 .subnav { display: flex; gap: 26px; box-shadow: inset 0 -1px 0 var(--line); overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
 .subnav::-webkit-scrollbar { display: none; }
+/* Telefonda (menü solda ikon çubuğuyken) üç sekme sığsın: ikonsuz, daha az boşluk */
+@media (max-width: 520px) { .subnav { gap: 16px; } .subnav .sub svg { display: none; } }
 .sub { display: flex; align-items: center; gap: 8px; border: 0; background: none; padding: 10px 2px; border-bottom: 2px solid transparent;
   color: var(--muted); font-weight: 500; white-space: nowrap; }
 .sub svg { flex: none; }
@@ -730,13 +737,16 @@ form.srow { flex-direction: unset; }
   .ov-grid { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 860px) {
-  .shell { grid-template-columns: minmax(0, 1fr); }
-  .side-toggle { display: none; }   /* dar ekranda menü daraltılmaz */
-  .side { position: static; height: auto; flex-direction: row; flex-wrap: wrap; align-items: center; gap: 10px 18px; padding: 12px 16px; }
-  .tabs { flex-direction: row; flex-wrap: wrap; }
-  .tab { padding: 8px 10px; }
-  .user { margin: 0 0 0 auto; padding: 0; border: 0; flex-direction: row; align-items: center; gap: 10px; }
-  .side .link-btn { margin: 0; }
+  .shell, .shell.collapsed { grid-template-columns: 64px minmax(0, 1fr); }
+  .side-toggle { display: none; }   /* dar ekranda menü hep daraltılmış: düğmeye gerek yok */
+  .side { padding-left: 10px; padding-right: 10px; }
+  .side .side-head { flex-direction: column; gap: 14px; }
+  .side .brand { padding: 2px 0 0; }
+  .side .brand > span:not(.logo), .side .tab > span:not(.tab-badge), .side .user b, .side .user .uname, #logout-btn span { display: none; }
+  .side .tab { justify-content: center; padding: 11px 0; }
+  .side .tab-badge { position: absolute; top: 3px; right: 4px; margin: 0; padding: 0 5px; line-height: 16px; font-size: 10.5px; }
+  .side .user { padding: 14px 0 0; align-items: center; }
+  .side .link-btn { align-self: center; }
   .summary > button { padding: 6px 10px; }
 }
 .keep-row { display: flex; gap: 10px; align-items: stretch; }
