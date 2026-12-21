@@ -160,6 +160,12 @@ def web():
     return FileResponse(os.path.join(WEB_DIR, "index.html"))
 
 
+@app.get("/favicon.ico", include_in_schema=False)
+def favicon():
+    # Sekme simgesi ("B." logosu). Tarayıcılar sayfa simge belirtmese de /favicon.ico'yu ister
+    return FileResponse(os.path.join(WEB_DIR, "favicon.svg"), media_type="image/svg+xml")
+
+
 @app.get("/lang")
 def get_language(code: Optional[str] = None):
     # Panelin yazıları: istenen dil (?code=tr), yoksa varsayılan dil. Giriş ekranının yazıları da buradan
@@ -345,6 +351,7 @@ def check_code(pending, purposes, code):
 def send_auth_email(email, kind, code, lang, params=None):
     # Kod e-postası bildirim sistemi üzerinden, kanal olmadan doğrudan adrese gider (sistemin e-posta hesabından).
     # kind: verify / login / reset; lang: hesabın dili. Bildirim sistemine ulaşılamazsa 503 email_unavailable.
+    # Adres geçersizse ya da alan adı mail kabul etmiyorsa (bildirim sistemi kontrol eder) 400 signup_email_invalid.
     settings = notification_settings()
     if settings is None:
         raise HTTPException(503, "email_unavailable")
@@ -368,9 +375,20 @@ def send_auth_email(email, kind, code, lang, params=None):
     except requests.RequestException:
         log.warning("Could not send the code e-mail: the notification system is unreachable")
         raise HTTPException(503, "email_unavailable")
+    if response.status_code == 400 and notification_error(response) in ("invalid_address", "address_undeliverable"):
+        raise HTTPException(400, "signup_email_invalid")   # e-posta servisi çalışıyor; adres yanlış
     if response.status_code != 202:
         log.warning("Could not send the code e-mail: %s %s", response.status_code, response.text[:200])
         raise HTTPException(503, "email_unavailable")
+
+
+def notification_error(response):
+    # Bildirim sisteminin hata kodu ({"detail": "invalid_address"}); okunamazsa None
+    try:
+        detail = response.json().get("detail")
+    except (ValueError, AttributeError):
+        return None
+    return detail if isinstance(detail, str) else None
 
 
 def trusted_device(db, device, account_id):
