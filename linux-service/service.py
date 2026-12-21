@@ -172,6 +172,9 @@ CHECKPOINT_SECONDS = 60                   # yedek sürerken yedeklenen dosyalar 
 # kesintinin üzerinden bu kadar zaman geçtiyse (ya da bir sonraki yedeğin zamanı geldiyse) yarım yedek bırakılır
 # ("Incomplete") ve yeni yedek başlar: saatler sonra kopyalanan dosyalar eski tarihli yedeğin içine girmesin.
 RESUME_WINDOW = timedelta(hours=12)
+# Katalog (Geri yükle için yedekteki dosyalar) sunucuya parça parça gider: bir istekte en fazla bu kadar dosya. Yoksa çok
+# dosyalı yedeklerde istek sunucunun sınırına (nginx 10 MB, ~85.000 dosya) takılır ve yedek Geri yükle'de görünmez.
+CATALOG_CHUNK = 10000
 PENDING_LOGS_MAX = 5000                   # API'ye gönderilmeyi bekleyen en fazla log satırı
 # API'ye HTTPS ile bağlanırken bilgisayarın güvendiği sertifika otoritelerini kullan (sunucuda Let's Encrypt)
 API_SSL = ssl.create_default_context()
@@ -1410,10 +1413,15 @@ def record_catalog(job, key, folder, paths, full, incomplete=None):
         gone = set(deleted)
         catalog_sent[key] = {rel: value for rel, value in previous.items() if rel not in gone}
         catalog_sent[key].update(changed)
-        catalog_queue.setdefault(key, []).append({"job_id": job.get("id"), "source": job["source"],
-                                                  "target": job["target"], "folder": folder,
-                                                  "changed": changed, "deleted": deleted,
-                                                  **({"incomplete": incomplete} if incomplete else {})})
+        # Parçalar sırayla gider; sunucu aynı tarih klasörünün parçalarını tek yedekte birleştirir
+        items = list(changed.items())
+        parts = max(1, -(-len(items) // CATALOG_CHUNK), -(-len(deleted) // CATALOG_CHUNK))
+        for i in range(parts):
+            part = slice(i * CATALOG_CHUNK, (i + 1) * CATALOG_CHUNK)
+            catalog_queue.setdefault(key, []).append({"job_id": job.get("id"), "source": job["source"],
+                                                      "target": job["target"], "folder": folder,
+                                                      "changed": dict(items[part]), "deleted": deleted[part],
+                                                      **({"incomplete": incomplete} if incomplete else {})})
 
 
 def send_catalog():

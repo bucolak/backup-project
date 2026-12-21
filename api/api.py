@@ -672,6 +672,10 @@ ENROLL_FAIL_WINDOW = timedelta(minutes=10)
 ENROLL_BLOCK = timedelta(minutes=10)         # -> 10 dakika kod denenemez
 ENROLL_FAILS = {}                            # IP -> yanlış denemelerin zamanları (hafızada)
 ENROLL_BLOCKED = {}                          # IP -> engelin biteceği zaman (hafızada)
+# Kaldırma kodu belirli bir makinenin: IP sınırına ek olarak makine başına da sayılır (farklı IP'lerden aynı makineye
+# deneme). Aynı sayılar: 10 dakikada 10 yanlış -> o makinenin kaldırma kodu 10 dakika denenemez.
+REMOVAL_FAILS = {}                           # makine -> yanlış denemelerin zamanları (hafızada)
+REMOVAL_BLOCKED = {}                         # makine -> engelin biteceği zaman (hafızada)
 
 
 def now_utc():
@@ -699,6 +703,20 @@ def wrong_code(ip, now):
         fails = []
     ENROLL_FAILS[ip] = fails
     raise HTTPException(400, "invalid_code")
+
+
+def removal_attempt_blocked(machine_id, now):
+    if REMOVAL_BLOCKED.get(machine_id, now) > now:
+        raise blocked(REMOVAL_BLOCKED[machine_id], now)
+
+
+def wrong_removal_code(ip, now, machine_id):
+    fails = [t for t in REMOVAL_FAILS.get(machine_id, []) if now - t < ENROLL_FAIL_WINDOW] + [now]
+    if len(fails) >= ENROLL_MAX_FAILS:
+        REMOVAL_BLOCKED[machine_id] = now + ENROLL_BLOCK
+        fails = []
+    REMOVAL_FAILS[machine_id] = fails
+    wrong_code(ip, now)   # IP başına da sayılır
 
 
 def clean_code(code):
@@ -906,8 +924,9 @@ def check_removal_code(request: Request, body: dict = Body()):
             return {"required": False}
         if not clean_code(body.get("code")):
             raise HTTPException(400, "code_required")
+        removal_attempt_blocked(machine_id, now)
         if valid_removal_code(db, machine_id, body.get("code")) is None:
-            wrong_code(ip, now)
+            wrong_removal_code(ip, now, machine_id)
         return {"required": True, "name": machine.name}
 
 
@@ -921,9 +940,10 @@ def use_removal_code(request: Request, body: dict = Body()):
         machine = db.get(Machine, machine_id)
         if machine is None or machine.account_id is None:
             return {"removed": True}
+        removal_attempt_blocked(machine_id, now)
         removal = valid_removal_code(db, machine_id, body.get("code"))
         if removal is None:
-            wrong_code(ip, now)
+            wrong_removal_code(ip, now, machine_id)
         db.delete(removal)
         finish_removal(db, machine, "uninstalled", "apps")   # bunu sadece Windows kaldırıcısı kullanır
     return {"removed": True}
@@ -1623,9 +1643,11 @@ def save_catalog(body: dict = Body(), machine_id: str = Depends(require_machine)
                 return {"saved": True, "retention": None}   # hiç dosya kopyalanamamış: geri yüklenecek bir şey yok
         last = db.scalar(select(CatalogRun).where(CatalogRun.job_id == job.id).order_by(CatalogRun.id.desc()).limit(1))
         if last is not None and last.folder == folder:
-            # Aynı yedeğin yeniden denemesi (hatalı dosyalar aynı tarih klasörüne): ayrı tarih olarak görünmesin, birleşir
+            # Aynı yedeğin devamı (büyük yedeğin sonraki parçası ya da hatalı dosyaların yeniden denemesi, aynı tarih
+            # klasörüne): ayrı tarih olarak görünmesin, birleşir
+            gone = set(deleted)   # büyük yedekler parça parça gelir: aramalar hızlı olsun
             last.deleted = [p for p in (last.deleted or []) if p not in changed] + deleted
-            last.changed = {p: v for p, v in (last.changed or {}).items() if p not in deleted} | changed
+            last.changed = {p: v for p, v in (last.changed or {}).items() if p not in gone} | changed
             if incomplete:
                 last.incomplete = incomplete
         else:
@@ -2839,6 +2861,7 @@ def verify_channel(channel_id: str, body: dict = Body(), account_id: int = Depen
     # Panel: Body {"code"} -> kanal onaylanır. Yanlış kod: 400 code_wrong (kalan deneme), süresi dolmuş: code_expired,
     # 5 yanlış denemeden sonra: code_too_many (yeni kod gerekir)
     code = re.sub(r"\D", "", str(body.get("code") or ""))
+    left = None
     with Session() as db, db.begin():
         row = db.get(ChannelCheck, channel_id)
         if row is None or row.account_id != account_id or not row.code_hash:
@@ -2849,13 +2872,14 @@ def verify_channel(channel_id: str, body: dict = Body(), account_id: int = Depen
             raise HTTPException(400, "code_too_many")
         if row.expires_at <= utc_text(now_utc()):
             raise HTTPException(400, "code_expired")
-        if not hmac.compare_digest(channel_code_hash(channel_id, code), row.code_hash):
+        if hmac.compare_digest(channel_code_hash(channel_id, code), row.code_hash):
+            row.verified_at, row.code_hash = utc_text(now_utc()), None
+        else:
             row.attempts += 1
             left = CODE_MAX_ATTEMPTS - row.attempts
-            if left <= 0:
-                raise HTTPException(400, "code_too_many")
-            raise HTTPException(400, "code_wrong")
-        row.verified_at, row.code_hash = utc_text(now_utc()), None
+    # Hata, yanlış deneme veritabanına yazıldıktan sonra (işlemin içinde fırlatılırsa deneme sayısı da geri alınır)
+    if left is not None:
+        raise HTTPException(400, "code_wrong" if left > 0 else "code_too_many")
     return {"verified": True}
 
 
