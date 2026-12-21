@@ -204,6 +204,8 @@
   "form.error_time": "Saati seç.",
   "form.error_days": "En az bir gün seç.",
   "form.error_minutes": "Dakika pozitif bir tam sayı olmalı.",
+  "form.error_schedule": "Geçerli bir zamanlama seçin.",
+  "form.error_invalid_option": "İşin ayarlarından birinin değeri geçersiz.",
   "logs.level": "Seviye",
   "level.INFO": "Bilgi",
   "level.WARNING": "Uyarı",

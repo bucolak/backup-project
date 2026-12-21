@@ -177,6 +177,8 @@
   "form.error_time": "Select a time.",
   "form.error_days": "Select at least one day.",
   "form.error_minutes": "Minutes must be a positive whole number.",
+  "form.error_schedule": "Select a valid schedule.",
+  "form.error_invalid_option": "One of the job settings has an invalid value.",
   "logs.level": "Level",
   "level.INFO": "Info",
   "level.WARNING": "Warning",

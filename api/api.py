@@ -1195,13 +1195,67 @@ def path_overlaps(a, b):
     return x == y or x.startswith(y + sep) or y.startswith(x + sep)
 
 
+JOB_TIME = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")   # "02:00"
+JOB_OPTIONS = {"mode": ("copy", "move"), "compression": ("none", "zip"), "backup_type": ("full", "incremental")}
+INTERVAL_MAX = 525600   # en fazla bir yıl (dakika)
+
+
+def text_field(value):
+    return isinstance(value, str) and 0 < len(value.strip()) <= 1000 and "\0" not in value
+
+
+def check_job_fields(job):
+    # İşin alanları (panel formu da aynılarına bakar; istek elle de gönderilebilir). Hatalı iş veritabanına girmez:
+    # girerse servis onu çalıştıramaz ve sunucunun arka plan kontrolleri bozulur. Hata kodu panelde form.error_<...>
+    if not isinstance(job, dict) or not isinstance(job.get("machine_id"), str):
+        raise HTTPException(400, "job_machine")
+    if not text_field(job.get("source")):
+        raise HTTPException(400, "job_source")
+    if not isinstance(job.get("target_type"), str) or job["target_type"] not in TARGET_TYPES:
+        raise HTTPException(400, "job_target_type")
+    if not text_field(job.get("target")):
+        raise HTTPException(400, "job_target")
+    schedule = job.get("schedule")
+    kind = schedule.get("type") if isinstance(schedule, dict) else None
+    if kind not in ("daily", "weekly", "interval"):
+        raise HTTPException(400, "job_schedule")
+    if kind == "interval":
+        minutes = schedule.get("minutes")
+        if not isinstance(minutes, int) or isinstance(minutes, bool) or not 1 <= minutes <= INTERVAL_MAX:
+            raise HTTPException(400, "job_minutes")
+    elif not isinstance(schedule.get("time"), str) or not JOB_TIME.match(schedule["time"]):
+        raise HTTPException(400, "job_time")
+    if kind == "weekly":
+        days = schedule.get("days")
+        if (not isinstance(days, list) or not days or len(set(days)) != len(days)
+                or not all(isinstance(d, str) and d in DAYS for d in days)):
+            raise HTTPException(400, "job_days")
+    for name, allowed in JOB_OPTIONS.items():
+        if job.get(name, allowed[0]) not in allowed:
+            raise HTTPException(400, "job_invalid_option")
+    # Yerel hedef: kaynakla aynı klasör ya da kaynağın içi olamaz (yedekler tekrar tekrar yedeklenir)
+    if TARGET_TYPES[job["target_type"]].get("local_path"):
+        if same_path(job["source"], job["target"]):
+            raise HTTPException(400, "job_same_folder")
+        if inside(job["target"], job["source"]):
+            raise HTTPException(400, "job_target_inside")
+
+
+def inside(child, parent):
+    # child, parent klasörünün içinde mi (same_path / path_overlaps ile aynı kurallar)
+    def clean(p):
+        p = (p or "").strip().rstrip("\\/")
+        return (p.replace("/", "\\").lower(), "\\") if re.match(r"^[A-Za-z]:", p) else (p, "/")
+    (c, sep), (q, _) = clean(child), clean(parent)
+    return c.startswith(q + sep)
+
+
 def check_job_body(db, job, account_id, job_id=None):
-    # Panelden gelen iş: makinesi bu hesabın olmalı, hedef türü yazılmış olmalı, aynı makinede aynı kaynak ve hedefle
-    # başka iş olmamalı (servis işleri kaynak + hedefle tanır; ikisi birbirine karışır). job_id: düzenlenen iş
+    # Panelden gelen iş: önce alanları (check_job_fields), sonra makinesi bu hesabın olmalı, aynı makinede aynı kaynak
+    # ve hedefle başka iş olmamalı (servis işleri kaynak + hedefle tanır; ikisi birbirine karışır). job_id: düzenlenen iş
+    check_job_fields(job)
     if db.scalar(select(Machine.id).where(Machine.id == job.get("machine_id"), Machine.account_id == account_id)) is None:
         raise HTTPException(400, "job_machine_not_in_account")
-    if not job.get("target_type"):
-        raise HTTPException(400, "job_target_type_missing")
     for other in db.scalars(select(Job).where(Job.machine_id == job["machine_id"], Job.target_type == job["target_type"])):
         if other.id != job_id and same_path(other.source, job.get("source")) and same_path(other.target, job.get("target")):
             raise HTTPException(409, "job_duplicate")
@@ -2385,6 +2439,14 @@ def check_status(db, machine_id, status):
 
 def last_due_time(schedule, last_run, now):
     # İşin en son ne zaman çalışması gerekiyordu (servisin zamanlama kuralıyla aynı). Bilinemiyorsa None.
+    # Zamanlama bozuksa (API kontrolünden önce elle girilmiş iş) None: o iş atlanır, diğer işler ve makineler etkilenmez
+    try:
+        return due_time(schedule, last_run, now)
+    except (AttributeError, TypeError, ValueError, KeyError):
+        return None
+
+
+def due_time(schedule, last_run, now):
     if schedule.get("type") == "interval":
         if last_run is None:
             return None   # iş hiç çalışmamış: ne zaman çalışacağı bilinmiyor
@@ -2432,25 +2494,33 @@ def check_offline():
         machines = db.execute(select(Machine, MachineStatus).join(MachineStatus, MachineStatus.machine_id == Machine.id)
                               .where(Machine.account_id.is_not(None), Machine.removal_requested_at.is_(None))).all()
         for machine, status in machines:
-            stopped = db.get(Problem, (machine.id, "stopped", 0))
-            if stopped is not None:
-                check_missed(db, machine, status, stopped, now)   # "ulaşılamıyor" açılmaz; kaçan yedekler işaretlenir
-                continue
-            last_seen = datetime.fromisoformat(status.updated_at)
-            last_runs = {job.get("id"): job.get("last_run") for job in (status.status or {}).get("jobs", [])}
-            missed = []
-            for job in db.scalars(select(Job).where(Job.machine_id == machine.id)).all():
-                last_run = last_runs.get(job.id)
-                due = last_due_time(job.schedule, datetime.fromisoformat(last_run) if last_run else None, now)
-                if due is not None and last_seen < due and now - due >= OFFLINE_AFTER:
-                    missed.append((due, job.source, job.target))
-            if missed:
-                due, source, target = min(missed)   # zamanı ilk geçen iş
-                open_problem(db, machine.account_id, machine.id, machine.name, "offline", 0, "", [
-                    ("mail.row.source", source, True), ("mail.row.target", target, True),
-                    ("mail.row.due", {"date": due}, False),
-                    ("mail.row.last_seen", {"date": last_seen}, False)],
-                    {"due": due.isoformat(timespec="minutes"), "last_seen": last_seen.isoformat(timespec="minutes")})
+            try:
+                check_machine_offline(db, machine, status, now)
+            except Exception:
+                # Bir makinedeki beklenmedik hata diğer makinelerin (ve hesapların) kontrolünü durdurmasın
+                log.exception("The unreachable-machine check failed for machine %s", machine.id)
+
+
+def check_machine_offline(db, machine, status, now):
+    stopped = db.get(Problem, (machine.id, "stopped", 0))
+    if stopped is not None:
+        check_missed(db, machine, status, stopped, now)   # "ulaşılamıyor" açılmaz; kaçan yedekler işaretlenir
+        return
+    last_seen = datetime.fromisoformat(status.updated_at)
+    last_runs = {job.get("id"): job.get("last_run") for job in (status.status or {}).get("jobs", [])}
+    missed = []
+    for job in db.scalars(select(Job).where(Job.machine_id == machine.id)).all():
+        last_run = last_runs.get(job.id)
+        due = last_due_time(job.schedule, datetime.fromisoformat(last_run) if last_run else None, now)
+        if due is not None and last_seen < due and now - due >= OFFLINE_AFTER:
+            missed.append((due, job.source, job.target))
+    if missed:
+        due, source, target = min(missed)   # zamanı ilk geçen iş
+        open_problem(db, machine.account_id, machine.id, machine.name, "offline", 0, "", [
+            ("mail.row.source", source, True), ("mail.row.target", target, True),
+            ("mail.row.due", {"date": due}, False),
+            ("mail.row.last_seen", {"date": last_seen}, False)],
+            {"due": due.isoformat(timespec="minutes"), "last_seen": last_seen.isoformat(timespec="minutes")})
 
 
 # Kaldırılan makineler 45 gün sonra otomatik silinir (cleanup_removed). Panel bu tarihi silme onayında gösterir.
