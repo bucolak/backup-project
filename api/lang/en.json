@@ -151,7 +151,7 @@
   "form.compression": "Compression",
   "form.compression_about": "About compression",
   "form.compression_tip": "No zip: files are transferred as they are.\nZipped: every file that is not a zip is zipped on its own (a.txt → a.txt.zip); .zip files are transferred as they are.",
-  "form.keep_move": "Move jobs keep all backups: the backup is the only copy of the files.",
+  "form.keep_move": "Move jobs keep every backup: the moved files exist only in the backup, so old backups are never deleted.",
   "form.move_unavailable": "Move is not available: another job on this machine uses this source folder (or a folder inside or around it), and Move deletes the files from the source.",
   "form.keep_count": "Number of backups to keep",
   "form.keep_tip": "All: every backup is kept.\nLast: only the latest backups are kept; older ones are removed from the target. Before a backup is removed, files that the kept backups still need are moved to the next backup, so the kept backups stay complete.\nA file deleted from the source can be restored only while a kept backup still has it.",

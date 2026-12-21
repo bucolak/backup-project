@@ -178,7 +178,7 @@
   "form.compression": "Sıkıştırma",
   "form.compression_about": "Sıkıştırma hakkında",
   "form.compression_tip": "Zipsiz: dosyalar olduğu gibi aktarılır.\nZip'li: zip olmayan her dosya ayrı ayrı ziplenir (a.txt → a.txt.zip); .zip dosyalar olduğu gibi aktarılır.",
-  "form.keep_move": "Taşı işlerinde bütün yedekler saklanır: dosyaların tek kopyası yedekte.",
+  "form.keep_move": "Taşı işlerinde bütün yedekler saklanır: taşınan dosyalar sadece yedekte durduğu için eski yedekler hiç silinmez.",
   "form.move_unavailable": "Taşı kullanılamaz: bu makinede başka bir iş bu kaynak klasörünü (ya da içindeki veya dışındaki bir klasörü) kullanıyor; Taşı ise dosyaları kaynaktan siler.",
   "form.keep_count": "Saklanacak yedek sayısı",
   "form.keep_tip": "Hepsi: bütün yedekler saklanır.\nSon: sadece en son yedekler saklanır, eskiler hedeften silinir. Bir yedek silinmeden önce, kalan yedeklerin hâlâ ihtiyaç duyduğu dosyalar bir sonraki yedeğe taşınır; böylece kalan yedekler eksiksiz kalır.\nKaynaktan silinen bir dosya, saklanan bir yedekte durduğu sürece geri alınabilir.",
