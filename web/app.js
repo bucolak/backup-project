@@ -1635,8 +1635,10 @@ function updateRestoreCount() {
   $("restore-download").disabled = !n;
   if (!n) showPicked(false);
   else if (!$("restore-picked").hidden) renderPicked();
-  // Dosyalar makineden gelir: seçilenlerin makinelerinden biri kapalıysa istek bekler
-  const ids = n ? list.map((p) => p.job.machine_id) : R.machine ? [R.machine] : [];
+  // Yerel disk / ağ klasörü yedekleri makineden gelir: makine kapalıysa istek bekler (bulut yedekleri sunucudan iner)
+  const viaMachine = (job) => !targetInfo(job.target_type).cloud_account;
+  const ids = n ? list.filter((p) => viaMachine(p.job)).map((p) => p.job.machine_id)
+    : R.job && viaMachine(R.job) ? [R.machine] : [];
   $("restore-offline").hidden = ids.every((id) => machineState(id).online);
   $("restore-foot").hidden = !n && !$("restore-jobs").querySelector(".rfile");
 }
@@ -1719,9 +1721,46 @@ $("restore-jobs").addEventListener("change", (e) => {
   else picks.delete(key);
   updateRestoreCount();
 });
+// Bulut hedefli (Drive, pCloud ...) dosyalar makineye sorulmadan sunucudan iner: hepsi tek seferde (tek dosya
+// kendi adıyla, birden fazlası tek zip). Yerel disk / ağ klasörü hedeflerine sadece makine ulaşır: onlar tek tek.
+function downloadDirect(list, run) {
+  list.forEach(([key]) => setPickState(key, t("restore.preparing"), false));
+  const items = list.map(([, p]) => Object.assign(p.job.archive ? { archive_id: p.job.archive } : { job_id: p.job.id },
+    { copy: p.path, path: p.name }));
+  const kind = typeLabel(list[0][1].job.target_type);
+  fetch(API_URL + "/restore/direct", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ items }) })
+    .then((response) => response.json().catch(() => ({})).then((data) => {
+      if (response.ok) return data;
+      const code = typeof data.detail === "string" ? data.detail : "";
+      const key = { cloud_account_missing: "target.cloud_account_missing", cloud_token_invalid: "target.cloud_token_invalid",
+        cloud_unreachable: "restore.cloud_unreachable", cloud_file_missing: "restore.cloud_file_missing" }[code];
+      throw new Error(key ? t(key, { kind }) : t("error.http", { status: response.status }));
+    }))
+    .then((r) => {
+      if (run !== pickRun) return;
+      // Tarayıcının normal indirmesi: dosya (ya da zip) İndirilenler klasörüne iner, ilerlemesi tarayıcıda görünür
+      const a = document.createElement("a");
+      a.href = API_URL + "/restore/direct/" + encodeURIComponent(r.id) + "?lang=" + encodeURIComponent(LANGUAGE || "");
+      a.download = "";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      list.forEach(([key]) => setPickState(key, t("restore.download_started"), false));
+    })
+    .catch((error) => {
+      if (run !== pickRun) return;
+      list.forEach(([key]) => setPickState(key, t("restore.failed", { error: error.message }), true));
+    });
+}
+
 $("restore-download").addEventListener("click", () => {
   const run = pickRun;
-  picks.forEach((p, key) => downloadOne(key, p, run));
+  const direct = [];
+  picks.forEach((p, key) => {
+    if (targetInfo(p.job.target_type).cloud_account) direct.push([key, p]);
+    else downloadOne(key, p, run);
+  });
+  if (direct.length) downloadDirect(direct, run);
 });
 
 function showApiError(message) {

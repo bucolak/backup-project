@@ -79,3 +79,10 @@ def machine_token(row):
         with _access_lock:
             _access[row.id] = (access, time.time() + access["expires_in"])
     return dict(access, kind=row.kind)
+
+
+def open_file(row, target, rel):
+    """Geri yükle: dosyayı makineye sormadan buluttan akış halinde açar (türün open_file'ı). Geçici anahtar
+    machine_token gibi hafızadan gelir."""
+    access = machine_token(row)
+    return kind_module(row.kind).open_file(access, target, rel)

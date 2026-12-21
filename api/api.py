@@ -1951,6 +1951,211 @@ def restore_download(request_id: int, account_id: int = Depends(require_login)):
     return FileResponse(path, filename=name, background=BackgroundTask(os.remove, path))
 
 
+# ---- Buluttan doğrudan indirme (Drive, pCloud ...: targets.json'da cloud_account olan türler) ----
+# Makineye sorulmaz: sunucu dosyayı şirketin bulut hesabından alır ve okurken tarayıcıya gönderir (beklemeden,
+# makine kapalıyken de). Tek dosya kendi adıyla iner; birden fazla dosya tek zip: restore-2026-12-21_21-38.zip,
+# içinde her yedek tarihi bir klasör ("2026-12-05 02-00/Muhasebe/Rapor.docx": aynı dosyanın iki sürümü çakışmaz).
+# Sıkıştırılmış işlerin kopyaları (hedefte .zip) açılır: dosyanın kendisi iner.
+# Akış: panel POST /restore/direct ile dosyaları bildirir (sahiplik, yol ve bulut hesabı burada kontrol edilir),
+# tek kullanımlık bir numara alır, tarayıcı GET /restore/direct/{numara} ile indirir.
+DIRECT_TTL = 600   # numara 10 dakika geçerli
+DIRECT_MAX = 5000   # bir indirmede en fazla kaç dosya
+direct_tickets = {}   # numara -> {"account_id", "items", "expires"} (API tek süreç çalışır: hafıza yeterli)
+direct_lock = threading.Lock()
+
+
+def direct_item(db, item, account_id):
+    """Panelden gelen bir dosya {job_id | archive_id, copy, path} -> indirilecek dosyanın bilgileri.
+    copy: hedefteki kopya ("2026-12-05_02-00-00/Muhasebe/Rapor.docx[.zip]"); path: kaynağa göre yol."""
+    copy, path = item.get("copy"), item.get("path")
+    if not restore_path_ok(copy) or not isinstance(path, str):
+        raise HTTPException(400, "restore_path_invalid")
+    folder = copy.split("/")[0]
+    if copy not in (folder + "/" + path, folder + "/" + path + ".zip"):
+        raise HTTPException(400, "restore_path_invalid")
+    if item.get("archive_id") is not None:
+        owner = own_archive(db, item.get("archive_id"), account_id)
+    else:
+        owner = own_job(db, item.get("job_id"), account_id)
+    if owner.target_type not in cloud.cloud_kinds():
+        raise HTTPException(400, "restore_not_cloud")
+    return {"kind": owner.target_type, "target": owner.target, "machine_id": owner.machine_id, "copy": copy,
+            "path": path, "folder": folder, "zipped": copy.endswith(".zip") and copy != folder + "/" + path}
+
+
+@app.post("/restore/direct")
+def restore_direct(body: dict = Body(), account_id: int = Depends(require_login)):
+    # Panel (Geri yükle): bulut hedefli dosyaları doğrudan indirme. Body: {"items": [{job_id | archive_id, copy, path}]}
+    # 404 cloud_account_missing / 409 cloud_token_invalid / 502 cloud_unreachable: bulut hesabı kullanılamıyor;
+    # 404 cloud_file_missing: (tek dosyada) dosya bulutta yok
+    items = body.get("items")
+    if not isinstance(items, list) or not items or len(items) > DIRECT_MAX or not all(isinstance(i, dict) for i in items):
+        raise HTTPException(400, "restore_items_invalid")
+    with Session() as db:
+        files = [direct_item(db, item, account_id) for item in items]
+        accounts = {kind: db.scalar(select(CloudAccount).where(CloudAccount.account_id == account_id, CloudAccount.kind == kind))
+                    for kind in {f["kind"] for f in files}}
+    for kind, row in accounts.items():
+        if row is None:
+            raise HTTPException(404, "cloud_account_missing")
+    # Bulut hesabı çalışıyor mu (geçici anahtar alınır); tek dosyada dosyanın bulutta olduğu da şimdi anlaşılır
+    try:
+        for row in accounts.values():
+            cloud.machine_token(row)
+        if len(files) == 1:
+            cloud.open_file(accounts[files[0]["kind"]], files[0]["target"], files[0]["copy"]).close()
+    except cloud.CloudError as error:
+        raise HTTPException(*{"cloud.token_invalid": (409, "cloud_token_invalid"),
+                               "cloud.not_found": (404, "cloud_file_missing")}.get(error.code, (502, "cloud_unreachable")))
+    ticket = secrets.token_urlsafe(24)
+    with direct_lock:
+        now = time.time()
+        for key in [k for k, v in direct_tickets.items() if v["expires"] < now]:
+            del direct_tickets[key]
+        direct_tickets[ticket] = {"account_id": account_id, "items": files, "expires": now + DIRECT_TTL}
+    return {"id": ticket}
+
+
+def attachment(name):
+    # İndirilen dosyanın adı (Türkçe harfler de: filename* UTF-8; eski tarayıcılar için ASCII karşılığı)
+    from urllib.parse import quote
+    plain = "".join(c if 32 <= ord(c) < 127 and c not in '"\\' else "_" for c in name)
+    return 'attachment; filename="%s"; filename*=UTF-8\'\'%s' % (plain, quote(name, safe=""))
+
+
+def cloud_chunks(response, zipped):
+    """Buluttan gelen dosyanın parçaları. zipped: servisin tek dosyalık zip'i (sıkıştırılmış işler): okurken açılır,
+    dosyanın kendisi verilir (zip baştan sona okunur, bekletmeden)."""
+    try:
+        if not zipped:
+            yield from response.iter_content(1024 * 1024)
+            return
+        import struct
+        import zlib
+        buffer = b""
+        chunks = response.iter_content(1024 * 1024)
+        while len(buffer) < 30:
+            buffer += next(chunks)
+        signature, _, flags, method = struct.unpack("<IHHH", buffer[:10])
+        name_len, extra_len = struct.unpack("<HH", buffer[26:30])
+        # Servis tek dosyayı her zaman sıkıştırarak (deflate) zipler; deflate verisi kendi sonunu bilir
+        if signature != 0x04034B50 or method != 8 or flags & 1:
+            raise ValueError("unsupported zip")
+        start = 30 + name_len + extra_len
+        while len(buffer) < start:
+            buffer += next(chunks)
+        data = buffer[start:]
+        inflate = zlib.decompressobj(-15)
+        while True:
+            if data:
+                out = inflate.decompress(data)
+                if out:
+                    yield out
+                if inflate.eof:
+                    return
+            data = next(chunks)
+    except StopIteration:
+        raise ValueError("zip ended early")
+    finally:
+        response.close()
+
+
+def unique_name(name, used):
+    # Zip'te aynı ad iki kez olmasın (farklı işlerden aynı tarih ve yol): "a (2).txt"
+    if name not in used:
+        used.add(name)
+        return name
+    base, dot, ext = name.rpartition(".")
+    if not dot or "/" in ext:
+        base, ext = name, ""
+    n = 2
+    while True:
+        candidate = "%s (%d)%s" % (base, n, ("." + ext) if ext else "")
+        if candidate not in used:
+            used.add(candidate)
+            return candidate
+        n += 1
+
+
+class ZipSink:
+    # Zip'in yazıldığı yer: yazılanlar biriktirilir, tarayıcıya parça parça gönderilir (zip diske yazılmaz)
+    def __init__(self):
+        self.parts = []
+
+    def write(self, data):
+        self.parts.append(bytes(data))
+        return len(data)
+
+    def flush(self):
+        pass
+
+    def take(self):
+        data, self.parts = b"".join(self.parts), []
+        return data
+
+
+def zip_stream(items, accounts, errors_title):
+    """Dosyaları buluttan okuyup zip olarak verir. Bir dosya alınamazsa zip yarıda kalmaz: kalanlar devam eder,
+    alınamayanlar sona restore-errors.txt olarak yazılır."""
+    from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
+    sink, used, failed = ZipSink(), set(), []
+    with ZipFile(sink, "w", ZIP_DEFLATED, compresslevel=1) as zf:
+        for item in items:
+            when = datetime.strptime(item["folder"], "%Y-%m-%d_%H-%M-%S")
+            name = unique_name(when.strftime("%Y-%m-%d %H-%M") + "/" + item["path"], used)
+            try:
+                response = cloud.open_file(accounts[item["kind"]], item["target"], item["copy"])
+                info = ZipInfo(name, date_time=when.timetuple()[:6])
+                info.compress_type = ZIP_DEFLATED
+                with zf.open(info, "w", force_zip64=True) as dst:
+                    for chunk in cloud_chunks(response, item["zipped"]):
+                        dst.write(chunk)
+                        if sink.parts:
+                            yield sink.take()
+            except Exception as error:   # buluta ulaşılamadı, dosya yok ...: bu dosya atlanır
+                log.warning("direct restore: %s failed: %s", item["copy"], error)
+                failed.append(item["path"] + "  (" + item["folder"] + ")")
+            if sink.parts:
+                yield sink.take()
+        if failed:
+            zf.writestr(unique_name("restore-errors.txt", used), errors_title + "\n\n" + "\n".join(failed) + "\n")
+    yield sink.take()   # zip'in son kısmı (içindekiler listesi): hiçbir zaman boş değil
+
+
+@app.get("/restore/direct/{ticket}")
+def restore_direct_download(ticket: str, lang: Optional[str] = None, account_id: int = Depends(require_login)):
+    # Tarayıcı: POST /restore/direct'in verdiği numarayla indirir (bir kez). Dosya okundukça gönderilir.
+    from fastapi.responses import StreamingResponse
+    with direct_lock:
+        entry = direct_tickets.pop(ticket, None)
+    if entry is None or entry["account_id"] != account_id or entry["expires"] < time.time():
+        raise HTTPException(404, "restore_link_expired")
+    items = entry["items"]
+    with Session() as db, db.begin():
+        accounts = {kind: db.scalar(select(CloudAccount).where(CloudAccount.account_id == account_id, CloudAccount.kind == kind))
+                    for kind in {i["kind"] for i in items}}
+        for item in items:
+            add_event(db, account_id, item["machine_id"], "restore", params={"path": item["copy"]})
+    # nginx beklemeden geçirsin (X-Accel-Buffering): dosya sunucuda birikmeden tarayıcıya gider
+    headers = {"X-Accel-Buffering": "no", "Cache-Control": "no-store"}
+    if len(items) == 1:
+        item = items[0]
+        try:
+            response = cloud.open_file(accounts[item["kind"]], item["target"], item["copy"])
+        except cloud.CloudError as error:
+            raise HTTPException(404 if error.code == "cloud.not_found" else 502, "cloud_file_missing"
+                                if error.code == "cloud.not_found" else "cloud_unreachable")
+        length = response.headers.get("Content-Length")
+        if length and not item["zipped"] and "Content-Encoding" not in response.headers:
+            headers["Content-Length"] = length   # tarayıcı ilerlemeyi ve kalan süreyi gösterebilsin
+        headers["Content-Disposition"] = attachment(item["path"].split("/")[-1])
+        return StreamingResponse(cloud_chunks(response, item["zipped"]), media_type="application/octet-stream",
+                                 headers=headers)
+    title = texts(lang).get("restore.direct_errors_file", "")
+    headers["Content-Disposition"] = attachment("restore-" + datetime.now().strftime("%Y-%m-%d_%H-%M") + ".zip")
+    return StreamingResponse(zip_stream(items, accounts, title), media_type="application/zip", headers=headers)
+
+
 # Servis
 def own_request(request_id, machine_id):
     # Servis sadece kendi makinesine ait isteğe cevap verebilir

@@ -34,3 +34,45 @@ def access(token):
         raise CloudError("cloud.token_invalid", error=response.text[:200])
     data = response.json()
     return {"access_token": data["access_token"], "expires_in": int(data.get("expires_in", 3600))}
+
+
+DRIVE_FILES = "https://www.googleapis.com/drive/v3/files"
+FOLDER_MIME = "application/vnd.google-apps.folder"
+
+
+def open_file(access, target, rel):
+    """Dosyayı Drive'dan akış halinde açar. Yol, servisin yaptığı gibi klasör klasör bulunur: hedefin ilk klasörü
+    Drive'ın kökünde, kalanı onun altında."""
+    headers = {"Authorization": "Bearer " + access["access_token"]}
+    names = [p for p in target.replace("\\", "/").split("/") if p] + rel.split("/")
+
+    def find(name, parent, folder):
+        escaped = name.replace("\\", "\\\\").replace("'", "\\'")
+        query = f"name = '{escaped}' and '{parent}' in parents and trashed = false"
+        if folder:
+            query += f" and mimeType = '{FOLDER_MIME}'"
+        try:
+            response = requests.get(DRIVE_FILES, params={"q": query, "fields": "files(id)"}, headers=headers,
+                                    timeout=TIMEOUT)
+        except requests.RequestException as error:
+            raise CloudError("cloud.unreachable", error=str(error))
+        if response.status_code == 401:
+            raise CloudError("cloud.token_invalid", error=response.text[:200])
+        if response.status_code != 200:
+            raise CloudError("cloud.unreachable", error=response.text[:200])
+        files = response.json().get("files", [])
+        if not files:
+            raise CloudError("cloud.not_found", path=rel)
+        return files[0]["id"]
+
+    parent = "root"
+    for name in names[:-1]:
+        parent = find(name, parent, True)
+    file_id = find(names[-1], parent, False)
+    try:
+        response = requests.get(DRIVE_FILES + "/" + file_id, params={"alt": "media"}, headers=headers, stream=True,
+                                timeout=(TIMEOUT, 120))
+        response.raise_for_status()
+    except requests.RequestException as error:
+        raise CloudError("cloud.unreachable", error=str(error))
+    return response

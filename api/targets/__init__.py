@@ -7,4 +7,7 @@ ana kod hiçbir türü tanımaz. Her dosyada iki fonksiyon olur:
   e-postasını (bilinmiyorsa None) döndürür; çalışmıyorsa CloudError verir.
 - access(token): servise ne verilecek (sözlük). "expires_in" (saniye) varsa geçici bir anahtardır: sunucu
   süresi dolana kadar hafızasında tutar, her istekte buluta gitmez.
+- open_file(access, target, rel): Geri yükle'de dosyayı makineye sormadan doğrudan buluttan indirmek için. access:
+  access()'in verdiği; target: işin hedefi ("backup-project/linux-vm"); rel: hedefteki yol ("2026-12-07_02-00-00/a.txt").
+  Akış halinde açılmış cevabı (requests, stream=True) döndürür; dosya yoksa CloudError("cloud.not_found").
 """
