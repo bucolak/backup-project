@@ -8,6 +8,8 @@
 <link rel="stylesheet" href="/assets/style.css">
 </head>
 <body>
+<!-- Sunucudaki panel güncellenince (açık sekmede eski sürüm kalmasın) -->
+<div class="update-bar" id="update-bar" role="status" hidden><span data-t="app.update_text"></span><button class="btn primary" type="button" id="update-reload" data-t="app.update_reload"></button></div>
 <form class="box login" id="login-view" hidden>
   <div class="login-brand"><span class="logo" aria-hidden="true">B<i>.</i></span><span data-t="app.name"></span></div>
   <div>
@@ -378,6 +380,7 @@
     </div>
     <div class="box restore-foot" id="restore-foot" hidden>
       <div class="rpicked" id="restore-picked" hidden></div>
+      <p class="rstatus" id="restore-status" role="status" aria-live="polite" hidden></p>
       <div class="rfoot-row">
         <button class="link-btn" type="button" id="restore-count" aria-expanded="false" aria-controls="restore-picked"></button>
         <button class="link-btn" type="button" id="restore-clear" data-t="restore.clear" hidden></button>

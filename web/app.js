@@ -1291,6 +1291,7 @@ const pickKey = (jobId, path) => jobId + "|" + path;
 function clearPicks() {
   picks.clear();
   pickRun++;
+  resetDownload();
   $("restore-jobs").querySelectorAll(".rfile input").forEach((box) => {
     box.checked = false;
     const state = box.closest(".rfile").querySelector(".rstate");
@@ -1652,14 +1653,14 @@ function updateRestoreCount() {
   $("restore-count").textContent = countText("restore.selected", n) + (jobCount > 1 ? " · " + t("restore.jobs_n", { n: jobCount }) : "");
   $("restore-count").disabled = !n;
   $("restore-clear").hidden = !n;
-  $("restore-download").disabled = !n;
+  $("restore-download").disabled = !n || downloading;
   if (!n) showPicked(false);
   else if (!$("restore-picked").hidden) renderPicked();
   // Yerel disk / ağ klasörü yedekleri makineden gelir: makine kapalıysa istek bekler (bulut yedekleri sunucudan iner)
   const viaMachine = (job) => !targetInfo(job.target_type).cloud_account;
   const ids = n ? list.filter((p) => viaMachine(p.job)).map((p) => p.job.machine_id)
     : R.job && viaMachine(R.job) ? [R.machine] : [];
-  $("restore-offline").hidden = ids.every((id) => machineState(id).online);
+  $("restore-offline").hidden = ids.every((id) => machineState(id).online) || !$("restore-status").hidden;
   $("restore-foot").hidden = !n && !$("restore-jobs").querySelector(".rfile");
 }
 
@@ -1705,27 +1706,6 @@ function setPickState(key, text, err) {
   });
 }
 
-function downloadOne(key, p, run) {
-  setPickState(key, t("restore.preparing"), false);
-  postJson("/restore/file", p.job.archive ? { archive_id: p.job.archive, path: p.path } : { job_id: p.job.id, path: p.path })
-    .then((r) => waitRequest(r.id, () => run === pickRun))
-    .then((r) => {
-      if (r.status === "error") throw new Error(errorText(r.error));
-      // Tarayıcının normal indirmesi: dosya İndirilenler klasörüne iner
-      const a = document.createElement("a");
-      a.href = API_URL + "/restore/download/" + r.id;
-      a.download = "";
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setPickState(key, t("restore.downloaded"), false);
-    })
-    .catch((error) => {
-      if (error.message === "cancelled") return;
-      setPickState(key, t("restore.failed", { error: error.message }), true);
-    });
-}
-
 $("restore-jobs").addEventListener("click", (e) => {
   const toggle = e.target.closest(".rf-toggle");
   if (!toggle) return;
@@ -1741,46 +1721,148 @@ $("restore-jobs").addEventListener("change", (e) => {
   else picks.delete(key);
   updateRestoreCount();
 });
-// Bulut hedefli (Drive, pCloud ...) dosyalar makineye sorulmadan sunucudan iner: hepsi tek seferde (tek dosya
-// kendi adıyla, birden fazlası tek zip). Yerel disk / ağ klasörü hedeflerine sadece makine ulaşır: onlar tek tek.
-function downloadDirect(list, run) {
-  list.forEach(([key]) => setPickState(key, t("restore.preparing"), false));
-  const items = list.map(([, p]) => Object.assign(p.job.archive ? { archive_id: p.job.archive } : { job_id: p.job.id },
-    { copy: p.path, path: p.name }));
-  const kind = typeLabel(list[0][1].job.target_type);
-  fetch(API_URL + "/restore/direct", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ items }) })
+// ---- İndirme ----
+// Bulut hedefli (Drive, pCloud ...) dosyalar makineye sorulmadan sunucudan iner. Yerel disk / ağ klasörü hedeflerine
+// sadece makine ulaşır: servis dosyaları tek tek sunucuya gönderir, hepsi gelince tek seferde iner. İki yolda da tek
+// dosya kendi adıyla, birden fazlası tek zip (restore-<tarih>.zip). Basınca buton "Hazırlanıyor…" olur, alttaki
+// durum satırı ne olduğunu yazar (makineden kaç dosya geldi, makine kapalı, indirme başladı, hata).
+const dl = { cloud: null, machine: null };   // { phase: "working" | "started" | "error", ... }
+let downloading = false;
+
+function renderDownloadStatus() {
+  const lines = [];
+  let working = false, failed = false, partial = false;
+  const c = dl.cloud, m = dl.machine;
+  if (c) {
+    if (c.phase === "working") { working = true; lines.push(t("restore.status_starting")); }
+    else if (c.phase === "started") lines.push(t("restore.status_started"));
+    else { failed = true; lines.push(t("restore.status_failed", { error: c.error })); }
+  }
+  if (m) {
+    if (m.phase === "working") {
+      working = true;
+      lines.push(t("restore.status_machine", { done: m.done, n: m.n })
+        + (m.machines.some((id) => !machineState(id).online) ? " " + t("restore.status_machine_offline") : ""));
+    } else if (m.phase === "started") {
+      lines.push(t("restore.status_started") + (m.failed ? " " + countText("restore.status_some_failed", m.failed) : ""));
+      partial = m.failed > 0;   // indirme başladı ama bazı dosyalar yok: uyarı rengi
+    } else { failed = true; lines.push(m.error ? t("restore.status_failed", { error: m.error }) : t("restore.status_all_failed")); }
+  }
+  const status = $("restore-status");
+  status.hidden = !lines.length;
+  status.className = "rstatus" + (working ? " working" : failed ? " err" : partial ? " warn" : " ok");
+  if (lines.length) $("restore-offline").hidden = true;   // durum satırı zaten yazıyor
+  status.innerHTML = lines.map((line) => `<span>${esc(line)}</span>`).join("");
+  downloading = working;
+  const button = $("restore-download");
+  button.classList.toggle("busy", working);
+  button.textContent = t(working ? "restore.btn_preparing" : "restore.download");
+  button.disabled = working || !picks.size;
+}
+
+function resetDownload() {
+  dl.cloud = dl.machine = null;
+  renderDownloadStatus();
+}
+
+// Tarayıcının normal indirmesi: dosya (ya da zip) İndirilenler klasörüne iner, ilerlemesi tarayıcıda görünür
+function browserDownload(url) {
+  const a = document.createElement("a");
+  a.href = API_URL + url + "?lang=" + encodeURIComponent(LANGUAGE || "");
+  a.download = "";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
+// POST ve hata kodunu yazıya çevir (API'nin detail kodu dil dosyasında varsa)
+function postDownload(url, body, kind) {
+  return fetch(API_URL + url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
     .then((response) => response.json().catch(() => ({})).then((data) => {
       if (response.ok) return data;
       const code = typeof data.detail === "string" ? data.detail : "";
       const key = { cloud_account_missing: "target.cloud_account_missing", cloud_token_invalid: "target.cloud_token_invalid",
-        cloud_unreachable: "restore.cloud_unreachable", cloud_file_missing: "restore.cloud_file_missing" }[code];
+        cloud_unreachable: "restore.cloud_unreachable", cloud_file_missing: "restore.cloud_file_missing",
+        restore_file_gone: "restore.file_gone" }[code];
       throw new Error(key ? t(key, { kind }) : t("error.http", { status: response.status }));
-    }))
+    }));
+}
+
+function downloadDirect(list, run) {
+  dl.cloud = { phase: "working" };
+  renderDownloadStatus();
+  list.forEach(([key]) => setPickState(key, t("restore.preparing"), false));
+  const items = list.map(([, p]) => Object.assign(p.job.archive ? { archive_id: p.job.archive } : { job_id: p.job.id },
+    { copy: p.path, path: p.name }));
+  return postDownload("/restore/direct", { items }, typeLabel(list[0][1].job.target_type))
     .then((r) => {
       if (run !== pickRun) return;
-      // Tarayıcının normal indirmesi: dosya (ya da zip) İndirilenler klasörüne iner, ilerlemesi tarayıcıda görünür
-      const a = document.createElement("a");
-      a.href = API_URL + "/restore/direct/" + encodeURIComponent(r.id) + "?lang=" + encodeURIComponent(LANGUAGE || "");
-      a.download = "";
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
+      browserDownload("/restore/direct/" + encodeURIComponent(r.id));
       list.forEach(([key]) => setPickState(key, t("restore.download_started"), false));
+      dl.cloud = { phase: "started" };
+      renderDownloadStatus();
     })
     .catch((error) => {
       if (run !== pickRun) return;
       list.forEach(([key]) => setPickState(key, t("restore.failed", { error: error.message }), true));
+      dl.cloud = { phase: "error", error: error.message };
+      renderDownloadStatus();
+    });
+}
+
+function downloadViaMachine(list, run) {
+  const m = dl.machine = { phase: "working", n: list.length, done: 0, failed: 0,
+    machines: [...new Set(list.map(([, p]) => p.job.machine_id))] };
+  renderDownloadStatus();
+  const results = [];
+  const alive = () => run === pickRun;
+  return Promise.all(list.map(([key, p]) => {
+    setPickState(key, t("restore.preparing"), false);
+    return postJson("/restore/file", p.job.archive ? { archive_id: p.job.archive, path: p.path } : { job_id: p.job.id, path: p.path })
+      .then((r) => waitRequest(r.id, alive).then((done) => {
+        const ok = done.status !== "error";
+        results.push({ id: r.id, path: p.name, key, ok });
+        setPickState(key, ok ? t("restore.ready_row") : t("restore.failed", { error: errorText(done.error) }), !ok);
+        m.done++;
+        if (!ok) m.failed++;
+        renderDownloadStatus();
+      }))
+      .catch((error) => {
+        if (!alive() || error.message === "cancelled") return;
+        setPickState(key, t("restore.failed", { error: error.message }), true);
+        m.done++; m.failed++;
+        renderDownloadStatus();
+      });
+  }))
+    .then(() => {
+      if (!alive()) return null;
+      const ready = results.filter((r) => r.ok);
+      if (!ready.length) { m.phase = "error"; renderDownloadStatus(); return null; }
+      return postDownload("/restore/bundle", { items: results.map((r) => ({ id: r.id, path: r.path })) }, "")
+        .then((r) => {
+          if (!alive()) return;
+          browserDownload("/restore/bundle/" + encodeURIComponent(r.id));
+          ready.forEach((x) => setPickState(x.key, t("restore.download_started"), false));
+          m.phase = "started";
+          renderDownloadStatus();
+        });
+    })
+    .catch((error) => {
+      if (!alive()) return;
+      m.phase = "error"; m.error = error.message;
+      renderDownloadStatus();
     });
 }
 
 $("restore-download").addEventListener("click", () => {
+  if (downloading || !picks.size) return;
+  pressed = null;   // butonun "Hazırlanıyor…" hâlini indirme yönetir (genel istek beklemesi ilk istekte açmasın)
   const run = pickRun;
-  const direct = [];
-  picks.forEach((p, key) => {
-    if (targetInfo(p.job.target_type).cloud_account) direct.push([key, p]);
-    else downloadOne(key, p, run);
-  });
+  const direct = [], viaMachine = [];
+  picks.forEach((p, key) => (targetInfo(p.job.target_type).cloud_account ? direct : viaMachine).push([key, p]));
+  dl.cloud = dl.machine = null;
   if (direct.length) downloadDirect(direct, run);
+  if (viaMachine.length) downloadViaMachine(viaMachine, run);
 });
 
 function showApiError(message) {
@@ -2679,6 +2761,24 @@ function start() {
       }));
 }
 start();
+
+// Sunucudaki panel güncellenince açık sekmede şerit çıkar: "Panelin yeni sürümü var. [Yenile]". Açılışta sürüm
+// alınır, dakikada bir ve sekmeye dönülünce tekrar sorulur.
+let panelVersion = null;
+function checkPanelVersion() {
+  fetch(API_URL + "/panel-version", { cache: "no-store" })
+    .then((response) => response.json())
+    .then((data) => {
+      if (!data.version) return;
+      if (panelVersion === null) panelVersion = data.version;
+      else if (data.version !== panelVersion) $("update-bar").hidden = false;
+    })
+    .catch(() => {});
+}
+checkPanelVersion();
+setInterval(checkPanelVersion, 60000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) checkPanelVersion(); });
+$("update-reload").addEventListener("click", () => location.reload());
 
 // Giriş yapılınca: hesabın dili ekrandaki dilden farklıysa sayfa o dille yeniden açılır
 function enterApp(firstSettings) {

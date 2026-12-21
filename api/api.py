@@ -154,6 +154,22 @@ async def panel_no_cache(request: Request, call_next):
     return response
 
 
+@app.get("/panel-version")
+def panel_version(response: Response):
+    # Panelin sürümü: web klasöründeki dosyaların adı, boyutu ve değişme zamanından. Açık sekmeler arada sorar;
+    # değişmişse (sunucu güncellendi) "Yeni sürüm var, Yenile" şeridi çıkar. Pull yeterli, yeniden başlatma gerekmez.
+    parts = []
+    for folder, _, names in sorted(os.walk(WEB_DIR)):
+        for name in sorted(names):
+            try:
+                info = os.stat(os.path.join(folder, name))
+            except OSError:
+                continue
+            parts.append("%s:%d:%d" % (os.path.relpath(os.path.join(folder, name), WEB_DIR), info.st_size, info.st_mtime_ns))
+    response.headers["Cache-Control"] = "no-store"
+    return {"version": hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]}
+
+
 @app.get("/")
 def web():
     # Tarayıcıda API'nin adresi açılınca arayüzü gönder
@@ -2094,32 +2110,35 @@ class ZipSink:
         return data
 
 
-def zip_stream(items, accounts, errors_title):
-    """Dosyaları buluttan okuyup zip olarak verir. Bir dosya alınamazsa zip yarıda kalmaz: kalanlar devam eder,
-    alınamayanlar sona restore-errors.txt olarak yazılır."""
+def zip_stream(items, opener, errors_title, failed=None, on_done=None):
+    """Dosyaları okuyup zip olarak verir. opener(item): dosyanın parçaları (buluttan ya da makinenin gönderdiği
+    geçici dosyadan). Bir dosya alınamazsa zip yarıda kalmaz: kalanlar devam eder, alınamayanlar (ve baştan
+    alınamamış olanlar: failed) sona restore-errors.txt olarak yazılır. on_done: zip sonuna kadar gönderilince."""
     from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
-    sink, used, failed = ZipSink(), set(), []
+    sink, used, failed = ZipSink(), set(), list(failed or [])
     with ZipFile(sink, "w", ZIP_DEFLATED, compresslevel=1) as zf:
         for item in items:
             when = datetime.strptime(item["folder"], "%Y-%m-%d_%H-%M-%S")
             name = unique_name(when.strftime("%Y-%m-%d %H-%M") + "/" + item["path"], used)
             try:
-                response = cloud.open_file(accounts[item["kind"]], item["target"], item["copy"])
+                chunks = opener(item)
                 info = ZipInfo(name, date_time=when.timetuple()[:6])
                 info.compress_type = ZIP_DEFLATED
                 with zf.open(info, "w", force_zip64=True) as dst:
-                    for chunk in cloud_chunks(response, item["zipped"]):
+                    for chunk in chunks:
                         dst.write(chunk)
                         if sink.parts:
                             yield sink.take()
             except Exception as error:   # buluta ulaşılamadı, dosya yok ...: bu dosya atlanır
-                log.warning("direct restore: %s failed: %s", item["copy"], error)
+                log.warning("restore zip: %s failed: %s", item["copy"], error)
                 failed.append(item["path"] + "  (" + item["folder"] + ")")
             if sink.parts:
                 yield sink.take()
         if failed:
             zf.writestr(unique_name("restore-errors.txt", used), errors_title + "\n\n" + "\n".join(failed) + "\n")
     yield sink.take()   # zip'in son kısmı (içindekiler listesi): hiçbir zaman boş değil
+    if on_done:
+        on_done()
 
 
 @app.get("/restore/direct/{ticket}")
@@ -2127,7 +2146,11 @@ def restore_direct_download(ticket: str, lang: Optional[str] = None, account_id:
     # Tarayıcı: POST /restore/direct'in verdiği numarayla indirir (bir kez). Dosya okundukça gönderilir.
     from fastapi.responses import StreamingResponse
     with direct_lock:
-        entry = direct_tickets.pop(ticket, None)
+        entry = direct_tickets.get(ticket)
+        if entry is not None and not entry.get("machine"):
+            direct_tickets.pop(ticket)
+        else:
+            entry = None
     if entry is None or entry["account_id"] != account_id or entry["expires"] < time.time():
         raise HTTPException(404, "restore_link_expired")
     items = entry["items"]
@@ -2153,7 +2176,125 @@ def restore_direct_download(ticket: str, lang: Optional[str] = None, account_id:
                                  headers=headers)
     title = texts(lang).get("restore.direct_errors_file", "")
     headers["Content-Disposition"] = attachment("restore-" + datetime.now().strftime("%Y-%m-%d_%H-%M") + ".zip")
-    return StreamingResponse(zip_stream(items, accounts, title), media_type="application/zip", headers=headers)
+    opener = lambda item: cloud_chunks(cloud.open_file(accounts[item["kind"]], item["target"], item["copy"]), item["zipped"])
+    return StreamingResponse(zip_stream(items, opener, title), media_type="application/zip", headers=headers)
+
+
+# ---- Makine üzerinden gelen dosyalar (yerel disk / ağ klasörü hedefleri): tek dosya ya da tek zip ----
+# Panel her dosya için bir istek açar (/restore/file); servis dosyaları tek tek sunucuya gönderir. Hepsi bitince
+# panel istekleri bildirir (POST /restore/bundle), tek kullanımlık numara alır, tarayıcı GET ile indirir: tek dosya
+# kendi adıyla, birden fazlası buluttaki gibi restore-<tarih>.zip (tarih klasörleri, zip'li kopyalar açılmış).
+# Alınamayan dosyalar (servisin hatası) zip'te restore-errors.txt'ye yazılır.
+RESTORE_FILE_KEEP = 24 * 3600   # indirilmeyen geçici dosyalar 1 gün sonra silinir (sayfadan çıkılmış olabilir)
+
+
+def local_chunks(path, zipped):
+    # Servisin gönderdiği geçici dosyanın parçaları; zip'li kopyaysa içindeki dosya
+    if zipped:
+        from zipfile import ZipFile
+        with ZipFile(path) as zf, zf.open(zf.namelist()[0]) as f:
+            while chunk := f.read(1024 * 1024):
+                yield chunk
+        return
+    with open(path, "rb") as f:
+        while chunk := f.read(1024 * 1024):
+            yield chunk
+
+
+@app.post("/restore/bundle")
+def restore_bundle(body: dict = Body(), account_id: int = Depends(require_login)):
+    # Panel: Body {"items": [{"id": istek numarası, "path": kaynağa göre yol}]} (hazır ya da hatalı istekler).
+    # 409 restore_nothing_ready: hiçbiri hazır değil; 410 restore_file_gone: dosya artık sunucuda yok (1 gün geçti)
+    items = body.get("items")
+    if not isinstance(items, list) or not items or len(items) > DIRECT_MAX or not all(isinstance(i, dict) for i in items):
+        raise HTTPException(400, "restore_items_invalid")
+    with Session() as db:
+        lang = account_language(db, account_id)   # hata yazıları (restore-errors.txt) hesabın dilinde
+    files, failed = [], []
+    for item in items:
+        if not isinstance(item.get("id"), int) or not isinstance(item.get("path"), str):
+            raise HTTPException(400, "restore_items_invalid")
+        r = account_restore(item["id"], account_id)
+        copy, path = r["path"], item["path"]
+        folder = (copy or "").split("/")[0]
+        if r["kind"] != "file" or not restore_path_ok(copy) or copy not in (folder + "/" + path, folder + "/" + path + ".zip"):
+            raise HTTPException(400, "restore_path_invalid")
+        if r["status"] == "error":
+            error = r["error"]
+            reason = text(error["code"], error.get("params"), lang) if isinstance(error, dict) and "code" in error else str(error)
+            failed.append(path + "  (" + folder + "): " + reason)
+            continue
+        local = os.path.join(RESTORE_DIR, str(r["id"]))
+        if r["status"] not in ("ready", "downloaded") or not os.path.exists(local):
+            raise HTTPException(410 if r["status"] in ("ready", "downloaded") else 409, "restore_file_gone"
+                                if r["status"] in ("ready", "downloaded") else "restore_not_ready")
+        files.append({"id": r["id"], "local": local, "machine_id": r["machine_id"], "copy": copy, "path": path,
+                      "folder": folder, "zipped": copy != folder + "/" + path})
+    if not files:
+        raise HTTPException(409, "restore_nothing_ready")
+    ticket = secrets.token_urlsafe(24)
+    with direct_lock:
+        now = time.time()
+        for key in [k for k, v in direct_tickets.items() if v["expires"] < now]:
+            del direct_tickets[key]
+        direct_tickets[ticket] = {"account_id": account_id, "items": files, "failed": failed, "machine": True,
+                                  "expires": now + DIRECT_TTL}
+    return {"id": ticket}
+
+
+@app.get("/restore/bundle/{ticket}")
+def restore_bundle_download(ticket: str, lang: Optional[str] = None, account_id: int = Depends(require_login)):
+    # Tarayıcı: POST /restore/bundle'ın verdiği numarayla indirir (bir kez). Sonuna kadar inince geçici dosyalar silinir.
+    from fastapi.responses import StreamingResponse
+    with direct_lock:
+        entry = direct_tickets.get(ticket)
+        if entry is not None and entry.get("machine"):
+            direct_tickets.pop(ticket)
+        else:
+            entry = None
+    if entry is None or entry["account_id"] != account_id or entry["expires"] < time.time():
+        raise HTTPException(404, "restore_link_expired")
+    items, failed = entry["items"], entry["failed"]
+    with Session() as db, db.begin():
+        for item in items:
+            add_event(db, account_id, item["machine_id"], "restore", params={"path": item["copy"]})
+
+    def finished():
+        # Tarayıcı dosyayı sonuna kadar aldı: geçici dosyalar silinir (yarıda kalırsa 1 gün sonra silinir)
+        for item in items:
+            set_restore(item["id"], "downloaded")
+            if os.path.exists(item["local"]):
+                os.remove(item["local"])
+
+    headers = {"X-Accel-Buffering": "no", "Cache-Control": "no-store"}
+    if len(items) == 1 and not failed:
+        item = items[0]
+        if not item["zipped"]:
+            headers["Content-Length"] = str(os.path.getsize(item["local"]))
+
+        def single():
+            yield from local_chunks(item["local"], item["zipped"])
+            finished()
+        headers["Content-Disposition"] = attachment(item["path"].split("/")[-1])
+        return StreamingResponse(single(), media_type="application/octet-stream", headers=headers)
+    title = texts(lang).get("restore.direct_errors_file", "")
+    headers["Content-Disposition"] = attachment("restore-" + datetime.now().strftime("%Y-%m-%d_%H-%M") + ".zip")
+    return StreamingResponse(zip_stream(items, lambda item: local_chunks(item["local"], item["zipped"]), title,
+                                        failed, finished), media_type="application/zip", headers=headers)
+
+
+def cleanup_restore_files():
+    # İndirilmeyen geçici dosyalar (panel kapatılmış, indirme yarıda kalmış ...) 1 gün sonra silinir: disk dolmasın
+    if not os.path.isdir(RESTORE_DIR):
+        return
+    limit = time.time() - RESTORE_FILE_KEEP
+    for name in os.listdir(RESTORE_DIR):
+        path = os.path.join(RESTORE_DIR, name)
+        try:
+            if os.path.isfile(path) and os.path.getmtime(path) < limit:
+                os.remove(path)
+        except OSError:
+            pass
 
 
 # Servis
@@ -2873,6 +3014,10 @@ def offline_loop():
             check_reports()
         except Exception:
             log.exception("The weekly report check failed")
+        try:
+            cleanup_restore_files()
+        except Exception:
+            log.exception("Could not delete old restore files")
 
 
 # ---------------- Genel bakış ----------------
