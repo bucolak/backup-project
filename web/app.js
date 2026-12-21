@@ -1679,16 +1679,29 @@ function showPicked(open) {
   $("restore-count").setAttribute("aria-expanded", String(open));
   if (open) renderPicked();
 }
+// Seçimden çıkar: kutunun işareti ve satırdaki durum yazısı ("İndirme başladı" ...) kalkar
+function unpick(key) {
+  picks.delete(key);
+  const box = visibleBox(key);
+  if (box) {
+    box.checked = false;
+    const state = box.closest(".rfile").querySelector(".rstate");
+    if (state) { state.textContent = ""; state.classList.remove("err"); }
+  }
+}
+// Seçim elle değişince eski indirmenin durum kutusu kalkar (indirme sürerken değil)
+function selectionChanged() {
+  if (!downloading && (dl.cloud || dl.machine)) { clearTimeout(dlHideTimer); resetDownload(); }
+  updateRestoreCount();
+}
 $("restore-count").addEventListener("click", () => showPicked($("restore-picked").hidden));
 $("restore-clear").addEventListener("click", clearPicks);
 $("restore-picked").addEventListener("click", (e) => {
   const x = e.target.closest(".rpick-x");
   if (!x) return;
-  const key = x.closest(".rpick").dataset.key;
-  picks.delete(key);
-  const box = visibleBox(key);
-  if (box) box.checked = false;
-  updateRestoreCount();
+  unpick(x.closest(".rpick").dataset.key);
+  if (picks.size) renderPicked();
+  selectionChanged();
 });
 
 // İndirme durumu hem listedeki satırda hem seçilenler listesinde gösterilir
@@ -1718,8 +1731,8 @@ $("restore-jobs").addEventListener("change", (e) => {
   if (!box || !R.job) return;
   const key = pickKey(R.job.id, box.dataset.path);
   if (box.checked) picks.set(key, { job: R.job, path: box.dataset.path, name: box.dataset.file, folder: box.dataset.folder, state: "", err: false });
-  else picks.delete(key);
-  updateRestoreCount();
+  else unpick(key);
+  selectionChanged();
 });
 // ---- İndirme ----
 // Bulut hedefli (Drive, pCloud ...) dosyalar makineye sorulmadan sunucudan iner. Yerel disk / ağ klasörü hedeflerine
@@ -1728,6 +1741,8 @@ $("restore-jobs").addEventListener("change", (e) => {
 // durum satırı ne olduğunu yazar (makineden kaç dosya geldi, makine kapalı, indirme başladı, hata).
 const dl = { cloud: null, machine: null };   // { phase: "working" | "started" | "error", ... }
 let downloading = false;
+let dlHideTimer = null;
+const DL_HIDE_MS = 6000;   // indirme sorunsuz başladıysa durum yazısı bu kadar görünür
 
 function renderDownloadStatus() {
   const lines = [];
@@ -1763,6 +1778,18 @@ function renderDownloadStatus() {
 function resetDownload() {
   dl.cloud = dl.machine = null;
   renderDownloadStatus();
+}
+
+// İndirme bitince: inen dosyalar seçimden çıkar (alınamayanlar sebebiyle seçili kalır). Hepsi sorunsuzsa
+// durum yazısı birkaç saniye sonra kaybolur; sorun varsa kalır.
+function finishDownload(run) {
+  if (run !== pickRun) return;
+  [...picks].forEach(([key, p]) => { if (!p.err) unpick(key); });
+  updateRestoreCount();
+  if (!$("restore-picked").hidden) renderPicked();
+  const clean = !picks.size && [dl.cloud, dl.machine].every((x) => !x || x.phase === "started");
+  clearTimeout(dlHideTimer);
+  if (clean) dlHideTimer = setTimeout(() => { if (!downloading) resetDownload(); }, DL_HIDE_MS);
 }
 
 // Tarayıcının normal indirmesi: dosya (ya da zip) İndirilenler klasörüne iner, ilerlemesi tarayıcıda görünür
@@ -1861,8 +1888,9 @@ $("restore-download").addEventListener("click", () => {
   const direct = [], viaMachine = [];
   picks.forEach((p, key) => (targetInfo(p.job.target_type).cloud_account ? direct : viaMachine).push([key, p]));
   dl.cloud = dl.machine = null;
-  if (direct.length) downloadDirect(direct, run);
-  if (viaMachine.length) downloadViaMachine(viaMachine, run);
+  clearTimeout(dlHideTimer);
+  Promise.all([direct.length && downloadDirect(direct, run), viaMachine.length && downloadViaMachine(viaMachine, run)])
+    .then(() => finishDownload(run));
 });
 
 function showApiError(message) {
