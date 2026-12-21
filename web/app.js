@@ -1408,17 +1408,24 @@ function renderRestoreRuns() {
 }
 $("r-runs").addEventListener("click", (e) => {
   const button = e.target.closest(".rrun");
-  if (!button || Number(button.dataset.run) === R.run) return;
+  if (!button || (Number(button.dataset.run) === R.run && restoreView() !== "all")) return;
+  leaveAllBackups();
   R.run = Number(button.dataset.run);
   renderRestoreRuns();
   loadRestoreFiles();
 });
 
-// Seçili yedeğin dosyaları: "o anki hali" (kaynağın o andaki hali) ya da "sadece bu yedekte kopyalananlar"
+const restoreView = () => document.querySelector('input[name="r-view"]:checked').value;
+
+// Seçili yedeğin dosyaları: "o anki hali" (kaynağın o andaki hali) ya da "sadece bu yedekte kopyalananlar".
+// "All backups" seçiliyse tarih yerine işin bütün yedeklerinde arama yapılır (searchAllBackups)
 function loadRestoreFiles() {
+  const all = restoreView() === "all";
+  $("r-grid").classList.toggle("all", all);
+  if (all) { searchAllBackups(); return; }
   const run = ++restoreRun;
   if (!R.run) { $("restore-jobs").innerHTML = ""; updateRestoreCount(); return; }
-  const only = document.querySelector('input[name="r-view"]:checked').value === "run";
+  const only = restoreView() === "run";
   $("restore-jobs").innerHTML = `<p class="hint msg">${esc(t("restore.loading"))}</p>`;
   apiJson(restoreBase(R.job) + "/catalog/" + R.run + (only ? "?only=run" : ""))
     .then((files) => {
@@ -1443,14 +1450,64 @@ function loadRestoreFiles() {
 }
 document.querySelectorAll('input[name="r-view"]').forEach((input) => input.addEventListener("change", loadRestoreFiles));
 
-// Arama: listedeki satırlar gizlenir (işaretler kaybolmaz)
+// "All backups": dosyanın adı yazılır, işin bütün yedeklerinde aranır (tarihi bilmeden bulmak için). Her dosya
+// bir kez, altında hedefteki sürümleri (en yenisi üstte); istenen sürüm işaretlenip indirilir. Sunucu en fazla
+// 500 dosya döner; fazlası varsa aramanın daraltılması istenir.
+function searchAllBackups() {
+  const run = ++restoreRun;
+  const q = $("r-search").value.trim();
+  if (!R.job || !R.runs.length) { $("restore-jobs").innerHTML = ""; updateRestoreCount(); return; }
+  if (!q) {
+    $("restore-jobs").innerHTML = `<p class="hint msg">${esc(t("restore.all_hint"))}</p>`;
+    updateRestoreCount();
+    return;
+  }
+  $("restore-jobs").innerHTML = `<p class="hint msg">${esc(t("restore.loading"))}</p>`;
+  apiJson(restoreBase(R.job) + "/search?q=" + encodeURIComponent(q))
+    .then((r) => {
+      if (run !== restoreRun) return;
+      if (!r.files.length) { $("restore-jobs").innerHTML = `<p class="hint msg">${esc(t("restore.all_none"))}</p>`; updateRestoreCount(); return; }
+      const note = r.more ? t("restore.all_more", { n: r.files.length }) : countText("restore.all_found", r.files.length);
+      $("restore-jobs").innerHTML = `<p class="hint msg${r.more ? " warn-note" : ""}">${esc(note)}</p>
+        <div class="rf-files flat">${r.files.map((f) => `
+          <div class="rver">
+            <div class="rver-head"><span class="name">${esc(f.path)}</span><span class="muted small">${esc(countText("restore.versions", f.versions.length))}</span></div>
+            ${f.versions.map((v) => { const a = rowAttrs(v.copy, f.path, v.folder); return `
+            <label class="rfile">
+              ${a.box}
+              <span class="name">${esc(folderTime(v.folder))}</span>
+              <span class="meta">${esc(sizeText(v.size))} · ${esc(timeText(v.modified))}</span>
+              ${a.state}
+            </label>`; }).join("")}
+          </div>`).join("")}
+        </div>`;
+      updateRestoreCount();
+    })
+    .catch((error) => {
+      if (run !== restoreRun) return;
+      $("restore-jobs").innerHTML = `<p class="hint msg">${esc(t("restore.list_failed", { error: error.message }))}</p>`;
+    });
+}
+
+// Arama: listedeki satırlar gizlenir (işaretler kaybolmaz). "All backups"ta yazmayı bitirince sunucuda aranır.
+let searchTimer = null;
 function filterRestoreFiles() {
+  if (restoreView() === "all") return;
   const q = $("r-search").value.trim().toLocaleLowerCase();
   $("restore-jobs").querySelectorAll(".rfile").forEach((row) => {
     row.hidden = Boolean(q) && !(row.dataset.name || row.querySelector(".name").textContent.toLocaleLowerCase()).includes(q);
   });
 }
-$("r-search").addEventListener("input", filterRestoreFiles);
+$("r-search").addEventListener("input", () => {
+  if (restoreView() !== "all") { filterRestoreFiles(); return; }
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(searchAllBackups, 300);
+});
+
+// "All backups"tayken bir gün ya da yedek seçilirse o yedeğin haline dönülür
+function leaveAllBackups() {
+  if (restoreView() === "all") document.querySelector('input[name="r-view"][value="state"]').checked = true;
+}
 
 // ---- Takvim: yedek olan günler tıklanabilir (altında nokta), diğerleri soluk ----
 function renderCalendar() {
@@ -1504,7 +1561,7 @@ $("r-cal").addEventListener("click", (e) => {
   if (!day) return;
   closeCalendar();
   $("r-date").focus();
-  if (day.dataset.day !== R.day) selectDay(day.dataset.day);
+  if (day.dataset.day !== R.day || restoreView() === "all") { leaveAllBackups(); selectDay(day.dataset.day); }
 });
 document.addEventListener("click", (e) => { if (!$("r-cal").hidden && !e.target.closest(".cal-wrap")) closeCalendar(); });
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("r-cal").hidden) { closeCalendar(); $("r-date").focus(); } });

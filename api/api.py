@@ -1753,6 +1753,38 @@ def get_catalog_state(job_id: int, run_id: int, only: Optional[str] = None, acco
             for path, (folder, zipped, size, modified) in sorted(files.items())]
 
 
+SEARCH_LIMIT = 500   # "Tüm yedeklerde ara": en fazla kaç dosya döner (her dosyanın bütün sürümleriyle)
+
+
+def search_versions(changed_list, q):
+    """Bütün yedeklerde arama: adı (yolu) q'yu içeren dosyalar ve her birinin hedefteki bütün sürümleri.
+    changed_list: yedeklerin changed kayıtları. Aynı kopya (tarih klasörü + yol) birden fazla kayıtta geçebilir
+    (eski yedek silinince bir sonrakine birleşir): bir kez sayılır. Dosyalar yola göre, sürümler en yenisi önce.
+    -> {"files": [{"path", "versions": [{folder, size, modified, copy}]}], "more": sınırdan fazla dosya var mı}"""
+    q = q.strip().lower()
+    if not q or len(q) > 200:
+        raise HTTPException(400, "bad_search")
+    found = {}
+    for changed in changed_list:
+        for path, (folder, zipped, size, modified) in (changed or {}).items():
+            if q in path.lower():
+                found.setdefault(path, {})[folder] = {"folder": folder, "size": size, "modified": modified,
+                                                      "copy": copy_path(folder, path, zipped)}
+    paths = sorted(found)
+    return {"files": [{"path": path, "versions": [found[path][f] for f in sorted(found[path], reverse=True)]}
+                      for path in paths[:SEARCH_LIMIT]],
+            "more": len(paths) > SEARCH_LIMIT}
+
+
+@app.get("/jobs/{job_id}/search")
+def search_catalog(job_id: int, q: str = "", account_id: int = Depends(require_login)):
+    # Panel (Geri yükle, "All backups"): işin bütün yedeklerinde dosya adı araması (tarih bilmeden dosya bulmak için)
+    with Session() as db:
+        own_job(db, job_id, account_id)
+        changed_list = db.scalars(select(CatalogRun.changed).where(CatalogRun.job_id == job_id)).all()
+    return search_versions(changed_list, q)
+
+
 # ---------------- Eski yedekler (silinen ya da değişen işler) ----------------
 def archive_catalog(db, account_id, job_id, machine_id, source, target_type, target, reason):
     # İşin katalog kayıtları arşive taşınır (yedekleri hedefte kalır). Kaydı yoksa (hiç yedek yok) arşiv oluşmaz.
@@ -1857,6 +1889,15 @@ def get_archive_state(archive_id: int, run_id: int, only: Optional[str] = None,
         files = archive_state(archive, run_id, only)
     return [{"path": path, "folder": folder, "size": size, "modified": modified, "copy": copy_path(folder, path, zipped)}
             for path, (folder, zipped, size, modified) in sorted(files.items())]
+
+
+@app.get("/archives/{archive_id}/search")
+def search_archive(archive_id: int, q: str = "", account_id: int = Depends(require_login)):
+    # Panel (Geri yükle, "All backups"): arşivin bütün yedeklerinde arama (/jobs/{id}/search ile aynı biçim)
+    with Session() as db:
+        archive = own_archive(db, archive_id, account_id)
+        changed_list = [r.get("changed") for r in archive.runs or []]
+    return search_versions(changed_list, q)
 
 
 @app.post("/archives/{archive_id}/delete")

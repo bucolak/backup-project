@@ -822,6 +822,15 @@ form.srow { flex-direction: unset; }
 #restore-jobs .rfile:hover { background: var(--surface-2); }
 #restore-jobs .rfile input { width: 16px; height: 16px; accent-color: var(--accent); }
 .warn-note { color: var(--warn); }
+/* "All backups": her dosya bir grup, altında sürümleri (tarih); soldaki gün listesi o sırada kullanılmıyor */
+.rver + .rver { border-top: 1px solid var(--line); }
+.rver-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; padding: 12px 18px 4px; font-size: 13px; }
+.rver-head .name { font-family: var(--font-mono); font-weight: 600; overflow-wrap: anywhere; min-width: 0; }
+.rver-head .muted { white-space: nowrap; }
+.rver .rfile { padding-left: 30px; }
+.rver .rfile + .rfile { border-top-style: dashed; }
+.rver .rfile .name { font-variant-numeric: tabular-nums; }
+.restore-grid.all .rruns { opacity: .55; }
 .restore-foot .hint { margin: 0; }
 .cal-wrap { position: relative; }
 .cal { position: absolute; top: calc(100% + 6px); left: 0; z-index: 30; width: 288px; padding: 12px; background: var(--surface);
