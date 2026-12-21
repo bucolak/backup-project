@@ -1529,31 +1529,74 @@ def catalog_entry(value):
             and BACKUP_FOLDER.match(value[0]) is not None)
 
 
+def incomplete_info(value):
+    # Yarım kalan yedeğin bilgisi (servisten): {"done", "total", "started"} ya da yok (None). Bozuksa False.
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        return False
+    done, total, started = value.get("done"), value.get("total"), value.get("started")
+    if not all(isinstance(n, int) and not isinstance(n, bool) and 0 <= n <= 100_000_000 for n in (done, total)):
+        return False
+    if started is not None:
+        try:
+            datetime.fromisoformat(started)
+        except (TypeError, ValueError):
+            return False
+    return {"done": done, "total": max(total, done), "started": started}
+
+
 @app.post("/machine/catalog")
 def save_catalog(body: dict = Body(), machine_id: str = Depends(require_machine)):
-    # Servis: bir yedek bitti, kaynakta şunlar değişti. Body: {job_id, source, target, folder, changed, deleted}
+    # Servis: bir yedek bitti, kaynakta şunlar değişti. Body: {job_id, source, target, folder, changed, deleted,
+    # incomplete?}. incomplete: yedek yarım kaldı (servis yedek sürerken durdu, devam edilmeden yerine yeni yedek
+    # başladı): sadece kopyalanabilen dosyalar gelir, kayıt Geri yükle'de "Incomplete" görünür, olay + bildirim.
     # İş bu arada silinmiş ya da kaynağı/hedefi değişmişse kayıt eskidir: alınmaz ama servis tekrar göndermesin diye
     # "saved" döner.
     changed, deleted, folder = body.get("changed") or {}, body.get("deleted") or [], body.get("folder")
+    incomplete = incomplete_info(body.get("incomplete"))
     if (not isinstance(changed, dict) or not isinstance(deleted, list) or not isinstance(folder, str)
             or not BACKUP_FOLDER.match(folder) or not all(catalog_entry(v) for v in changed.values())
-            or not all(isinstance(p, str) for p in deleted)):
+            or not all(isinstance(p, str) for p in deleted) or incomplete is False):
         raise HTTPException(400, "bad_catalog")
     with Session() as db, db.begin():
         job = db.get(Job, body.get("job_id")) if isinstance(body.get("job_id"), int) else None
         if job is None or job.machine_id != machine_id or (job.source, job.target) != (body.get("source"), body.get("target")):
             return {"saved": False}
+        if incomplete:
+            report_incomplete(db, job, folder, incomplete)
+            if not changed and not deleted:
+                return {"saved": True, "retention": None}   # hiç dosya kopyalanamamış: geri yüklenecek bir şey yok
         last = db.scalar(select(CatalogRun).where(CatalogRun.job_id == job.id).order_by(CatalogRun.id.desc()).limit(1))
         if last is not None and last.folder == folder:
             # Aynı yedeğin yeniden denemesi (hatalı dosyalar aynı tarih klasörüne): ayrı tarih olarak görünmesin, birleşir
             last.deleted = [p for p in (last.deleted or []) if p not in changed] + deleted
             last.changed = {p: v for p, v in (last.changed or {}).items() if p not in deleted} | changed
+            if incomplete:
+                last.incomplete = incomplete
         else:
             db.add(CatalogRun(job_id=job.id, folder=folder, created_at=datetime.now().isoformat(timespec="seconds"),
-                              changed=changed, deleted=deleted))
+                              changed=changed, deleted=deleted, incomplete=incomplete))
         db.flush()
         # retention: son N yedek aşıldıysa en eski yedeğin silinme planı (servis uygular, /machine/retention/done)
         return {"saved": True, "retention": retention_plan(db, job)}
+
+
+def report_incomplete(db, job, folder, incomplete):
+    # Yarım kalan yedek: olay akışına bir satır ve işin kanallarına bildirim (kullanıcı o tarihin yedeğinin eksik
+    # olduğunu bilsin; kopyalanabilenler Geri yükle'de "Incomplete" olarak duruyor)
+    machine = db.get(Machine, job.machine_id)
+    if machine is None or machine.account_id is None:
+        return
+    started = incomplete.get("started")
+    params = {"done": incomplete["done"], "total": incomplete["total"]}
+    add_event(db, machine.account_id, machine.id, "run_incomplete", job.source + " -> " + job.target, params)
+    details = [("mail.row.source", job.source, True),
+               ("mail.row.target", {"target": job.target, "type": job.target_type}, True)]
+    if started:
+        details.append(("mail.row.started", {"date": datetime.fromisoformat(started)}, False))
+    details.append(("mail.row.copied", "%d / %d" % (incomplete["done"], incomplete["total"]), False))
+    notify(db, machine.account_id, machine.id, machine.name, "run_incomplete", details, job_id=job.id, params=params)
 
 
 @app.post("/machine/retention/check")
@@ -1595,9 +1638,10 @@ def get_catalog_runs(job_id: int, account_id: int = Depends(require_login)):
     # files: o yedekte kopyalanan dosya sayısı
     with Session() as db:
         own_job(db, job_id, account_id)
-        rows = db.execute(select(CatalogRun.id, CatalogRun.folder, CatalogRun.changed).where(CatalogRun.job_id == job_id)
-                          .order_by(CatalogRun.id.desc())).all()
-        return [{"id": row.id, "folder": row.folder, "files": len(row.changed or {})} for row in rows]
+        rows = db.execute(select(CatalogRun.id, CatalogRun.folder, CatalogRun.changed, CatalogRun.incomplete)
+                          .where(CatalogRun.job_id == job_id).order_by(CatalogRun.id.desc())).all()
+        return [{"id": row.id, "folder": row.folder, "files": len(row.changed or {}), "incomplete": row.incomplete}
+                for row in rows]
 
 
 @app.get("/jobs/{job_id}/catalog/{run_id}")
@@ -1623,8 +1667,8 @@ def archive_catalog(db, account_id, job_id, machine_id, source, target_type, tar
         return None
     archive = JobArchive(account_id=account_id, machine_id=machine_id, source=source, target_type=target_type,
                          target=target, reason=reason, archived_at=datetime.now().isoformat(timespec="seconds"),
-                         runs=[{"id": r.id, "folder": r.folder, "changed": r.changed or {}, "deleted": r.deleted or []}
-                               for r in runs])
+                         runs=[{"id": r.id, "folder": r.folder, "changed": r.changed or {}, "deleted": r.deleted or [],
+                                "incomplete": r.incomplete} for r in runs])
     db.add(archive)
     db.execute(delete(CatalogRun).where(CatalogRun.job_id == job_id))
     db.flush()
@@ -1704,8 +1748,8 @@ def get_archive_runs(archive_id: int, account_id: int = Depends(require_login)):
     # Panel (Geri yükle): arşivdeki yedekler, en yenisi en üstte (/jobs/{id}/catalog ile aynı biçim)
     with Session() as db:
         archive = own_archive(db, archive_id, account_id)
-        return [{"id": r["id"], "folder": r["folder"], "files": len(r.get("changed") or {})}
-                for r in reversed(archive.runs or [])]
+        return [{"id": r["id"], "folder": r["folder"], "files": len(r.get("changed") or {}),
+                 "incomplete": r.get("incomplete")} for r in reversed(archive.runs or [])]
 
 
 @app.get("/archives/{archive_id}/catalog/{run_id}")
@@ -1911,6 +1955,8 @@ def mail_title_code(kind):
         return "event.machine_" + kind[len("removed_"):]
     if kind.startswith("service_"):   # service_crashed, service_power_loss
         return "event." + kind
+    if kind == "run_incomplete":
+        return "event.run_incomplete_title"
     if kind.endswith("_ok"):
         return "problem.%s.resolved" % kind[:-3]
     return "problem.%s.title" % kind

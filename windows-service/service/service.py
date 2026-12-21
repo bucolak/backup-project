@@ -78,6 +78,11 @@ SERVER_PATH = os.path.join(DATA_DIR, "server.json")
 API_URL = None
 API_CHECK_SECONDS = 30                    # API'ye kaç saniyede bir sorulacak
 STATUS_REPORT_SECONDS = 5                 # durum (sonuçlar ve ilerleme) ve yeni loglar API'ye kaç saniyede bir gönderilecek
+CHECKPOINT_SECONDS = 60                   # yedek sürerken yedeklenen dosyalar kaç saniyede bir diske yazılacak
+# Yedek sürerken servis durursa (bilgisayar kapandı, elektrik gitti, çöktü) açılınca kaldığı yerden devam eder; ama
+# kesintinin üzerinden bu kadar zaman geçtiyse (ya da bir sonraki yedeğin zamanı geldiyse) yarım yedek bırakılır
+# ("Incomplete") ve yeni yedek başlar: saatler sonra kopyalanan dosyalar eski tarihli yedeğin içine girmesin.
+RESUME_WINDOW = timedelta(hours=12)
 PENDING_LOGS_MAX = 5000                   # API'ye gönderilmeyi bekleyen en fazla log satırı
 # API'ye HTTPS ile bağlanırken bilgisayarın güvendiği sertifika otoritelerini kullan (sunucuda Let's Encrypt)
 API_SSL = ssl.create_default_context()
@@ -300,6 +305,7 @@ config_errors = []   # config'teki hatalı kayıtlar (status.json'da gösterilir
 
 last_runs = {}   # (source, target) -> işin son çalıştığı zaman
 last_schedules = {}   # (source, target) -> iş son çalıştığında zamanlaması neydi
+unfinished = {}   # (source, target) -> {"folder", "started", "total"}: başlamış ama henüz bitmemiş çalışma
 
 running = {}                      # (source, target) -> {"pending", "failed_paths", "retries_left"}
 retries = {}                      # (source, target) -> {"paths", "at", "left"}: bekleyen yeniden denemeler
@@ -321,6 +327,7 @@ state_lock = threading.Lock()     # state.json'a aynı anda tek thread yazsın
 stopping = threading.Event()      # servis durduruluyor mu?
 last_api_check = 0                # API'ye en son ne zaman soruldu
 last_status_report = 0            # durum API'ye en son ne zaman gönderildi
+last_checkpoint = 0               # yedeklenen dosyalar en son ne zaman diske yazıldı (yedek sürerken)
 last_results = {}                 # (source, target) -> işin son çalışmasının sonucu
 job_owners = {}                   # (source, target) -> [iş numarası, hedef türü]: bu kayıtlar hangi işe ait.
                                   # Aynı kaynak ve hedef klasörle başka bir iş gelirse (eski iş silinip yenisi açıldı
@@ -507,6 +514,46 @@ def seal_files():
             log.error("log.encrypt_failed", path=path, error=error_info(error))
 
 
+# Yedeklenen her dosyanın kaydı bu günlüğe de tek satır eklenir. Ani kesintide (elektrik, çökme) state.json'daki son
+# kayıttan sonra yedeklenenler de bilinsin: devam ederken tekrar kopyalanmasınlar, yarım bırakılan yedekte görünsünler.
+# Taşı'da satır, dosya kaynaktan silinmeden önce diske işlenir (fsync): yoksa hedefte duran ama Geri yükle'de görünmeyen
+# dosyalar olurdu. state.json yazılınca günlük boşaltılır; servis açılınca okunup kayıtlara eklenir.
+JOURNAL_PATH = os.path.join(os.path.dirname(STATE_PATH), "backed_up.journal")
+journal_lock = threading.Lock()
+
+
+def journal_record(key, path, record, sync):
+    line = encrypt_line(json.dumps({"k": state_key(key), "p": path, "r": record}, ensure_ascii=False))
+    with journal_lock:
+        with open(JOURNAL_PATH, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+            f.flush()
+            if sync:
+                os.fsync(f.fileno())
+
+
+def replay_journal():
+    """Servis açılırken: günlükteki (state.json'a yazılamadan kalmış) yedekleme kayıtlarını kayıtlara ekler."""
+    for name in (JOURNAL_PATH + ".old", JOURNAL_PATH):
+        try:
+            with open(name, encoding="utf-8") as f:
+                lines = f.read().splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                raw = line.encode("ascii")
+                try:
+                    raw = decrypt(base64.b64decode(raw, validate=True))
+                except ValueError:
+                    pass   # şifresiz satır (geliştirirken)
+                entry = json.loads(raw.decode("utf-8"))
+                source, _, target = entry["k"].partition("|")
+                backed_up.setdefault((source, target), {})[entry["p"]] = list(entry["r"])
+            except Exception:
+                continue   # yarım yazılmış son satır (kesinti tam o anda)
+
+
 def state_key(key):
     # JSON'da anahtar metin olmak zorunda: ("C:\\A", "D:\\A") -> "C:\\A|D:\\A"
     return key[0] + "|" + key[1]
@@ -545,6 +592,8 @@ def load_state():
                 last_results[key] = dict(entry["result"])
             if entry.get("job"):
                 job_owners[key] = list(entry["job"])
+            if entry.get("unfinished"):
+                unfinished[key] = dict(entry["unfinished"])
 
             retry = entry.get("retry")
             if retry:
@@ -556,17 +605,22 @@ def load_state():
                 }
         except (TypeError, ValueError, KeyError, AttributeError):
             log.error("log.state_bad_entry", key=text_key)
+    replay_journal()
     state_loaded = True
-    if claim_state(jobs):
-        save_state()
+    claim_state(jobs)
+    save_state()   # günlükten eklenenler state.json'a yazılır, günlük boşalır
 
 
 def save_state():
     """Son çalışma zamanlarını ve bekleyen yeniden denemeleri state.json'a yazar."""
     with running_lock:
+        # Taşı günlüğü: bu andan önceki satırlar bu kayda giriyor; sonrakiler yeni günlüğe yazılır
+        with journal_lock:
+            if os.path.exists(JOURNAL_PATH):
+                os.replace(JOURNAL_PATH, JOURNAL_PATH + ".old")
         data = {}
         for key in (set(last_runs) | set(retries) | set(backed_up) | set(catalog_sent) | set(catalog_queue)
-                    | set(last_results) | set(job_owners)):
+                    | set(last_results) | set(job_owners) | set(unfinished)):
             last_run = last_runs.get(key)
             retry = retries.get(key)
             data[state_key(key)] = {
@@ -577,6 +631,7 @@ def save_state():
                 "catalog_queue": catalog_queue.get(key) or None,
                 "result": last_results.get(key),   # son çalışmanın sonucu: servis yeniden başlayınca panelde kaybolmasın
                 "job": job_owners.get(key),        # bu kayıtların ait olduğu iş (numara, hedef türü)
+                "unfinished": unfinished.get(key),   # yarım kalan çalışma (servis durdu): açılınca devam edilir
                 "retry": {
                     "paths": list(retry["paths"]),
                     "at": datetime.fromtimestamp(retry["at"]).isoformat(timespec="seconds"),
@@ -585,11 +640,19 @@ def save_state():
                 } if retry else None
             }
 
+        # Kopya: yazılırken yedek sürüyor olabilir (kayıtlar değişirken yazmak hata verir)
+        data = json.loads(json.dumps(data, ensure_ascii=False))
+
     with state_lock:
         try:
             write_json(STATE_PATH, data)
         except OSError as error:
             log.error("log.state_unwritable", error=error_info(error))
+            return   # günlük silinmez: servis açılınca okunur
+        try:
+            os.remove(JOURNAL_PATH + ".old")
+        except OSError:
+            pass
 
 
 def norm_path(path):
@@ -780,7 +843,7 @@ def claim_state(job_list):
                 continue   # aynı iş ya da şu an çalışıyor (bir sonraki okumada bakılır)
             if old is not None:
                 for store in (last_runs, last_schedules, retries, catalog_sent, catalog_queue, backed_up,
-                              last_errors, access_problems, last_results):
+                              last_errors, access_problems, last_results, unfinished):
                     store.pop(key, None)
                 retention_checks.discard(key)
                 log.info("log.state_reset", source=job["source"], target=job["target"])
@@ -1165,11 +1228,12 @@ def is_due(job, key, now):
     return False
 
 
-def record_catalog(job, key, folder, paths, full):
+def record_catalog(job, key, folder, paths, full, incomplete=None):
     """Yedek bitti: kaynağın şimdiki halini katalogdaki son haliyle karşılaştırır, farkı gönderilmek üzere sıraya koyar.
     paths: bakılacak dosyalar. full: paths kaynaktaki bütün dosyalar mı (öyleyse listede olmayanlar silinmiştir).
     Her dosya için son başarılı kopyası kaydedilir (backed_up): hiç yedeklenememiş dosya katalogda yer almaz.
-    Taşı işlerinde dosyayı servis kendisi siliyor: silinmiş sayılmaz (katalog o güne kadar taşınan her şeyi gösterir)."""
+    Taşı işlerinde dosyayı servis kendisi siliyor: silinmiş sayılmaz (katalog o güne kadar taşınan her şeyi gösterir).
+    incomplete: yarım bırakılan çalışma {"done", "total", "started"} (Geri yükle'de "Incomplete"; sunucu bildirir)."""
     with running_lock:
         records = backed_up.get(key, {})
         previous = catalog_sent.get(key, {})
@@ -1184,7 +1248,7 @@ def record_catalog(job, key, folder, paths, full):
         deleted = []
         if full and job.get("mode", "copy") != "move":
             deleted = [rel for rel in previous if rel not in current]
-        if not changed and not deleted:
+        if not changed and not deleted and not incomplete:
             # Yeni yedek yok, katalog gönderilmeyecek: saklama sayısı düşürüldüyse yine uygulansın diye sunucuya sorulur
             retention_checks.add(key)
             return
@@ -1193,7 +1257,8 @@ def record_catalog(job, key, folder, paths, full):
         catalog_sent[key].update(changed)
         catalog_queue.setdefault(key, []).append({"job_id": job.get("id"), "source": job["source"],
                                                   "target": job["target"], "folder": folder,
-                                                  "changed": changed, "deleted": deleted})
+                                                  "changed": changed, "deleted": deleted,
+                                                  **({"incomplete": incomplete} if incomplete else {})})
 
 
 def send_catalog():
@@ -1318,13 +1383,49 @@ def apply_retention(plan):
         plan = answer.get("retention") if status == 200 else None
 
 
-def start_job(pool, job, key, paths, retries_left, folder, verify=None, listed=None):
+def clean_temp(job, folder):
+    """Ani kesintide (elektrik, çökme) hedefte yarım kalan geçici dosyaları (.bksvc.part) siler: sadece bu çalışmanın
+    tarih klasöründe ve sadece servisin kendi geçici dosyaları. Bulut hedeflerinde yarım yükleme dosya bırakmaz."""
+    try:
+        target = get_target(job)
+        if not folder or not hasattr(target, "clean_temp"):
+            return
+        removed = target.clean_temp(folder)
+    except Exception as error:
+        log.error("log.temp_clean_failed", folder=folder, error=error_info(error))
+        return
+    if removed:
+        log.info("log.temp_cleaned", count=removed, folder=folder)
+
+
+def done_in_run(key, folder):
+    """Kayıtlara göre bu çalışmanın tarih klasörüne yedeklenmiş dosyalar (running_lock tutulurken çağrılır)."""
+    return [path for path, record in backed_up.get(key, {}).items() if len(record) >= 3 and record[2] == folder]
+
+
+def give_up_unfinished(job, key, unf):
+    """Yarım kalan çalışmaya devam edilmiyor, yerine yeni yedek başlıyor (kesintinin üzerinden çok zaman geçti ya da
+    bir sonraki yedeğin zamanı geldi). Kopyaladığı dosyalar Geri yükle'de "Incomplete" bir yedek olarak görünür;
+    sunucu yarım kaldığını bildirir."""
+    folder = unf["folder"]
+    clean_temp(job, folder)
+    with running_lock:
+        done = done_in_run(key, folder)
+    total = unf.get("total") or len(done)
+    log.warning("log.backup_incomplete", folder=folder, done=len(done), total=total,
+                source=job["source"], target=job["target"])
+    record_catalog(job, key, folder, done, False,
+                   incomplete={"done": len(done), "total": total, "started": unf.get("started")})
+
+
+def start_job(pool, job, key, paths, retries_left, folder, verify=None, listed=None, already=0):
     """folder: bu çalışmanın tarih klasörü. verify: Taşı + incremental'da önce doğrulanacak dosyalar {dosya: kaydı}.
-    listed: normal çalışmada kaynaktaki bütün dosyalar (katalog için; yeniden denemede None)."""
+    listed: normal çalışmada kaynaktaki bütün dosyalar (katalog için; yeniden denemede None).
+    already: yarım kalan çalışmaya devam ediliyorsa kesintiden önce yedeklenmiş dosya sayısı (sonuçta toplam görünsün)."""
     verify = verify or {}
     with running_lock:
         running[key] = {"pending": len(paths), "total": len(paths), "failed_paths": [], "retries_left": retries_left,
-                        "folder": folder, "paths": list(paths), "listed": listed}
+                        "folder": folder, "paths": list(paths), "listed": listed, "already": already}
 
     # Her dosya ayrı bir görev: boştaki thread hangisiyse o alır
     for path in paths:
@@ -1343,6 +1444,7 @@ def run_file(path, job, key, folder, verify_record=None):
         active[akey] = info
 
     failed = False
+    cancelled = False
     try:
         source_info = os.stat(lp(path))   # incremental kaydı için: kopyalamadan önceki boyut ve değişme zamanı
         info["size"] = source_info.st_size
@@ -1359,17 +1461,20 @@ def run_file(path, job, key, folder, verify_record=None):
 
         # Dosyayı "yedeklendi" diye kaydet (boyut + değişme zamanı + tarih klasörü). Incremental bu kayda bakar;
         # taşınan dosya kaynağa geri konursa da tanınır
+        record = [source_info.st_size, source_info.st_mtime_ns, saved_folder, zipped, source_sha256, stored_hash]
         with running_lock:
-            backed_up.setdefault(key, {})[path] = [source_info.st_size, source_info.st_mtime_ns, saved_folder,
-                                                   zipped, source_sha256, stored_hash]
+            backed_up.setdefault(key, {})[path] = record
+        moving = job.get("mode", "copy") == "move"
+        journal_record(key, path, record, moving)   # ani kesintide de bilinsin (Taşı'da kaynaktan silmeden önce diske)
 
         # Taşıma: dosya hedefte doğrulandı, şimdi kaynaktan sil
-        if job.get("mode", "copy") == "move":
+        if moving:
             clear_readonly(path)   # salt okunur dosya Windows'ta silinemez
             os.remove(lp(path))
             log.info("log.source_deleted", path=path)
         info["status"] = "done"
     except InterruptedError:
+        cancelled = True
         info["status"] = "cancelled"
         info["error"] = err("error.service_stopping")
         log.info("log.copy_cancelled", path=path)
@@ -1393,14 +1498,22 @@ def run_file(path, job, key, folder, verify_record=None):
             state["pending"] -= 1
             if failed:
                 state["failed_paths"].append(path)
+            if cancelled:
+                state["cancelled"] = True
             done = state["pending"] == 0
+
+            if done and state.get("cancelled"):
+                # Servis durdu: sonuç yazılmaz, çalışma "yarım" kalır; servis açılınca kaldığı yerden devam eder
+                del running[key]
+                done = False
 
             if done:
                 del running[key]
+                unfinished.pop(key, None)   # çalışma bitti (hatalı dosyalar varsa yeniden deneme ayrıca kayıtlı)
                 # Panelde gösterilecek sonuç: ne zaman bitti, kaç dosyadan kaçı hatalı
                 last_results[key] = {
                     "finished": now_text(),
-                    "files": state["total"],
+                    "files": state["total"] + state.get("already", 0),
                     "failed": len(state["failed_paths"])
                 }
                 if not state["failed_paths"]:
@@ -2036,7 +2149,7 @@ class BackupService(win32serviceutil.ServiceFramework):
         win32event.SetEvent(self.stop_event)
 
     def SvcDoRun(self):
-        global last_api_check, last_status_report
+        global last_api_check, last_status_report, last_checkpoint
         # Önce veri klasörü: sadece SYSTEM; kaldırıcı not bıraktıysa veriler silinir ve servis başlamaz
         lock_data_dir()
         if uninstalling():
@@ -2084,13 +2197,17 @@ class BackupService(win32serviceutil.ServiceFramework):
                     try:
                         # Ne yapılacak: normal çalışma mı, yeniden deneme mi, hiçbiri mi?
                         action = None
+                        with running_lock:
+                            unf = unfinished.get(key)
+                            retry = retries.get(key)
                         if is_due(job, key, now):
                             action = "run"
-                        else:
-                            with running_lock:
-                                retry = retries.get(key)
-                                if retry and not retry.get("started") and time.time() >= retry["at"]:
-                                    action = "retry"
+                        elif unf:
+                            # Servis yedek sürerken durmuş: kısa kesintide kaldığı yerden devam, uzun kesintide yeni yedek
+                            started = datetime.fromisoformat(unf["started"])
+                            action = "resume" if now - started <= RESUME_WINDOW else "run"
+                        elif retry and not retry.get("started") and time.time() >= retry["at"]:
+                            action = "retry"
                         if action is None:
                             continue
 
@@ -2112,16 +2229,28 @@ class BackupService(win32serviceutil.ServiceFramework):
                             with running_lock:
                                 del access_problems[key]
 
-                        if action == "run":
-                            # Zamanı gelen normal çalışma bekleyen yeniden denemenin yerini alır
-                            with running_lock:
-                                retries.pop(key, None)
-                                last_runs[key] = now
-                            last_schedules[key] = job["schedule"]
-                            save_state()
-                            log.info("log.job_started", backup_type=job.get("backup_type", "full"),
-                                     source=job["source"], target=job["target"])
-                            folder = now.strftime(FOLDER_FORMAT)   # bu çalışmanın hedefteki tarih klasörü
+                        if action in ("run", "resume"):
+                            if action == "run":
+                                # Normal çalışma bekleyen yeniden denemenin ve yarım kalan çalışmanın yerini alır
+                                with running_lock:
+                                    retries.pop(key, None)
+                                    abandoned = unfinished.pop(key, None)
+                                if abandoned:
+                                    give_up_unfinished(job, key, abandoned)
+                                folder = now.strftime(FOLDER_FORMAT)   # bu çalışmanın hedefteki tarih klasörü
+                                with running_lock:
+                                    last_runs[key] = now
+                                    last_schedules[key] = job["schedule"]
+                                    # Bitene kadar "yarım": servis bu sırada durursa açılınca kaldığı yerden devam eder
+                                    unfinished[key] = {"folder": folder, "started": now.isoformat(timespec="seconds"),
+                                                       "total": None}
+                                save_state()
+                                log.info("log.job_started", backup_type=job.get("backup_type", "full"),
+                                         source=job["source"], target=job["target"])
+                            else:
+                                with running_lock:
+                                    folder = unf["folder"]
+                                clean_temp(job, folder)   # ani kesintide yarım kalan geçici dosyalar
                             paths = list_files(job["source"])
                             listed = list(paths)   # kaynaktaki bütün dosyalar (katalog: kaynağın bu andaki hali)
                             verify = {}
@@ -2140,17 +2269,51 @@ class BackupService(win32serviceutil.ServiceFramework):
                                     # Kopyala: yedeklenmiş olanlar atlanır
                                     log.info("log.incremental_new", new=len(paths) - len(done), total=len(paths))
                                     paths = [p for p in paths if p not in done]
+                            already = 0
+                            if action == "resume":
+                                # Kesintiden önce bu çalışmanın klasörüne yedeklenmiş ve o zamandan beri değişmemiş dosyalar
+                                # tekrar kopyalanmaz. Taşı'da kaynaktan silinmemiş olabilirler: doğrulanıp silinirler.
+                                with running_lock:
+                                    records = {p: list(r) for p, r in backed_up.get(key, {}).items()
+                                               if len(r) >= 3 and r[2] == folder}
+                                    already = len(records)
+                                here = {}
+                                for p in paths:
+                                    record = records.get(p)
+                                    try:
+                                        if record and record[:2] == [os.stat(lp(p)).st_size, os.stat(lp(p)).st_mtime_ns]:
+                                            here[p] = record
+                                    except OSError:
+                                        pass
+                                if job.get("mode", "copy") == "move":
+                                    verify.update(here)
+                                    # Kesintiden önce taşınanlar kaynakta yok ama bu yedeğin parçası: katalogda (Geri yükle) görünsünler
+                                    known = set(listed)
+                                    listed += [p for p in records if p not in known]
+                                    already -= len(here)   # bunlar bu turda doğrulanıp sayılacak
+                                else:
+                                    paths = [p for p in paths if p not in here]
+                                with running_lock:
+                                    total = (unfinished.get(key) or {}).get("total")
+                                log.info("log.backup_resumed", left=len(paths), total=total or already + len(paths),
+                                         folder=folder, source=job["source"], target=job["target"])
                             if not paths:
                                 log.info("log.job_nothing_to_copy", source=job["source"], target=job["target"])
                                 with running_lock:
-                                    # Kopyalanacak dosya yok: çalışma yine de başarılı (0 dosya); panelde son sonuç olarak görünür
-                                    last_results[key] = {"finished": now_text(), "files": 0, "failed": 0}
+                                    # Kopyalanacak dosya yok: çalışma yine de başarılı; panelde son sonuç olarak görünür
+                                    last_results[key] = {"finished": now_text(), "files": already, "failed": 0}
+                                    unfinished.pop(key, None)
                                 record_catalog(job, key, folder, listed, True)   # kopyalanacak yok ama silinen olabilir
                                 save_state()
                                 continue
+                            if action == "run":
+                                with running_lock:
+                                    if key in unfinished:
+                                        unfinished[key]["total"] = len(paths)   # "yarım kaldı: 360 / 2000" için
+                                save_state()
                             if len(paths) > len(verify):   # klasör sadece en az bir dosya kopyalanacaksa oluşur
                                 log.info("log.job_folder", folder=folder)
-                            start_job(pool, job, key, paths, get_retry(job)["count"], folder, verify, listed)
+                            start_job(pool, job, key, paths, get_retry(job)["count"], folder, verify, listed, already)
 
                         else:
                             # Sadece hatalı dosyaları tekrar kopyala. Kayıt, deneme bitene kadar
@@ -2159,6 +2322,7 @@ class BackupService(win32serviceutil.ServiceFramework):
                                 retry = retries[key]
                                 retry["started"] = True
                             log.info("log.job_retrying", count=len(retry["paths"]), source=job["source"], target=job["target"])
+                            clean_temp(job, retry.get("folder"))
                             start_job(pool, job, key, retry["paths"], retry["left"],
                                       retry.get("folder") or now.strftime(FOLDER_FORMAT))
 
@@ -2177,6 +2341,11 @@ class BackupService(win32serviceutil.ServiceFramework):
                     check_forced_removal()   # servis zorla siliniyor mu (sc delete)?
                     report_unclean_stop()    # önceki çalışma düzgün bitmediyse (bildirilmediyse)
                 write_history()
+                # Yedek sürerken yedeklenen dosyaları diske yaz: ani kesintide (elektrik, çökme) devam ederken tekrar
+                # kopyalanmasınlar (en fazla son dakikanınkiler tekrar kopyalanır)
+                if running and time.time() - last_checkpoint >= CHECKPOINT_SECONDS:
+                    last_checkpoint = time.time()
+                    save_state()
 
                 if win32event.WaitForSingleObject(self.stop_event, 1000) == win32event.WAIT_OBJECT_0:
                     break
@@ -2187,6 +2356,7 @@ class BackupService(win32serviceutil.ServiceFramework):
             # Çalışan thread'lere dur de, sırada bekleyenleri hiç başlatma, bitmelerini bekle
             stopping.set()
             pool.shutdown(wait=True, cancel_futures=True)
+            save_state()   # bu çalışmada yedeklenenler: açılınca yarım kalan yedek bunları tekrar kopyalamaz
             write_status(build_status())
             write_history()
 

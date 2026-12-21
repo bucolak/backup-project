@@ -13,6 +13,7 @@ Her hedef dosyası aynı şeyleri sağlar (servis hangi hedef olduğunu bilmeden
         .move(src, dst)          "son N yedek": dosyayı hedefin içinde başka yedeğin klasörüne taşır
                                  (src yoksa ama dst varsa önceden taşınmış sayılır)
         .remove_folder(name)     "son N yedek": bir yedeğin tarih klasörünü içindekilerle siler (yoksa bir şey yapmaz)
+        .clean_temp(folder)      (isteğe bağlı) ani kesintide tarih klasöründe yarım kalan geçici dosyaları siler
 rel: hedefin içindeki yol, "/" ile ayrılmış: "2026-11-23_02-00-00/alt/a.txt"
 svc: servisin ortak yardımcıları (lp, calculate_hash, CHUNK_SIZE, TEMP_SUFFIX, stopping, ...)
 """
@@ -177,6 +178,20 @@ class Target:
         os.makedirs(os.path.dirname(target), exist_ok=True)
         self.lock_backup_folder(dst)
         os.replace(source, target)
+
+    def clean_temp(self, folder):
+        """Ani kesintide (elektrik, çökme) bu tarih klasöründe yarım kalmış geçici dosyaları siler: sadece servisin
+        kendi geçici dosyaları (.bksvc.part), başka hiçbir dosyaya dokunulmaz. Silinen dosya sayısını döndürür."""
+        removed = 0
+        for directory, _, names in os.walk(self.svc.lp(self.full(folder))):
+            for name in names:
+                if name.endswith(self.svc.TEMP_SUFFIX):
+                    try:
+                        os.remove(os.path.join(directory, name))
+                        removed += 1
+                    except OSError:
+                        pass   # silinemedi: bir sonraki devamda tekrar denenir
+        return removed
 
     def remove_folder(self, name):
         def writable(func, path, _):

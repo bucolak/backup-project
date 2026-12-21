@@ -1400,7 +1400,9 @@ function renderRestoreRuns() {
   $("r-runs").innerHTML = dayRuns.length ? dayRuns.map((r) => `
     <button type="button" class="rrun" data-run="${r.id}" aria-pressed="${r.id === R.run}">
       <span class="rrun-time">${esc(runTime(r))}</span>
-      <span class="muted small">${esc(t("restore.files", { n: r.files }))}</span>
+      ${r.incomplete   // yarım kalan yedek: kopyalanabilenler burada, kalanlar önceki yedeklerden
+        ? `<span class="small rrun-incomplete">${esc(t("restore.incomplete", { done: r.incomplete.done, total: r.incomplete.total }))}</span>`
+        : `<span class="muted small">${esc(t("restore.files", { n: r.files }))}</span>`}
     </button>`).join("")
     : `<p class="hint msg">${esc(t("restore.no_runs_day"))}</p>`;
 }
@@ -2815,7 +2817,7 @@ function renderChart(today) {
     <div class="legend"><span><i class="lg ok"></i>${esc(t("overview.legend_ok"))}</span><span><i class="lg bad"></i>${esc(t("overview.legend_failed"))}</span></div>`;
 }
 
-const EVENT_BAD = new Set(["problem", "run_failed", "service_crashed", "service_power_loss"]);
+const EVENT_BAD = new Set(["problem", "run_failed", "run_incomplete", "service_crashed", "service_power_loss"]);
 const EVENT_GOOD = new Set(["resolved", "run_ok"]);
 
 // Sorunun kısa açıklaması: dil dosyasındaki "problem.<tür>.detail" yazısı (varsa) + hatanın kendisi (varsa)

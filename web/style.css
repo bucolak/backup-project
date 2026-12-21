@@ -811,6 +811,8 @@ form.srow { flex-direction: unset; }
 .rrun:hover { background: var(--surface-2); }
 .rrun[aria-pressed="true"] { background: var(--accent-soft); box-shadow: inset 3px 0 0 var(--accent); }
 .rrun-time { font-weight: 600; font-variant-numeric: tabular-nums; }
+.rrun:has(.rrun-incomplete) { flex-wrap: wrap; row-gap: 2px; }
+.rrun-incomplete { flex-basis: 100%; color: var(--warn); font-weight: 600; text-align: left; }   /* yarım kalan yedek: saatin altında */
 .rrun[aria-pressed="true"] .rrun-time { color: var(--accent); }
 .rfiles-head { gap: 12px; }
 .rfiles-head .search { max-width: 300px; min-width: 180px; }

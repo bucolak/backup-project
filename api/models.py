@@ -179,6 +179,9 @@ class CatalogRun(Base):
     # folder: o çalışmanın hedefteki tarih klasörü (2026-12-07_02-00-00)
     # changed: {kaynağa göre yol: [kopyanın durduğu tarih klasörü, zip'li mi, boyut, değişme zamanı]} (yeni/değişen)
     # deleted: [kaynağa göre yol] (kaynaktan silinenler; Taşı işlerinde boş: taşınan dosya silinmiş sayılmaz)
+    # incomplete: yarım kalan yedek (servis yedek sürerken durdu, devam edilmeden yerine yeni yedek başladı):
+    #   {"done": kopyalanan dosya, "total": kopyalanacak dosya, "started": başlama zamanı}; tamamlanan yedekte boş.
+    #   Geri yükle'de "Incomplete" olarak görünür; kopyalanmayan dosyalar önceki yedeklerden gelir.
     # İş silinince ya da kaynağı/hedefi değişince silinir. Hedefteki klasörler durdukça tutulur (süreyle silinmez).
     __tablename__ = "catalog_runs"
     __table_args__ = {"sqlite_autoincrement": True}
@@ -188,6 +191,7 @@ class CatalogRun(Base):
     created_at: Mapped[str] = mapped_column(Text)
     changed: Mapped[dict | None] = mapped_column(Json)
     deleted: Mapped[list | None] = mapped_column(Json)
+    incomplete: Mapped[dict | None] = mapped_column(Json)
 
 
 class JobArchive(Base):
