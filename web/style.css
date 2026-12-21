@@ -862,6 +862,10 @@ form.srow { flex-direction: unset; }
 .chc-code .btn { min-height: 36px; padding: 6px 14px; }
 .chc-verify .link-btn { align-self: flex-start; color: var(--accent); text-decoration: none; font-size: 13px; padding: 0; }
 .chc-verify .link-btn:disabled { color: var(--muted); cursor: default; }
+/* Kurallar: değişince kendiliğinden kaydedilir; "Kaydedildi" kısa süre görünür */
+.rule-status { margin: 0; min-height: 18px; font-size: 13px; color: var(--good); font-weight: 600; opacity: 0; transition: opacity .2s; }
+.rule-status.shown { opacity: 1; }
+@media (prefers-reduced-motion: reduce) { .rule-status { transition: none; } }
 .chc-verify .error, .chc-verify .ok-msg { font-size: 12.5px; padding: 6px 10px; }
 .pick.unverified span { color: var(--muted); border-style: dashed; }
 .pick small { font-size: 11.5px; }

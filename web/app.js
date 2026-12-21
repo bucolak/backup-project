@@ -530,25 +530,45 @@ function renderRules() {
   $("report-time").value = rules.weekly_report.time || "09:00";
 }
 
-document.querySelectorAll(".rule-form").forEach((ruleForm) => ruleForm.addEventListener("submit", (e) => {
-  e.preventDefault();
+// Kanal, gün ya da saat değişince kendiliğinden kaydedilir (ayrı Kaydet butonu yok). Saat yazılırken her rakamda
+// kaydedilmesin diye kısa bir bekleme var. Kaydedilemezse kayıtlı hâline döner ve hata yazılır.
+function saveRule(ruleForm) {
   const kind = ruleForm.id.slice("rule-".length);
   const error = ruleForm.querySelector(".error");
-  const ok = ruleForm.querySelector(".ok-msg");
-  error.hidden = true;
-  ok.hidden = true;
+  const status = ruleForm.querySelector(".rule-status");
   const body = { channel_ids: [...ruleForm.querySelectorAll(".rule-channels input:checked")].map((input) => input.value) };
-  if (kind === "weekly_report") Object.assign(body, { weekday: Number($("report-weekday").value), time: $("report-time").value });
+  if (kind === "weekly_report") {
+    if (!$("report-time").value) return;   // saat yarım yazılmış: tamamlanınca kaydedilir
+    Object.assign(body, { weekday: Number($("report-weekday").value), time: $("report-time").value });
+  }
+  const run = ruleForm.saveRun = (ruleForm.saveRun || 0) + 1;   // son değişikliğin cevabı geçerli
+  error.hidden = true;
+  status.classList.remove("shown");
   fetch(API_URL + "/notification/rules/" + kind, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
     .then((response) => {
       if (!response.ok) throw new Error(t("rules.failed", { status: response.status }));
       rules[kind] = body;
-      ok.textContent = t("rules.saved");
-      ok.hidden = false;
+      if (run !== ruleForm.saveRun) return;
+      status.textContent = t("rules.saved");
+      status.classList.add("shown");
+      clearTimeout(ruleForm.statusTimer);
+      ruleForm.statusTimer = setTimeout(() => status.classList.remove("shown"), 2000);
       render();   // iş kartlarında "genel: ..." yazısı
     })
-    .catch((failure) => { error.textContent = failure.message; error.hidden = false; });
-}));
+    .catch((failure) => {
+      if (run !== ruleForm.saveRun) return;
+      renderRules();   // kayıtlı hâline dön
+      error.textContent = failure.message;
+      error.hidden = false;
+    });
+}
+document.querySelectorAll(".rule-form").forEach((ruleForm) => {
+  ruleForm.addEventListener("submit", (e) => e.preventDefault());
+  ruleForm.addEventListener("change", () => {
+    clearTimeout(ruleForm.saveTimer);
+    ruleForm.saveTimer = setTimeout(() => saveRule(ruleForm), 400);
+  });
+});
 
 // Kaç iş bu kanala bildirim gönderiyor
 function channelUse(id) {
