@@ -234,6 +234,10 @@ fieldset { border: 0; padding: 0; margin: 0; display: flex; flex-direction: colu
 
 .hint { font-size: 13px; color: var(--muted); margin: 0; }
 .error { margin: 0; padding: 9px 12px; border-radius: 7px; background: var(--err-soft); color: var(--fg); border-left: 3px solid var(--err); font-size: 14px; }
+/* Alanın altındaki anında uyarı (kaynak/hedef iç içe): alan kırmızı çerçeveli */
+.field-error { margin: 6px 0 0; font-size: 13px; color: var(--err); line-height: 1.4; }
+input[aria-invalid="true"] { border-color: var(--err); }
+input[aria-invalid="true"]:focus-visible { outline-color: var(--err); }
 .ok-msg { margin: 0; padding: 9px 12px; border-radius: 7px; background: var(--accent-soft); color: var(--accent); border-left: 3px solid var(--accent); font-size: 14px; }
 .actions { display: flex; gap: 10px; justify-content: flex-end; flex-wrap: wrap; }
 .btn { border-radius: 7px; padding: 8px 16px; min-height: 40px; border: 1px solid var(--line); background: var(--surface); color: var(--fg); font-weight: 500; }

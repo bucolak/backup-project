@@ -1978,18 +1978,43 @@ function pathOverlaps(a, b) {
   return x === y || x.startsWith(y + sep) || y.startsWith(x + sep);
 }
 
+// Yerel hedef: kaynakla aynı klasör ya da kaynağın içi olamaz (yedekler tekrar tekrar yedeklenir; API de bakar).
+// Bu kontroller sadece iki klasör aynı bilgisayardayken anlamlı. İkisi de yazılmadıysa hata yok.
+function pathError(job) {
+  if (!job.source || !job.target || !targetInfo(job.target_type).local_path) return null;
+  const src = normPath(job.source), dst = normPath(job.target);
+  if (src === dst) return t("form.error_same_folder");
+  if ((dst + "\\").startsWith(src + "\\")) return t("form.error_target_inside");
+  return null;
+}
+
+// Formda kaynak, hedef, hedef türü ya da makine değişince: sorun varsa hedef alanının altında hemen yazılır,
+// iki alan da işaretlenir (Save'e basmayı beklemeden). Yazarken her harfte değil, kısa bir duraksamadan sonra.
+let pathCheckTimer = null;
+function updatePathError() {
+  const message = form.hidden ? null : pathError(readForm());
+  $("path-error").textContent = message || "";
+  $("path-error").hidden = !message;
+  ["source", "target"].forEach((id) => {
+    if (message) $(id).setAttribute("aria-invalid", "true");
+    else $(id).removeAttribute("aria-invalid");
+  });
+}
+form.addEventListener("input", (e) => {
+  if (!["source", "target"].includes(e.target.id)) return;
+  clearTimeout(pathCheckTimer);
+  pathCheckTimer = setTimeout(updatePathError, 300);
+});
+form.addEventListener("change", updatePathError);
+
 function validate(job) {
   if (!job.machine_id) return t("form.error_machine");
   if (!job.source) return t("form.error_source");
   if (!job.target_type) return t("form.error_target_type");
   if (!targetUsable(job.target_type)) return t("form.error_cloud_account", { type: typeLabel(job.target_type) });
   if (!job.target) return t("form.error_target");
-  if (targetInfo(job.target_type).local_path) {
-    // Bu kontroller sadece iki klasör aynı bilgisayardayken anlamlı
-    const src = normPath(job.source), dst = normPath(job.target);
-    if (src === dst) return t("form.error_same_folder");
-    if ((dst + "\\").startsWith(src + "\\")) return t("form.error_target_inside");
-  }
+  const nested = pathError(job);
+  if (nested) return nested;
   if (jobs.some((j, i) => i !== editIndex && j.machine_id === job.machine_id && j.target_type === job.target_type
     && samePath(j.source, job.source) && samePath(j.target, job.target))) return t("form.error_duplicate");
   // Taşı dosyaları kaynaktan siler: aynı (ya da iç içe) kaynağı kullanan başka iş olamaz (API de bakar)
@@ -2278,6 +2303,7 @@ function openForm(open, index = null) {
   syncDropdowns();   // form.reset() seçim kutularının değerini değiştirdi
   updateMachineNote();
   updateMoveOption();
+  updatePathError();   // düzenlenen işte de (ya da boş formda temizlenir)
   if (open) $("machine-dd").focus();
 }
 

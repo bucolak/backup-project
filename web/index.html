@@ -209,7 +209,9 @@
       </div>
       <div class="field">
         <label class="req" for="target" id="target-label" data-t="form.target"></label>
-        <input class="path" type="text" id="target" aria-required="true" autocomplete="off" spellcheck="false">
+        <input class="path" type="text" id="target" aria-required="true" autocomplete="off" spellcheck="false" aria-describedby="path-error">
+        <!-- Kaynak ve hedef yazılırken anında kontrol: aynı klasör ya da hedef kaynağın içinde (Save'i beklemeden) -->
+        <p class="field-error" id="path-error" role="alert" hidden></p>
       </div>
     </section>
     <section class="fsec">
