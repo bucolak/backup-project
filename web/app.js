@@ -206,6 +206,8 @@ let machineList = [];   // makineler API'den geldiği sırayla: {id, name, creat
 let statuses = {};      // makine id'si -> makinenin API'ye son gönderdiği durum
 let targetTypes = {};   // hedef türleri (API'deki targets.json): tür -> ad, alan yazısı, örnek yol
 let editIndex = null;   // düzenlenen işin sırası; yeni iş eklenirken null
+let formBaseline = "";   // formun açıldığı andaki hali (kaydedilmemiş değişiklik kontrolü)
+let formTouched = false;   // kullanıcı formda bir şeye dokundu mu (makine listesi gibi sonradan yüklenenler sayılmaz)
 let channels = [];      // hesabın bildirim kanalları (bildirim sisteminden, API üzerinden): {id, type, address}
 let channelsLoaded = false;   // kanallar alınamadıysa formdaki seçim kaydedilmez, işin eski kanalları korunur
 let channelsError = "";
@@ -2264,7 +2266,7 @@ function fillForm(job) {
 
 // Form açılınca hedef türleri yeniden alınır: sunucuda şirkete yeni bulut hesabı eklendiyse listede çıksın
 function refreshTargetTypes() {
-  apiJson("/targets")
+  return apiJson("/targets")
     .then((data) => {
       targetTypes = data;
       if (form.hidden) return;
@@ -2293,8 +2295,7 @@ function openForm(open, index = null) {
   editIndex = open ? index : null;
   form.reset();
   updateKeepField();
-  if (open) loadMachines();   // form açılırken yeni kaydolan makineler de listede olsun
-  if (open) refreshTargetTypes();
+  if (open) Promise.allSettled([loadMachines(), refreshTargetTypes()]).then(rebaseForm);   // yeni kaydolan makineler, güncel hedef türleri
   renderJobChannels();
   updateScheduleFields();
   fillTargetTypes();
@@ -2310,13 +2311,36 @@ function openForm(open, index = null) {
   updateMoveOption();
   updatePathError();   // düzenlenen işte de (ya da boş formda temizlenir)
   if (open) $("machine-dd").focus();
+  // Kaydedilmemiş değişiklik var mı: formun açıldığı andaki hali saklanır, kapatırken karşılaştırılır
+  formTouched = false;
+  formBaseline = open ? formSnapshot() : "";
 }
 
+// ---- Kaydedilmemiş değişiklikler ----
+// Form yanlışlıkla kapanıp girilen ayarlar kaybolmasın: dışına tıklamak formu kapatmaz; X / Cancel / Esc'de
+// değişiklik varsa sorulur. Sayfa yenilenir ya da sekme kapatılırsa tarayıcı uyarır.
+function formSnapshot() { return JSON.stringify(readForm()); }
+function formDirty() { return !form.hidden && formTouched && formSnapshot() !== formBaseline; }
+// Liste ve hedef türleri sonradan yüklenince formun değerleri değişebilir: kullanıcı henüz dokunmadıysa başlangıç
+// hali yeniden alınır (yoksa hiçbir şey değiştirilmediği halde "kaydedilmemiş değişiklik var" denirdi)
+function rebaseForm() { if (!form.hidden && !formTouched) formBaseline = formSnapshot(); }
+form.addEventListener("pointerdown", (e) => { if (e.isTrusted) formTouched = true; });
+form.addEventListener("keydown", (e) => { if (e.isTrusted && e.key !== "Escape" && e.key !== "Tab") formTouched = true; });
+function closeForm() {
+  if (!formDirty()) { openForm(false); return; }
+  askConfirm({ title: t("form.unsaved_title"), text: t("form.unsaved_text"), ok: t("form.unsaved_discard"),
+    cancel: t("form.unsaved_keep") })
+    .then((discard) => { if (discard) openForm(false); });
+}
+window.addEventListener("beforeunload", (e) => {
+  if (formDirty()) { e.preventDefault(); e.returnValue = ""; }
+});
+
 addBtn.addEventListener("click", () => openForm(true));
-$("cancel-btn").addEventListener("click", () => openForm(false));
-$("drawer-close").addEventListener("click", () => openForm(false));
-$("drawer-backdrop").addEventListener("click", () => openForm(false));
-document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !form.hidden) openForm(false); });
+$("cancel-btn").addEventListener("click", closeForm);
+$("drawer-close").addEventListener("click", closeForm);
+// Dışına tıklamak formu kapatmaz (yanlışlıkla tıklanınca girilen ayarlar kaybolmasın)
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !form.hidden && $("dialog").hidden) closeForm(); });
 $("type").addEventListener("change", updateScheduleFields);
 $("target-type").addEventListener("change", updateTargetField);
 $("machine").addEventListener("change", updateTargetField);   // bulut türlerinde örnek yolda makinenin adı var
