@@ -399,7 +399,10 @@ button.group-head:hover { background: var(--surface-2); }
 .pill.bad { background: var(--bad-soft); color: var(--bad-fg); }
 .pill.run { background: var(--accent-soft); color: var(--accent); }
 .groups { container-type: inline-size; }
-.jrows .job { grid-template-columns: minmax(220px, 1fr) 124px 100px 116px 112px 128px 232px; gap: 6px 12px; padding: 13px 18px; }
+.jrows .job { grid-template-columns: minmax(220px, 1fr) 148px 100px 116px 112px 128px 232px; gap: 6px 12px; padding: 13px 18px; }
+/* Hücre sütuna sığmazsa alt satıra geçer (yan sütuna taşmaz): "Mon, Tue, Wed, Thu, Fri 12:34" gibi */
+.jrows .cell { white-space: normal; align-items: flex-start; line-height: 1.35; overflow-wrap: anywhere; }
+.jrows .cell svg { flex-shrink: 0; margin-top: 1px; }
 .ji { flex: none; color: var(--muted); }
 .jrows .route { gap: 3px; }
 .path-line { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; min-width: 0; }
