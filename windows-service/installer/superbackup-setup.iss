@@ -16,7 +16,7 @@
 ;   kimliği ve ayarları yeni klasöre taşınır, yani güncellemede kod sorulmaz.
 
 #define AppName "SuperBackup"
-#define AppVersion "1.0"
+#define AppVersion "1.1"
 ; Sunucunun adresi: domain alınınca burası değişir ve kurulum dosyası yeniden derlenir
 #define ApiUrl "https://89.252.190.125"
 #define ServiceName "superbackup-service"
