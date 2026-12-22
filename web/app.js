@@ -2015,6 +2015,10 @@ function validate(job) {
   if (!job.target) return t("form.error_target");
   const nested = pathError(job);
   if (nested) return nested;
+  // 7z'yi servisin yeni sürümü yapar: eski servis 7z'li işi çalıştıramaz (API de bakar)
+  if (job.compression === "7z" && !((statuses[job.machine_id] || {}).status?.compressions || []).includes("7z")) {
+    return t("form.error_7z_unsupported");
+  }
   if (jobs.some((j, i) => i !== editIndex && j.machine_id === job.machine_id && j.target_type === job.target_type
     && samePath(j.source, job.source) && samePath(j.target, job.target))) return t("form.error_duplicate");
   // Taşı dosyaları kaynaktan siler: aynı (ya da iç içe) kaynağı kullanan başka iş olamaz (API de bakar)
@@ -2155,7 +2159,8 @@ function render() {
       <div class="jrows" ${open ? "" : "hidden"}>
       ${items.map(({ j, i }) => {
         const s = statuses[j.machine_id] && statuses[j.machine_id].status.jobs.find((x) => x.id === j.id);
-        const extra = [t("mode." + (j.mode || "copy")), (j.compression || "none") === "zip" ? t("compression.zip_short") : ""].filter(Boolean).join(" · ");
+        const packed = { zip: "compression.zip_short", "7z": "compression.7z_short" }[j.compression || "none"];
+        const extra = [t("mode." + (j.mode || "copy")), packed ? t(packed) : ""].filter(Boolean).join(" · ");
         return `
       <div class="job${j.id === highlightJob && Date.now() < highlightUntil ? " hl" : ""}" data-job-id="${j.id}">
         <div class="route">

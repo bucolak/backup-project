@@ -3,6 +3,7 @@ import hashlib
 import importlib
 import json
 import logging
+import lzma
 import os
 import platform
 import re
@@ -12,6 +13,7 @@ import shutil
 import socket
 import ssl
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -19,6 +21,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import zlib
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
@@ -32,7 +35,7 @@ from cryptography.fernet import Fernet
 # Derlenmiş mi: Nuitka derlediği koda __compiled__ koyar (kurulumda servis derlenmiş program: build.sh).
 # Derlenmişte programın klasörü çalışan dosyanın klasörü (/opt/superbackup); geliştirirken service.py'nin klasörü.
 INSTALLED = "__compiled__" in globals()
-VERSION = "1.0.0"   # servisin sürümü (panelde makinenin adının altında görünür)
+VERSION = "1.1.0"   # servisin sürümü (panelde makinenin adının altında görünür)
 BASE_DIR = os.path.dirname(os.path.abspath(sys.argv[0] if INSTALLED else __file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 TARGETS_DIR = os.path.join(BASE_DIR, "targets")   # her hedef türü burada kendi klasöründe: local/, pcloud/, gdrive/ ...
@@ -382,7 +385,7 @@ _logger.addHandler(api_log_handler)
 DAYS = ["pzt", "sal", "car", "per", "cum", "cmt", "paz"]
 SCHEDULE_TYPES = ["daily", "weekly", "interval"]
 MODES = ["copy", "move"]
-COMPRESSIONS = ["none", "zip"]   # none: dosyalar olduğu gibi; zip: zip olmayan her dosya ayrı ayrı ziplenir   # copy: kaynak kalır; move: dosya hedefte doğrulandıktan sonra kaynaktan silinir
+COMPRESSIONS = ["none", "zip", "7z"]   # none: dosyalar olduğu gibi; zip / 7z: o biçimde olmayan her dosya ayrı ayrı sıkıştırılır   # copy: kaynak kalır; move: dosya hedefte doğrulandıktan sonra kaynaktan silinir
 BACKUP_TYPES = ["full", "incremental"]   # full: her çalışmada bütün dosyalar; incremental: daha önce yedeklenmemiş (yeni/değişmiş) dosyalar
 FOLDER_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}$")   # FOLDER_FORMAT'ın ürettiği ad
 FOLDER_FORMAT = "%Y-%m-%d_%H-%M-%S"   # her çalışma hedefte bu adla bir klasöre yazılır, örn. 2026-11-23_02-00-00
@@ -945,8 +948,19 @@ def calculate_hash(path):
 
 
 def needs_zip(job, path):
-    """İş zip'li ise ve dosya zaten .zip değilse True."""
-    return job.get("compression", "none") == "zip" and not path.lower().endswith(".zip")
+    """Dosya nasıl sıkıştırılacak: True (zip), "7z" ya da False (olduğu gibi). Dosya zaten o biçimdeyse sıkıştırılmaz.
+    Kayıtlarda da bu değer tutulur (zip için True: eski kayıtlarla aynı)."""
+    compression = job.get("compression", "none")
+    if compression == "zip" and not path.lower().endswith(".zip"):
+        return True
+    if compression == "7z" and not path.lower().endswith(".7z"):
+        return "7z"
+    return False
+
+
+def copy_suffix(zipped):
+    """Hedefteki kopyanın eki: a.txt.zip, a.txt.7z ya da yok."""
+    return ".7z" if zipped == "7z" else ".zip" if zipped else ""
 
 
 def zip_one(path, zip_path, info):
@@ -980,6 +994,121 @@ def zip_content_hash(zip_path):
             if not chunk:
                 break
             sha256.update(chunk)
+    return sha256.hexdigest()
+
+
+# 7z: her dosya tek başına bir .7z arşivine konur (LZMA2). Arşivi servis kendisi yazar (Python'un lzma modülü; ek
+# kütüphane yok). Biçim her zaman aynı: 32 baytlık başlık, hemen ardından sıkıştırılmış veri, en sonda dosya bilgisi.
+# API geri yüklerken bu düzene güvenip veriyi baştan sona açar (buluttan inerken beklemeden).
+SEVENZIP_SIGNATURE = b"7z\xbc\xaf\x27\x1c\x00\x04"
+SEVENZIP_DICT = 8 * 1024 * 1024   # sözlük boyutu sabit (8 MB): API açarken aynısını kullanır
+SEVENZIP_FILTERS = [{"id": lzma.FILTER_LZMA2, "preset": 1, "dict_size": SEVENZIP_DICT}]
+SEVENZIP_DICT_PROP = 22   # LZMA2'nin 8 MB için yazdığı ayar baytı: 2 << (22 // 2 + 11)
+
+
+def sevenzip_number(n):
+    """7z'nin sayı biçimi: ilk baytın baştaki 1 bitleri arkadan kaç bayt geleceğini söyler."""
+    if n < 0x80:
+        return bytes([n])
+    for extra in range(1, 9):
+        if extra == 8 or n < (1 << (7 * (extra + 1))):
+            high = (n >> (8 * extra)) if extra < 8 else 0
+            first = ((0xFF << (8 - extra)) & 0xFF) | high
+            return bytes([first]) + (n & ((1 << (8 * extra)) - 1)).to_bytes(extra, "little")
+
+
+def sevenzip_header(name, size, packed, crc, mtime_ns):
+    """Arşivin sonundaki dosya bilgisi (tek dosya). size 0 ise sıkıştırılmış veri yoktur (boş dosya)."""
+    n = sevenzip_number
+    h = b"\x01"   # Header
+    if size:
+        h += b"\x04"   # MainStreamsInfo
+        h += b"\x06" + n(0) + n(1) + b"\x09" + n(packed) + b"\x00"   # PackInfo: veri 32. bayttan başlar, tek parça
+        h += b"\x07\x0b" + n(1) + b"\x00"   # UnpackInfo, Folder: 1 tane, burada yazılı
+        h += n(1) + b"\x21\x21" + n(1) + bytes([SEVENZIP_DICT_PROP])   # 1 kodlayıcı: LZMA2 (id 0x21) + sözlük ayarı
+        h += b"\x0c" + n(size) + b"\x00"   # açılmış boyut
+        h += b"\x08\x0a\x01" + struct.pack("<I", crc) + b"\x00"   # SubStreamsInfo: dosyanın CRC'si (7-Zip de böyle yazar)
+        h += b"\x00"   # MainStreamsInfo sonu
+    h += b"\x05" + n(1)   # FilesInfo: 1 dosya
+    if not size:
+        h += b"\x0e" + n(1) + b"\x80"   # EmptyStream: dosyanın verisi yok
+        h += b"\x0f" + n(1) + b"\x80"   # EmptyFile: klasör değil, boş dosya
+    names = b"\x00" + name.encode("utf-16-le") + b"\x00\x00"
+    h += b"\x11" + n(len(names)) + names
+    # Değişme zamanı (Windows FILETIME: 1601'den beri 100 ns)
+    filetime = mtime_ns // 100 + 116444736000000000
+    h += b"\x14" + n(10) + b"\x01\x00" + struct.pack("<Q", filetime)
+    h += b"\x00\x00"   # FilesInfo sonu, Header sonu
+    return h
+
+
+def sevenzip_one(path, archive_path, info, mtime_ns):
+    """Dosyayı tek başına archive_path'e 7z olarak sıkıştırır; kaynağın SHA-256'sını döndürür."""
+    source_hash = hashlib.sha256()
+    compressor = lzma.LZMACompressor(format=lzma.FORMAT_RAW, filters=SEVENZIP_FILTERS)
+    crc = size = packed = 0
+    with open(lp(path), "rb") as src, open(lp(archive_path), "wb") as dst:
+        dst.write(b"\0" * 32)   # başlığın yeri: boyutlar belli olunca yazılır
+        while True:
+            if stopping.is_set():
+                raise InterruptedError()   # servis duruyor
+            chunk = src.read(CHUNK_SIZE)
+            if not chunk:
+                break
+            source_hash.update(chunk)
+            crc = zlib.crc32(chunk, crc)
+            size += len(chunk)
+            out = compressor.compress(chunk)
+            packed += len(out)
+            dst.write(out)
+            info["copied"] += len(chunk)   # ilerleme: kaynaktan okunan bayt
+        if size:
+            out = compressor.flush()
+            packed += len(out)
+            dst.write(out)
+        else:
+            packed = 0   # boş dosya: veri yazılmaz
+        header = sevenzip_header(os.path.basename(path), size, packed, crc, mtime_ns)
+        dst.write(header)
+        tail = struct.pack("<QQI", packed, len(header), zlib.crc32(header))
+        dst.seek(0)
+        dst.write(SEVENZIP_SIGNATURE + struct.pack("<I", zlib.crc32(tail)) + tail)
+        # Bellekte bekleyen veriyi şimdi diske yazdır (elektrik kesintisine karşı)
+        dst.flush()
+        os.fsync(dst.fileno())
+    return source_hash.hexdigest()
+
+
+def sevenzip_inflate(decompressor, data):
+    """Sıkıştırılmış parçayı açar; çıktı parça parça verilir (çok sıkışmış veri bellekte birden büyümesin)."""
+    yield decompressor.decompress(data, max_length=CHUNK_SIZE)
+    while not decompressor.eof and not decompressor.needs_input:
+        yield decompressor.decompress(b"", max_length=CHUNK_SIZE)
+
+
+def sevenzip_content_hash(archive_path):
+    """7z'nin içindeki dosyayı açıp okur, SHA-256'sını döndürür (doğrulama için). Bozuksa None."""
+    sha256 = hashlib.sha256()
+    with open(lp(archive_path), "rb") as f:
+        start = f.read(32)
+        tail = start[12:32]
+        if start[:8] != SEVENZIP_SIGNATURE or struct.unpack("<I", start[8:12])[0] != zlib.crc32(tail):
+            return None
+        packed, header_size, header_crc = struct.unpack("<QQI", tail)
+        left = packed
+        decompressor = lzma.LZMADecompressor(format=lzma.FORMAT_RAW,
+                                             filters=[{"id": lzma.FILTER_LZMA2, "dict_size": SEVENZIP_DICT}])
+        while left:
+            chunk = f.read(min(CHUNK_SIZE, left))
+            if not chunk:
+                return None
+            left -= len(chunk)
+            for out in sevenzip_inflate(decompressor, chunk):
+                sha256.update(out)
+        if packed and not decompressor.eof:
+            return None
+        if zlib.crc32(f.read(header_size)) != header_crc:
+            return None
     return sha256.hexdigest()
 
 
@@ -1281,9 +1410,9 @@ def get_target(job):
 
 
 def backup_rel_path(job, path, folder, zipped):
-    """Dosyanın hedefin içindeki yolu: "<tarih klasörü>/alt/a.txt" (zip'li saklandıysa a.txt.zip)."""
+    """Dosyanın hedefin içindeki yolu: "<tarih klasörü>/alt/a.txt" (sıkıştırılmışsa a.txt.zip / a.txt.7z)."""
     rel = folder + "/" + os.path.relpath(path, job["source"]).replace(os.sep, "/")
-    return rel + ".zip" if zipped else rel
+    return rel + copy_suffix(zipped)
 
 
 def already_backed_up(job, key, path):
@@ -1326,11 +1455,16 @@ def save_file(job, target, path, folder, info, source_info):
     try:
         if zipped:
             # Önce bu bilgisayarın geçici klasöründe zip'le ve zip'i doğrula; hedefe zip konur
-            temp_zip = os.path.join(tempfile.gettempdir(), "bksvc-" + secrets.token_hex(4) + ".zip" + TEMP_SUFFIX)
+            temp_zip = os.path.join(tempfile.gettempdir(), "bksvc-" + secrets.token_hex(4) + copy_suffix(zipped) + TEMP_SUFFIX)
             info["status"] = "zipping"
-            source_sha256 = zip_one(path, temp_zip, info)
-            if source_sha256 != zip_content_hash(temp_zip):
-                raise ServiceError("error.zip_verify_failed", path=path)
+            if zipped == "7z":
+                source_sha256 = sevenzip_one(path, temp_zip, info, source_info.st_mtime_ns)
+                if source_sha256 != sevenzip_content_hash(temp_zip):
+                    raise ServiceError("error.7z_verify_failed", path=path)
+            else:
+                source_sha256 = zip_one(path, temp_zip, info)
+                if source_sha256 != zip_content_hash(temp_zip):
+                    raise ServiceError("error.zip_verify_failed", path=path)
             os.utime(lp(temp_zip), ns=(source_info.st_atime_ns, source_info.st_mtime_ns))   # zip'in tarihi = kaynağın tarihi
             upload_path = temp_zip
 
@@ -1348,7 +1482,7 @@ def save_file(job, target, path, folder, info, source_info):
     if (after.st_size, after.st_mtime_ns) != (source_info.st_size, source_info.st_mtime_ns):
         raise ServiceError("error.file_changed", path=path)
 
-    log.info("log.zipped" if zipped else "log.saved", path=path, target=info["target"])
+    log.info("log.7z_saved" if zipped == "7z" else "log.zipped" if zipped else "log.saved", path=path, target=info["target"])
     return zipped, source_sha256, stored_hash
 
 
@@ -1400,7 +1534,7 @@ def record_catalog(job, key, folder, paths, full, incomplete=None):
             record = records.get(path)
             if record and len(record) >= 4:
                 rel = os.path.relpath(path, job["source"]).replace(os.sep, "/")
-                current[rel] = [record[2], bool(record[3]), record[0],
+                current[rel] = [record[2], record[3] if record[3] == "7z" else bool(record[3]), record[0],
                                 datetime.fromtimestamp(record[1] / 1e9).isoformat(timespec="seconds")]
         changed = {rel: value for rel, value in current.items() if previous.get(rel) != value}
         deleted = []
@@ -1524,14 +1658,14 @@ def apply_retention(plan):
             for path, record in list(files.items()):
                 if len(record) >= 4 and record[2] == oldest:
                     rel = os.path.relpath(path, job["source"]).replace(os.sep, "/")
-                    if oldest + "/" + rel + (".zip" if record[3] else "") in moved:
+                    if oldest + "/" + rel + copy_suffix(record[3]) in moved:
                         record[2] = following
                     else:
                         del files[path]
             entries = catalog_sent.get(key, {})
             for rel, value in list(entries.items()):
                 if value[0] == oldest:
-                    if oldest + "/" + rel + (".zip" if value[1] else "") in moved:
+                    if oldest + "/" + rel + copy_suffix(value[1]) in moved:
                         value[0] = following
                     else:
                         del entries[rel]
@@ -1763,6 +1897,7 @@ def build_status():
             "os": platform.system(),   # "Windows" / "Linux"
             "system": system_name(),   # "Ubuntu 24.04.1 LTS": panelde makinenin adının altında görünür
             "version": VERSION,        # servisin sürümü (panelde sistemin yanında)
+            "compressions": COMPRESSIONS,   # servisin yapabildiği sıkıştırmalar (panel 7z'yi buna göre açar)
             "config_errors": list(config_errors),
             "jobs": job_list,
             "active": [measure_speed(info) for info in active.values()]

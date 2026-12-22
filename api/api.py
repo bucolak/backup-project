@@ -1250,7 +1250,7 @@ def path_overlaps(a, b):
 
 
 JOB_TIME = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")   # "02:00"
-JOB_OPTIONS = {"mode": ("copy", "move"), "compression": ("none", "zip"), "backup_type": ("full", "incremental")}
+JOB_OPTIONS = {"mode": ("copy", "move"), "compression": ("none", "zip", "7z"), "backup_type": ("full", "incremental")}
 INTERVAL_MAX = 525600   # en fazla bir yıl (dakika)
 
 
@@ -1310,6 +1310,12 @@ def check_job_body(db, job, account_id, job_id=None):
     check_job_fields(job)
     if db.scalar(select(Machine.id).where(Machine.id == job.get("machine_id"), Machine.account_id == account_id)) is None:
         raise HTTPException(400, "job_machine_not_in_account")
+    # 7z'yi servisin yeni sürümü yapar: eski servis 7z'li işi tanımaz, hiç çalıştırmaz. Servis yapabildiklerini
+    # durumunda bildirir (compressions); bildirmeyen (eski) servisin makinesinde 7z seçilemez.
+    if job.get("compression") == "7z":
+        status = db.scalar(select(MachineStatus.status).where(MachineStatus.machine_id == job["machine_id"]))
+        if not isinstance(status, dict) or "7z" not in (status.get("compressions") or []):
+            raise HTTPException(400, "job_7z_unsupported")
     for other in db.scalars(select(Job).where(Job.machine_id == job["machine_id"], Job.target_type == job["target_type"])):
         if other.id != job_id and same_path(other.source, job.get("source")) and same_path(other.target, job.get("target")):
             raise HTTPException(409, "job_duplicate")
@@ -1610,8 +1616,15 @@ def catalog_state(db, job_id, run_id):
 
 
 def copy_path(folder, path, zipped):
-    # Dosyanın hedefteki kopyasının yolu: "2026-12-07_02-00-00/alt/a.txt" (zip'li saklandıysa .zip)
-    return folder + "/" + path + (".zip" if zipped else "")
+    # Dosyanın hedefteki kopyasının yolu: "2026-12-07_02-00-00/alt/a.txt" (sıkıştırılmışsa .zip / .7z).
+    # zipped (servisin kaydı): True = zip, "7z" = 7z, False = olduğu gibi
+    return folder + "/" + path + (".7z" if zipped == "7z" else ".zip" if zipped else "")
+
+
+def copy_compression(copy, folder, path):
+    # Panelden gelen kopya yolu dosyanın kendi kopyası mı: False (olduğu gibi), "zip", "7z"; değilse None
+    base = folder + "/" + path
+    return {base: False, base + ".zip": "zip", base + ".7z": "7z"}.get(copy)
 
 
 def retention_plan(db, job):
@@ -1971,7 +1984,7 @@ def restore_download(request_id: int, account_id: int = Depends(require_login)):
 # Makineye sorulmaz: sunucu dosyayı şirketin bulut hesabından alır ve okurken tarayıcıya gönderir (beklemeden,
 # makine kapalıyken de). Tek dosya kendi adıyla iner; birden fazla dosya tek zip: restore-2026-12-21_21-38.zip,
 # içinde her yedek tarihi bir klasör ("2026-12-05 02-00/Muhasebe/Rapor.docx": aynı dosyanın iki sürümü çakışmaz).
-# Sıkıştırılmış işlerin kopyaları (hedefte .zip) açılır: dosyanın kendisi iner.
+# Sıkıştırılmış işlerin kopyaları (hedefte .zip / .7z) açılır: dosyanın kendisi iner.
 # Akış: panel POST /restore/direct ile dosyaları bildirir (sahiplik, yol ve bulut hesabı burada kontrol edilir),
 # tek kullanımlık bir numara alır, tarayıcı GET /restore/direct/{numara} ile indirir.
 DIRECT_TTL = 600   # numara 10 dakika geçerli
@@ -1982,12 +1995,13 @@ direct_lock = threading.Lock()
 
 def direct_item(db, item, account_id):
     """Panelden gelen bir dosya {job_id | archive_id, copy, path} -> indirilecek dosyanın bilgileri.
-    copy: hedefteki kopya ("2026-12-05_02-00-00/Muhasebe/Rapor.docx[.zip]"); path: kaynağa göre yol."""
+    copy: hedefteki kopya ("2026-12-05_02-00-00/Muhasebe/Rapor.docx[.zip|.7z]"); path: kaynağa göre yol."""
     copy, path = item.get("copy"), item.get("path")
     if not restore_path_ok(copy) or not isinstance(path, str):
         raise HTTPException(400, "restore_path_invalid")
     folder = copy.split("/")[0]
-    if copy not in (folder + "/" + path, folder + "/" + path + ".zip"):
+    zipped = copy_compression(copy, folder, path)
+    if zipped is None:
         raise HTTPException(400, "restore_path_invalid")
     if item.get("archive_id") is not None:
         owner = own_archive(db, item.get("archive_id"), account_id)
@@ -1996,7 +2010,7 @@ def direct_item(db, item, account_id):
     if owner.target_type not in cloud.cloud_kinds():
         raise HTTPException(400, "restore_not_cloud")
     return {"kind": owner.target_type, "target": owner.target, "machine_id": owner.machine_id, "copy": copy,
-            "path": path, "folder": folder, "zipped": copy.endswith(".zip") and copy != folder + "/" + path}
+            "path": path, "folder": folder, "zipped": zipped}
 
 
 @app.post("/restore/direct")
@@ -2039,12 +2053,58 @@ def attachment(name):
     return 'attachment; filename="%s"; filename*=UTF-8\'\'%s' % (plain, quote(name, safe=""))
 
 
+SEVENZIP_SIGNATURE = b"7z\xbc\xaf\x27\x1c"
+SEVENZIP_DICT = 8 * 1024 * 1024   # servisin 7z'lerindeki sözlük boyutu (servis hep bunu kullanır)
+
+
+def sevenzip_chunks(chunks):
+    """Servisin tek dosyalık 7z'si: içindeki dosyanın parçaları, baştan sona okurken (bekletmeden). Servis 7z'yi hep
+    aynı düzende yazar: 32 baytlık başlık, hemen ardından LZMA2 verisi, dosya bilgisi en sonda (okunmasına gerek yok)."""
+    import lzma
+    import struct
+    import zlib
+    chunks = iter(chunks)
+    buffer = b""
+    while len(buffer) < 32:
+        part = next(chunks, b"")
+        if not part:
+            raise ValueError("7z ended early")
+        buffer += part
+    tail = buffer[12:32]
+    if buffer[:6] != SEVENZIP_SIGNATURE or struct.unpack("<I", buffer[8:12])[0] != zlib.crc32(tail):
+        raise ValueError("unsupported 7z")
+    left = struct.unpack("<Q", tail[:8])[0]   # sıkıştırılmış verinin boyutu (boş dosyada 0)
+    data = buffer[32:]
+    decompressor = lzma.LZMADecompressor(format=lzma.FORMAT_RAW,
+                                         filters=[{"id": lzma.FILTER_LZMA2, "dict_size": SEVENZIP_DICT}])
+    packed = left
+    while left:
+        if not data:
+            data = next(chunks, b"")
+            if not data:
+                raise ValueError("7z ended early")
+        part, data = data[:left], data[left:]
+        left -= len(part)
+        out = decompressor.decompress(part, max_length=1024 * 1024)
+        while True:
+            if out:
+                yield out
+            if decompressor.eof or decompressor.needs_input:
+                break
+            out = decompressor.decompress(b"", max_length=1024 * 1024)
+    if packed and not decompressor.eof:
+        raise ValueError("7z ended early")
+
+
 def cloud_chunks(response, zipped):
-    """Buluttan gelen dosyanın parçaları. zipped: servisin tek dosyalık zip'i (sıkıştırılmış işler): okurken açılır,
-    dosyanın kendisi verilir (zip baştan sona okunur, bekletmeden)."""
+    """Buluttan gelen dosyanın parçaları. zipped: servisin tek dosyalık zip'i ya da 7z'si (sıkıştırılmış işler):
+    okurken açılır, dosyanın kendisi verilir (baştan sona okunur, bekletmeden)."""
     try:
         if not zipped:
             yield from response.iter_content(1024 * 1024)
+            return
+        if zipped == "7z":
+            yield from sevenzip_chunks(response.iter_content(1024 * 1024))
             return
         import struct
         import zlib
@@ -2189,7 +2249,14 @@ RESTORE_FILE_KEEP = 24 * 3600   # indirilmeyen geçici dosyalar 1 gün sonra sil
 
 
 def local_chunks(path, zipped):
-    # Servisin gönderdiği geçici dosyanın parçaları; zip'li kopyaysa içindeki dosya
+    # Servisin gönderdiği geçici dosyanın parçaları; sıkıştırılmış kopyaysa (zip / 7z) içindeki dosya
+    if zipped == "7z":
+        def raw():
+            with open(path, "rb") as f:
+                while chunk := f.read(1024 * 1024):
+                    yield chunk
+        yield from sevenzip_chunks(raw())
+        return
     if zipped:
         from zipfile import ZipFile
         with ZipFile(path) as zf, zf.open(zf.namelist()[0]) as f:
@@ -2217,7 +2284,8 @@ def restore_bundle(body: dict = Body(), account_id: int = Depends(require_login)
         r = account_restore(item["id"], account_id)
         copy, path = r["path"], item["path"]
         folder = (copy or "").split("/")[0]
-        if r["kind"] != "file" or not restore_path_ok(copy) or copy not in (folder + "/" + path, folder + "/" + path + ".zip"):
+        zipped = copy_compression(copy, folder, path)
+        if r["kind"] != "file" or not restore_path_ok(copy) or zipped is None:
             raise HTTPException(400, "restore_path_invalid")
         if r["status"] == "error":
             error = r["error"]
@@ -2229,7 +2297,7 @@ def restore_bundle(body: dict = Body(), account_id: int = Depends(require_login)
             raise HTTPException(410 if r["status"] in ("ready", "downloaded") else 409, "restore_file_gone"
                                 if r["status"] in ("ready", "downloaded") else "restore_not_ready")
         files.append({"id": r["id"], "local": local, "machine_id": r["machine_id"], "copy": copy, "path": path,
-                      "folder": folder, "zipped": copy != folder + "/" + path})
+                      "folder": folder, "zipped": zipped})
     if not files:
         raise HTTPException(409, "restore_nothing_ready")
     ticket = secrets.token_urlsafe(24)

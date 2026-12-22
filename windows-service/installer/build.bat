@@ -18,7 +18,7 @@ python -m nuitka --standalone --assume-yes-for-downloads ^
   --windows-icon-from-ico=build\superbackup.ico ^
   --include-package=targets --include-module=win32timezone ^
   --company-name=SuperBackup --product-name="SuperBackup Service" ^
-  --file-version=1.0.0 --product-version=1.0.0 --file-description="SuperBackup Service" ^
+  --file-version=1.1.0 --product-version=1.1.0 --file-description="SuperBackup Service" ^
   "%~dp0..\service\service.py" || goto :error
 
 echo [3/4] Compiling the tray icon (Nuitka)...
@@ -28,7 +28,7 @@ python -m nuitka --standalone --assume-yes-for-downloads ^
   --output-dir=build\nuitka --output-filename=superbackup-tray.exe ^
   --windows-icon-from-ico=build\superbackup.ico ^
   --company-name=SuperBackup --product-name="SuperBackup" ^
-  --file-version=1.0.0 --product-version=1.0.0 --file-description="SuperBackup" ^
+  --file-version=1.1.0 --product-version=1.1.0 --file-description="SuperBackup" ^
   "%~dp0..\tray\tray.py" || goto :error
 
 echo [4/4] Building the installer (Inno Setup)...
