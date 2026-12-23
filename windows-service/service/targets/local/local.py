@@ -131,9 +131,9 @@ class Target:
             # Sadece tarihleri kaynakla aynı yap (salt okunur gibi özellikler kopyalanmaz)
             os.utime(lp(temp_path), ns=(src_info.st_atime_ns, src_info.st_mtime_ns))
 
-            info["status"] = "verifying"
-            # Doğrulama: geçici dosyayı diskten tekrar oku, hash'ini karşılaştır
-            if svc.calculate_hash(temp_path) != sha256.hexdigest():
+            info["status"], info["copied"] = "verifying", 0
+            # Doğrulama: geçici dosyayı diskten tekrar oku, hash'ini karşılaştır (okudukça çubuk ilerler)
+            if svc.calculate_hash(temp_path, info) != sha256.hexdigest():
                 raise svc.ServiceError("target.local.verify_failed", path=target_path)
 
             # Doğrulandı: hedefteki eski kopya salt okunursa önce bu özelliği kaldır,

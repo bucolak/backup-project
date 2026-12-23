@@ -316,6 +316,11 @@ input[aria-invalid="true"]:focus-visible { outline-color: var(--err); }
   width: 100%; max-width: 440px; }   /* geniş ekranda boydan boya uzamasın; dar ekranda tam genişlik */
 .file-top, .file-info { display: flex; justify-content: space-between; align-items: baseline; gap: 4px 12px; }
 .file-info { flex-wrap: wrap; font-size: 12px; font-variant-numeric: tabular-nums; }
+.file-info .stage { font-weight: 600; color: var(--fg); }
+/* Uzun süre ilerleme yok: sarı kenar ve açıklama */
+.file.stalled { border-color: var(--warn-c); }
+.file.stalled .bar i { background: var(--warn-c); }
+.file .stall { font-size: 12px; line-height: 1.4; color: var(--warn); }
 .file .name { font-family: var(--font-mono); font-size: 12px; overflow-wrap: anywhere; min-width: 0; color: var(--fg); }
 .bar { height: 6px; background: var(--accent-soft); border-radius: 3px; overflow: hidden; }
 .bar i { display: block; height: 100%; background: var(--accent); }

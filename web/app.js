@@ -209,6 +209,8 @@ let editIndex = null;   // düzenlenen işin sırası; yeni iş eklenirken null
 let formBaseline = "";   // formun açıldığı andaki hali (kaydedilmemiş değişiklik kontrolü)
 let formTouched = false;   // kullanıcı formda bir şeye dokundu mu (makine listesi gibi sonradan yüklenenler sayılmaz)
 // Kaynak klasör kontrolü (aşağıda "Kaynak klasör kontrolü")
+// Sarı (uyarı) gösterilen sorunlar; diğerleri kırmızı
+const WARN_PROBLEMS = ["no_success", "offline", "recycle_low"];
 const SOURCE_BAD = ["missing", "not_folder", "no_access", "not_absolute"];
 let sourceCheck = { key: "", state: "" };   // state: checking, ok, unavailable ya da SOURCE_BAD'dekiler
 let sourceCheckTimer = null;
@@ -886,7 +888,7 @@ function renderMachineDrawer() {
     <div class="md-top"><span class="tile big${isLinux(m.id) ? " lin" : ""}">${machineIcon(m.id)}</span>
       <div><div class="mst">${row.status}</div>${meta.map((x) => `<div class="muted small">${esc(x)}</div>`).join("")}</div></div>
     <section class="md-sec"><h3>${esc(t("overview.problems"))}</h3>
-      ${problems.length ? problems.map((p) => `<div class="md-prob">${icon(p.kind === "no_success" || p.kind === "offline" ? "warn" : "bad", p.kind === "no_success" || p.kind === "offline" ? "warn" : "bad")}
+      ${problems.length ? problems.map((p) => `<div class="md-prob">${icon(WARN_PROBLEMS.includes(p.kind) ? "warn" : "bad", WARN_PROBLEMS.includes(p.kind) ? "warn" : "bad")}
         <div><b>${esc(t("problem." + p.kind + ".title"))}</b><span>${esc([p.job, problemDetail(p.kind, p.params)].filter(Boolean).join(" · "))}</span></div></div>`).join("")
         : `<p class="md-empty">${icon("ok", "good")}${esc(t("overview.problems_empty"))}</p>`}
     </section>
@@ -2277,6 +2279,19 @@ function render() {
   }).join("");
 }
 
+// Dosyanın o anki aşaması (servisin bildirdiği): sıra bekliyor, sıkıştırılıyor, kontrol ediliyor, kopyalanıyor ...
+const STALL_SECONDS = 120;   // bu kadar süre hiç ilerleme olmazsa kartta uyarı çıkar
+function stageText(a, j) {
+  switch (a.status) {
+    case "queued": return t("status.stage.queued");
+    case "zipping": return t("status.stage.zipping", { kind: a.compression === "7z" ? "7z" : "zip" });
+    case "uploading": return t("status.stage.uploading", { target: typeLabel(j.target_type) });
+    case "checking_archive": case "copying": case "verifying": case "recycling": case "deleting":
+      return t("status.stage." + a.status);
+    default: return "";
+  }
+}
+
 // Satırın altında: son hata ve şu an kopyalanan dosyalar (yüzdeleriyle)
 function jobDetail(j, s) {
   if (!s) return "";
@@ -2285,14 +2300,19 @@ function jobDetail(j, s) {
     .filter((a) => a.job_source === j.source && a.job_target === j.target)
     .forEach((a) => {
       const pct = a.size ? Math.min(100, Math.floor(a.copied * 100 / a.size)) : 0;
-      // Üstte dosya ve yüzde, ortada çubuk, altta gönderilen miktar ile hız ve kalan süre (servis ölçer)
+      // Üstte dosya ve yüzde, ortada çubuk, altta o anki aşama ve miktar ile hız ve kalan süre (servis ölçer; her
+      // aşamada çubuk 0'dan başlar: sıkıştırma, kontrol, kopyalama...)
       const done = a.size ? sizeText(a.copied || 0) + " / " + sizeText(a.size) : "";
+      const stage = stageText(a, j);
       const speed = a.speed > 0 ? t("status.speed", { speed: sizeText(Math.round(a.speed)) })
         + (a.size > a.copied ? " · " + t("status.left", { time: durationText((a.size - a.copied) / a.speed * 1000) }) : "") : "";
-      html += `<div class="file">
+      // Uzun süre ilerleme yoksa: kullanıcı neyin beklendiğini görsün (servis hâlâ bu adımda)
+      const stalled = a.idle >= STALL_SECONDS && a.status !== "queued";
+      html += `<div class="file${stalled ? " stalled" : ""}">
         <div class="file-top"><span class="name">${esc(a.source)}</span><span class="pct">${esc(t("status.percent", { pct }))}</span></div>
         <span class="bar"><i style="width:${pct}%"></i></span>
-        <div class="file-info"><span>${esc(done)}</span><span>${esc(speed)}</span></div></div>`;
+        <div class="file-info"><span><b class="stage">${esc(stage)}</b>${stage && done ? " · " : ""}${esc(done)}</span><span>${esc(stalled ? "" : speed)}</span></div>
+        ${stalled ? `<div class="stall">${esc(t("status.stalled", { time: durationText(a.idle * 1000) }))}</div>` : ""}</div>`;
     });
   return html ? `<div class="job-status">${html}</div>` : "";
 }
@@ -3176,7 +3196,7 @@ function renderOverview() {
   $("ov-problems").innerHTML = problems
     ? overview.problems.map((p) => `
       <div class="prob">
-        ${icon(p.kind === "no_success" || p.kind === "offline" ? "warn" : "bad", p.kind === "no_success" || p.kind === "offline" ? "warn" : "bad")}
+        ${icon(WARN_PROBLEMS.includes(p.kind) ? "warn" : "bad", WARN_PROBLEMS.includes(p.kind) ? "warn" : "bad")}
         <div><b>${esc(p.machine_name)} · ${esc(t("problem." + p.kind + ".title"))}</b>
           <span>${esc([p.job, problemDetail(p.kind, p.params)].filter(Boolean).join(" · "))}</span></div>
         <small>${esc(durationText(apiNow() - new Date(p.opened_at)))}</small>

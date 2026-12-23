@@ -927,14 +927,22 @@ class HashingReader:
         self.close()
 
 
-def calculate_hash(path):
+def calculate_hash(path, info=None):
+    """Dosyanın SHA-256'sı. info verilirse okunan kısım ilerleme olarak yazılır (doğrulama da çubukta ilerler)."""
     sha256 = hashlib.sha256()
+    total = os.path.getsize(lp(path)) if info is not None else 0
+    done = 0
     with open(lp(path), "rb") as f:
         while True:
+            if info is not None and stopping.is_set():
+                raise InterruptedError()   # servis duruyor
             chunk = f.read(CHUNK_SIZE)
             if not chunk:
                 break
             sha256.update(chunk)
+            done += len(chunk)
+            if info is not None:
+                info["copied"] = info["size"] * done // total if total else 0
     return sha256.hexdigest()
 
 
@@ -976,15 +984,22 @@ def zip_one(path, zip_path, info):
     return source_hash.hexdigest()
 
 
-def zip_content_hash(zip_path):
-    """Zip'in içindeki tek dosyayı açıp okur, SHA-256'sını döndürür (doğrulama için)."""
+def zip_content_hash(zip_path, info=None):
+    """Zip'in içindeki tek dosyayı açıp okur, SHA-256'sını döndürür (doğrulama için). info verilirse açılan kısım
+    ilerleme olarak yazılır."""
     sha256 = hashlib.sha256()
+    done = 0
     with ZipFile(lp(zip_path)) as zf, zf.open(zf.namelist()[0]) as f:
         while True:
+            if info is not None and stopping.is_set():
+                raise InterruptedError()
             chunk = f.read(CHUNK_SIZE)
             if not chunk:
                 break
             sha256.update(chunk)
+            done += len(chunk)
+            if info is not None:
+                info["copied"] = done
     return sha256.hexdigest()
 
 
@@ -994,6 +1009,7 @@ def zip_content_hash(zip_path):
 SEVENZIP_SIGNATURE = b"7z\xbc\xaf\x27\x1c\x00\x04"
 SEVENZIP_DICT = 8 * 1024 * 1024   # sözlük boyutu sabit (8 MB): API açarken aynısını kullanır
 SEVENZIP_FILTERS = [{"id": lzma.FILTER_LZMA2, "preset": 1, "dict_size": SEVENZIP_DICT}]
+SEVENZIP_SLICE = 1024 * 1024   # sıkıştırıcıya bir seferde verilen miktar (ilerleme bu adımlarla görünür)
 SEVENZIP_DICT_PROP = 22   # LZMA2'nin 8 MB için yazdığı ayar baytı: 2 << (22 // 2 + 11)
 
 
@@ -1049,10 +1065,16 @@ def sevenzip_one(path, archive_path, info, mtime_ns):
             source_hash.update(chunk)
             crc = zlib.crc32(chunk, crc)
             size += len(chunk)
-            out = compressor.compress(chunk)
-            packed += len(out)
-            dst.write(out)
-            info["copied"] += len(chunk)   # ilerleme: kaynaktan okunan bayt
+            # 1 MB'lık dilimler: 7z yavaş sıkıştırdığında (özellikle zaten sıkışık veride) ilerleme ve hız düzenli
+            # görünsün (8 MB'ı tek seferde vermek çubuğu saniyelerce durdurup sonra zıplatıyordu)
+            for start in range(0, len(chunk), SEVENZIP_SLICE):
+                if stopping.is_set():
+                    raise InterruptedError()
+                piece = chunk[start:start + SEVENZIP_SLICE]
+                out = compressor.compress(piece)
+                packed += len(out)
+                dst.write(out)
+                info["copied"] += len(piece)   # ilerleme: kaynaktan okunan bayt
         if size:
             out = compressor.flush()
             packed += len(out)
@@ -1077,7 +1099,7 @@ def sevenzip_inflate(decompressor, data):
         yield decompressor.decompress(b"", max_length=CHUNK_SIZE)
 
 
-def sevenzip_content_hash(archive_path):
+def sevenzip_content_hash(archive_path, info=None):
     """7z'nin içindeki dosyayı açıp okur, SHA-256'sını döndürür (doğrulama için). Bozuksa None."""
     sha256 = hashlib.sha256()
     with open(lp(archive_path), "rb") as f:
@@ -1096,6 +1118,8 @@ def sevenzip_content_hash(archive_path):
             left -= len(chunk)
             for out in sevenzip_inflate(decompressor, chunk):
                 sha256.update(out)
+                if info is not None:
+                    info["copied"] += len(out)   # ilerleme: açılan bayt
         if packed and not decompressor.eof:
             return None
         if zlib.crc32(f.read(header_size)) != header_crc:
@@ -1285,7 +1309,7 @@ def recycle_limit(job):
     return gb * 1024 ** 3
 
 
-def recycle_source(job, path, folder):
+def recycle_source(job, path, folder, info=None):
     """Taşınan dosyayı (yedeği doğrulandı) kaynaktan hedefteki recycle klasörüne taşır. Aynı diskte anında taşınır;
     farklı diskte önce geçici adla kopyalanır, diske yazdırılıp adı verilir, sonra kaynaktan silinir (yarıda kesilirse
     kaynak yerinde kalır, recycle'da yarım dosya gerçek adıyla görünmez). Recycle'daki yolu döndürür."""
@@ -1302,6 +1326,8 @@ def recycle_source(job, path, folder):
     clear_readonly(path)
     try:
         os.rename(lp(path), lp(dest))   # aynı disk: sadece yeri değişir
+        if info is not None:
+            info["copied"] = info["size"] or 0
         return dest
     except OSError:
         pass   # farklı disk (ya da ağ klasörü): kopyala + sil
@@ -1315,6 +1341,8 @@ def recycle_source(job, path, folder):
                 if not chunk:
                     break
                 dst.write(chunk)
+                if info is not None:
+                    info["copied"] = min(info["size"] or 0, info["copied"] + len(chunk))
             dst.flush()
             os.fsync(dst.fileno())
         shutil.copystat(lp(path), lp(temp))
@@ -1346,6 +1374,9 @@ def recycle_clean_temp(job, folder):
 
 
 recycle_lock = threading.Lock()   # aynı anda iki temizlik çalışmasın (yedeğin başı ve sonu, birden çok iş)
+# İş -> son kontrolde boş yer sınıra yetişmedi mi: {"free": "580.3", "limit": 581} ya da None (yetişti). Durumla API'ye
+# gider: API sorun açar (bildirim) ya da kapatır. Servis açıldığından beri kontrol yapılmamış iş listede yoktur.
+recycle_low = {}
 
 
 def recycle_free_space(job):
@@ -1361,7 +1392,9 @@ def recycle_free_space(job):
         except OSError as error:
             log.error("log.recycle_check_failed", target=job["target"], error=error_info(error))
             return
+        key = (job["source"], job["target"])
         if free >= limit:
+            recycle_low[key] = None
             return
         removed = freed = 0
         try:
@@ -1400,6 +1433,9 @@ def recycle_free_space(job):
             log.info("log.recycle_cleaned", count=removed, size=round(freed / 1024 ** 2), limit=gb, target=job["target"])
         if free < limit:
             log.warning("log.recycle_still_low", free="%.1f" % (free / 1024 ** 3), limit=gb, target=job["target"])
+            recycle_low[key] = {"free": "%.1f" % (free / 1024 ** 3), "limit": gb}
+        else:
+            recycle_low[key] = None
 
 
 def already_backed_up(job, key, path):
@@ -1444,13 +1480,16 @@ def save_file(job, target, path, folder, info, source_info):
             # Önce bu bilgisayarın geçici klasöründe zip'le ve zip'i doğrula; hedefe zip konur
             temp_zip = os.path.join(tempfile.gettempdir(), "bksvc-" + secrets.token_hex(4) + copy_suffix(zipped) + TEMP_SUFFIX)
             info["status"] = "zipping"
+            info["compression"] = "7z" if zipped == "7z" else "zip"   # panel: "Compressing (7z)"
             if zipped == "7z":
                 source_sha256 = sevenzip_one(path, temp_zip, info, source_info.st_mtime_ns)
-                if source_sha256 != sevenzip_content_hash(temp_zip):
+                info["status"], info["copied"] = "checking_archive", 0   # panel: sıkıştırılmış dosya kontrol ediliyor
+                if source_sha256 != sevenzip_content_hash(temp_zip, info):
                     raise ServiceError("error.7z_verify_failed", path=path)
             else:
                 source_sha256 = zip_one(path, temp_zip, info)
-                if source_sha256 != zip_content_hash(temp_zip):
+                info["status"], info["copied"] = "checking_archive", 0
+                if source_sha256 != zip_content_hash(temp_zip, info):
                     raise ServiceError("error.zip_verify_failed", path=path)
             os.utime(lp(temp_zip), ns=(source_info.st_atime_ns, source_info.st_mtime_ns))   # zip'in tarihi = kaynağın tarihi
             upload_path = temp_zip
@@ -1754,8 +1793,10 @@ def run_file(path, job, key, folder, verify_record=None):
 
         # Taşıma: dosya hedefte doğrulandı, şimdi kaynaktan sil (geri dönüşüm açıksa açık haliyle recycle'a taşı)
         if moving and recycle_limit(job) is not None:
-            log.info("log.source_recycled", path=path, recycle=recycle_source(job, path, folder))
+            info["status"], info["copied"] = "recycling", 0   # panel: asıl dosya geri dönüşüm klasörüne taşınıyor
+            log.info("log.source_recycled", path=path, recycle=recycle_source(job, path, folder, info))
         elif moving:
+            info["status"] = "deleting"   # panel: asıl dosya kaynaktan siliniyor
             clear_readonly(path)   # salt okunur dosya Windows'ta silinemez
             os.remove(lp(path))
             log.info("log.source_deleted", path=path)
@@ -1834,18 +1875,31 @@ def run_file(path, job, key, folder, verify_record=None):
                 log.error("log.job_failed", failed=failed_count, source=job["source"], target=job["target"])
 
 
+SPEED_WINDOW = 20   # hız, son bu kadar saniyedeki ilerlemeden hesaplanır
+
+
 def measure_speed(info):
-    """Kopyalanan dosyanın hızı (bayt/sn): son ölçümden beri kopyalanan / geçen süre, eskisiyle yumuşatılarak
-    (anlık dalgalanmalar sayıyı zıplatmasın). Panel hızı ve kalan süreyi gösterir. Gönderilen kopya döner."""
+    """Dosyanın o anki aşamadaki hızı (bayt/sn): son SPEED_WINDOW saniyede ilerleyen / geçen süre. Aşama değişince
+    (sıkıştırma -> kontrol -> kopyalama ...) ölçüm sıfırdan başlar. Ölçüm 2 saniyeden kısaysa hız yazılmaz (panel
+    tahmin göstermez). "idle": son ilerlemeden beri geçen saniye (panel uzun süre ilerleme yoksa uyarır).
+    Gönderilen kopya döner."""
     now = time.monotonic()
-    copied = info.get("copied", 0)
-    sample = info.get("_sample")
-    if sample is None or copied < sample[1]:
-        info["_sample"] = (now, copied)
-    elif now - sample[0] >= 1:
-        rate = (copied - sample[1]) / (now - sample[0])
-        info["speed"] = rate if not info.get("speed") else 0.5 * info["speed"] + 0.5 * rate
-        info["_sample"] = (now, copied)
+    copied = info.get("copied", 0) or 0
+    stage = info.get("status")
+    samples = info.get("_samples")
+    if samples is None or info.get("_stage") != stage or copied < samples[-1][1]:
+        samples = info["_samples"] = [(now, copied)]
+        info["_stage"] = stage
+        info["_moved"] = now
+    else:
+        if copied != samples[-1][1]:
+            info["_moved"] = now
+        samples.append((now, copied))
+        while len(samples) > 2 and now - samples[1][0] >= SPEED_WINDOW:
+            samples.pop(0)
+    t0, c0 = samples[0]
+    info["speed"] = (copied - c0) / (now - t0) if now - t0 >= 2 else None
+    info["idle"] = int(now - info["_moved"])
     return {k: v for k, v in info.items() if not k.startswith("_")}
 
 
@@ -1881,6 +1935,8 @@ def build_status():
                 entry["state"] = "waiting_retry"
                 entry["retry_at"] = datetime.fromtimestamp(retries[key]["at"]).isoformat(timespec="seconds")
                 entry["retries_left"] = retries[key]["left"]
+            if key in recycle_low:
+                entry["recycle_low"] = recycle_low[key]   # geri dönüşüm: diskte yer açılamadı mı (API sorun açar)
             job_list.append(entry)
 
         data = {

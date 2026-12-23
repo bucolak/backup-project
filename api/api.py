@@ -2694,7 +2694,21 @@ def report_data(db, account_id, now):
         problems.append({"machine": names[problem.machine_id], "kind": problem.kind, "since": problem.opened_at,
                          "job": job.source if job else None})
     idle = [m.name for m in machines if m.id not in active]
-    return {"start": now - timedelta(days=REPORT_DAYS), "end": now, "rows": rows, "problems": problems, "idle": idle}
+    # Geri dönüşüm klasörü: bu hafta yer açmak için silinen dosyalar (iş başına toplam; servisin log satırlarından)
+    by_target = {(job.machine_id, job.target): job for job in jobs}
+    cleaned = {}
+    for machine_id, params in db.execute(select(Log.machine_id, Log.params).where(
+            Log.account_id == account_id, Log.code == "log.recycle_cleaned", Log.time >= start)).all():
+        job = by_target.get((machine_id, (params or {}).get("target")))
+        if job is None:
+            continue
+        row = cleaned.setdefault(job.id, {"machine": names[machine_id], "source": job.source, "target": job.target,
+                                          "type": job.target_type, "count": 0, "size": 0, "limit": None})
+        row["count"] += int((params or {}).get("count") or 0)
+        row["size"] += int((params or {}).get("size") or 0)
+        row["limit"] = (params or {}).get("limit")
+    return {"start": now - timedelta(days=REPORT_DAYS), "end": now, "rows": rows, "problems": problems, "idle": idle,
+            "recycle": list(cleaned.values())}
 
 
 def build_report(company, data, panel_url, lang):
@@ -2722,6 +2736,11 @@ def build_report(company, data, panel_url, lang):
     lines += ["- " + line for line in problem_lines] or [text("report.no_problems", lang=lang)]
     if data["idle"]:
         lines += ["", text("report.idle", lang=lang) + ": " + ", ".join(data["idle"])]
+    recycle_lines = [text("report.recycle_line", {"machine": r["machine"], "source": r["source"], "target": r["target"],
+                                                  "count": r["count"], "size": r["size"], "limit": r["limit"]}, lang)
+                     for r in data.get("recycle", [])]
+    if recycle_lines:
+        lines += ["", text("report.recycle", lang=lang) + ":"] + ["- " + line for line in recycle_lines]
     lines += ["", text("report.jobs", lang=lang) + ":"]
     lines += ["- %s | %s | %s: %s, %s: %s | %s: %s" % (m, j, columns[2], o, columns[3], f, columns[4], l)
               for m, j, o, f, l in job_rows] or [text("report.no_jobs", lang=lang)]
@@ -2740,6 +2759,9 @@ def build_report(company, data, panel_url, lang):
         problems_html = '<div style="color:#1f7a3a">%s</div>' % e(text("report.no_problems", lang=lang))
     idle_html = (section % e(text("report.idle", lang=lang)) + '<div style="color:#9a5b00">%s</div>'
                  % e(", ".join(data["idle"]))) if data["idle"] else ""
+    if recycle_lines:   # geri dönüşüm klasöründen silinenler (bilgi; sorun değil)
+        idle_html += (section % e(text("report.recycle", lang=lang)) + '<div style="color:#16202a">%s</div>'
+                      % "<br>".join(e(line) for line in recycle_lines))
     if job_rows:
         table = ('<table style="border-collapse:collapse;width:100%%">'
                  '<tr>%s</tr>%s</table>' % ("".join("<th %s>%s</th>" % (head, e(c)) for c in columns), "".join(
@@ -3025,6 +3047,20 @@ def check_status(db, machine_id, status):
             open_problem(db, account_id, machine_id, name, "disk_full", job_id, key, job_rows + reason, error)
         else:
             close_problem(db, account_id, machine_id, name, "disk_full", job_id, key, job_rows)
+
+        # F: geri dönüşüm klasöründe silinecek dosya kalmadı ama hedef diskte boş yer hâlâ sınırın altında. Servis bunu
+        # her kontrolde bildirir (recycle_low: {"free", "limit"} ya da null). Alan hiç yoksa (eski servis ya da servis
+        # açıldığından beri kontrol yapılmadı) sorun olduğu gibi kalır. Normal silmeler bildirim göndermez: loglarda ve
+        # haftalık raporda görünür.
+        if "recycle_low" in job:
+            low = job["recycle_low"]
+            if isinstance(low, dict):
+                open_problem(db, account_id, machine_id, name, "recycle_low", job_id, key,
+                             job_rows + [("mail.row.result", {"text": "problem.recycle_low.detail", "params": {
+                                 "free": low.get("free"), "limit": low.get("limit")}}, False)],
+                             {"free": low.get("free"), "limit": low.get("limit")})
+            else:
+                close_problem(db, account_id, machine_id, name, "recycle_low", job_id, key, job_rows)
 
         # E: iş uzun süredir hiç başarılı olmadı
         if result and result["failed"] == 0 and result["finished"] != health.last_finished:
