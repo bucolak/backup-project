@@ -275,6 +275,30 @@
         </div>
       </fieldset>
       </div>
+      <!-- Geri dönüşüm klasörü: sadece Taşı + yerel hedefte görünür. Açıkken taşınan dosyalar silinmez, açık haliyle
+           hedefteki _bykup_recycle klasörüne taşınır; diskte boş yer sınırın altına düşünce en eskiler silinir -->
+      <section class="recycle-box" id="recycle-box" aria-labelledby="recycle-title" hidden>
+        <div class="recycle-head">
+          <svg class="ico" width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path d="M7.5 9.5 4.6 14.4a1.6 1.6 0 0 0 1.4 2.4H9M14.5 6.2 13 3.6a1.6 1.6 0 0 0-2.8 0L8.6 6.3M17.3 13l2.1 3.7a1.6 1.6 0 0 1-1.4 2.4h-5.3M6.3 5.4l2.3 1 .9-2.4M15.2 21.3l-2.5-2.2 2.2-2M20.4 10.6l-2.6 2.4-2-2.4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <div class="recycle-name">
+            <h3 id="recycle-title" data-t="form.recycle_title"></h3>
+            <p data-t="form.recycle_sub"></p>
+          </div>
+          <div class="seg recycle-switch" role="radiogroup" data-t-aria-label="form.recycle_title">
+            <label><input type="radio" name="recycle" value="on" checked><span data-t="form.recycle_on"></span></label>
+            <label><input type="radio" name="recycle" value="off"><span data-t="form.recycle_off"></span></label>
+          </div>
+        </div>
+        <div id="recycle-fields">
+          <p class="recycle-text"><span data-t="form.recycle_text_before"></span> <code id="recycle-path"></code> <span data-t="form.recycle_text_after"></span></p>
+          <div class="recycle-gb">
+            <label class="req" for="recycle-gb" data-t="form.recycle_limit"></label>
+            <span class="gb-input"><input type="number" id="recycle-gb" min="1" max="100000" step="1" inputmode="numeric" aria-describedby="recycle-hint"><span>GB</span></span>
+          </div>
+          <p class="hint" id="recycle-hint" data-t="form.recycle_hint"></p>
+        </div>
+        <p class="hint" id="recycle-off-note" data-t="form.recycle_off_note" hidden></p>
+      </section>
       <!-- Son kaç yedek saklansın: Hepsi / Son N. Taşı'da hep Hepsi (dosyaların tek kopyası yedekte) -->
       <fieldset class="field">
         <div class="legend-row"><legend data-t="form.keep"></legend><button class="tip" type="button" data-t-aria-label="form.keep_about" data-t-tip="form.keep_tip">!</button></div>

@@ -710,6 +710,11 @@ def validate_job(item):
     if backup_type not in BACKUP_TYPES:
         return err("error.invalid_backup_type", value=repr(backup_type), valid=", ".join(BACKUP_TYPES))
 
+    # Geri dönüşüm klasörü: boş (kapalı) ya da boş yer sınırı (GB, 1 ve üstü); sadece Taşı + yerel hedefte kullanılır
+    recycle = item.get("recycle_free_gb")
+    if recycle is not None and (not isinstance(recycle, int) or isinstance(recycle, bool) or recycle < 1):
+        return err("error.invalid_recycle", value=repr(recycle))
+
     # Hedefe özel kontroller hedefin kendi dosyasında (targets/<tür>.py içindeki validate)
     error = target_module(target_type).validate(item, helpers())
     if error:
@@ -1415,6 +1420,142 @@ def backup_rel_path(job, path, folder, zipped):
     return rel + copy_suffix(zipped)
 
 
+# ---- Geri dönüşüm klasörü (recycle) ----
+# Taşı + yerel hedef işinde açılabilir (işte "recycle_free_gb": sayı). Taşınan dosya yedeği doğrulandıktan sonra
+# kaynaktan silinmez, açık haliyle hedefteki "_bykup_recycle/<tarih klasörü>/..." altına taşınır. Hedefin diskinde boş
+# yer sınırın (GB) altına düşünce recycle'daki en eski tarih klasöründen başlayarak dosyalar silinir; yedeklere
+# (zip'ler, tarih klasörleri) hiç dokunulmaz. Kontrol her yedeğin başında ve sonunda yapılır.
+RECYCLE_DIR = "_bykup_recycle"
+FEATURES = ["recycle"]   # servisin yapabildikleri (panel ve API, eski servisli makinede bu seçeneği engeller)
+
+
+def recycle_limit(job):
+    """İşte recycle açıksa boş yer sınırı (bayt), değilse None."""
+    gb = job.get("recycle_free_gb")
+    if job.get("mode", "copy") != "move" or job.get("target_type", "local") != "local":
+        return None
+    if not isinstance(gb, int) or isinstance(gb, bool) or gb < 1:
+        return None
+    return gb * 1024 ** 3
+
+
+def recycle_source(job, path, folder):
+    """Taşınan dosyayı (yedeği doğrulandı) kaynaktan hedefteki recycle klasörüne taşır. Aynı diskte anında taşınır;
+    farklı diskte önce geçici adla kopyalanır, diske yazdırılıp adı verilir, sonra kaynaktan silinir (yarıda kesilirse
+    kaynak yerinde kalır, recycle'da yarım dosya gerçek adıyla görünmez). Recycle'daki yolu döndürür."""
+    rel = backup_rel_path(job, path, folder, False)
+    dest = os.path.join(job["target"], RECYCLE_DIR, *rel.split("/"))
+    os.makedirs(lp(os.path.dirname(dest)), exist_ok=True)
+    if os.path.exists(lp(dest)):
+        # Aynı adla daha önce taşınmış (örneğin kesintiden sonra): ikisi de kalsın
+        base, ext = os.path.splitext(dest)
+        n = 2
+        while os.path.exists(lp("%s (%d)%s" % (base, n, ext))):
+            n += 1
+        dest = "%s (%d)%s" % (base, n, ext)
+    clear_readonly(path)
+    try:
+        os.rename(lp(path), lp(dest))   # aynı disk: sadece yeri değişir
+        return dest
+    except OSError:
+        pass   # farklı disk (ya da ağ klasörü): kopyala + sil
+    temp = dest + TEMP_SUFFIX
+    try:
+        with open(lp(path), "rb") as src, open(lp(temp), "wb") as dst:
+            while True:
+                if stopping.is_set():
+                    raise InterruptedError()
+                chunk = src.read(CHUNK_SIZE)
+                if not chunk:
+                    break
+                dst.write(chunk)
+            dst.flush()
+            os.fsync(dst.fileno())
+        shutil.copystat(lp(path), lp(temp))
+        if os.path.getsize(lp(temp)) != os.path.getsize(lp(path)):
+            raise OSError("recycle copy size mismatch")
+        os.replace(lp(temp), lp(dest))
+    except BaseException:
+        try:
+            os.remove(lp(temp))
+        except OSError:
+            pass
+        raise
+    os.remove(lp(path))
+    return dest
+
+
+def recycle_clean_temp(job, folder):
+    """Ani kesintide (elektrik, çökme) recycle'a kopyalanırken yarım kalan geçici dosyaları siler: sadece bu çalışmanın
+    recycle klasöründe. Kaynaktaki dosya yerinde durduğu için bir şey kaybolmaz; devam edilince yeniden taşınır."""
+    if recycle_limit(job) is None or not folder:
+        return
+    for current, _, names in os.walk(lp(os.path.join(job["target"], RECYCLE_DIR, folder))):
+        for name in names:
+            if name.endswith(TEMP_SUFFIX):
+                try:
+                    os.remove(os.path.join(current, name))
+                except OSError:
+                    pass
+
+
+recycle_lock = threading.Lock()   # aynı anda iki temizlik çalışmasın (yedeğin başı ve sonu, birden çok iş)
+
+
+def recycle_free_space(job):
+    """Hedefin diskinde boş yer sınırın altındaysa recycle'daki en eski dosyaları siler (en eski tarih klasöründen
+    başlayarak, sınır aşılana kadar). Silinecek bir şey kalmadıysa uyarı yazılır (yedekler silinmez)."""
+    limit = recycle_limit(job)
+    if limit is None:
+        return
+    root = os.path.join(job["target"], RECYCLE_DIR)
+    with recycle_lock:
+        try:
+            free = shutil.disk_usage(lp(job["target"])).free
+        except OSError as error:
+            log.error("log.recycle_check_failed", target=job["target"], error=error_info(error))
+            return
+        if free >= limit:
+            return
+        removed = freed = 0
+        try:
+            folders = sorted(name for name in os.listdir(lp(root)) if os.path.isdir(lp(os.path.join(root, name))))
+        except OSError:
+            folders = []   # recycle henüz yok
+        for name in folders:
+            top = os.path.join(root, name)
+            files = []
+            for current, _, names in os.walk(lp(top)):
+                files += [os.path.join(current, n) for n in names]
+            files.sort(key=lambda f: (os.path.getmtime(f) if os.path.exists(f) else 0, f))   # klasör içinde de eskiden
+            for file in files:
+                try:
+                    size = os.path.getsize(file)
+                    clear_readonly(file)
+                    os.remove(file)
+                except OSError as error:
+                    log.error("log.recycle_delete_failed", path=unlp(file), error=error_info(error))
+                    continue
+                removed += 1
+                freed += size
+                free = shutil.disk_usage(lp(job["target"])).free
+                if free >= limit:
+                    break
+            # Boşalan klasörleri kaldır (içten dışa)
+            for current, _, _ in sorted(os.walk(lp(top)), key=lambda w: len(w[0]), reverse=True):
+                try:
+                    os.rmdir(current)
+                except OSError:
+                    pass
+            if free >= limit:
+                break
+        gb = limit // 1024 ** 3
+        if removed:
+            log.info("log.recycle_cleaned", count=removed, size=round(freed / 1024 ** 2), limit=gb, target=job["target"])
+        if free < limit:
+            log.warning("log.recycle_still_low", free="%.1f" % (free / 1024 ** 3), limit=gb, target=job["target"])
+
+
 def already_backed_up(job, key, path):
     """Incremental: bu dosyanın tam bu hali (aynı boyut, aynı değişme zamanı) daha önce yedeklendi mi?
     Yedeklendiyse kaydını [boyut, zaman, klasör, zip'li mi, kaynak SHA-256, hedefteki hash], yedeklenmediyse None döndürür."""
@@ -1706,6 +1847,7 @@ def give_up_unfinished(job, key, unf):
     sunucu yarım kaldığını bildirir."""
     folder = unf["folder"]
     clean_temp(job, folder)
+    recycle_clean_temp(job, folder)
     with running_lock:
         done = done_in_run(key, folder)
     total = unf.get("total") or len(done)
@@ -1764,8 +1906,10 @@ def run_file(path, job, key, folder, verify_record=None):
         moving = job.get("mode", "copy") == "move"
         journal_record(key, path, record, moving)   # ani kesintide de bilinsin (Taşı'da kaynaktan silmeden önce diske)
 
-        # Taşıma: dosya hedefte doğrulandı, şimdi kaynaktan sil
-        if moving:
+        # Taşıma: dosya hedefte doğrulandı, şimdi kaynaktan sil (geri dönüşüm açıksa açık haliyle recycle'a taşı)
+        if moving and recycle_limit(job) is not None:
+            log.info("log.source_recycled", path=path, recycle=recycle_source(job, path, folder))
+        elif moving:
             clear_readonly(path)   # salt okunur dosya Windows'ta silinemez
             os.remove(lp(path))
             log.info("log.source_deleted", path=path)
@@ -1832,6 +1976,7 @@ def run_file(path, job, key, folder, verify_record=None):
             listed = state["listed"]
             record_catalog(job, key, state["folder"], listed if listed is not None else state["paths"], listed is not None)
             save_state()   # yeni yeniden deneme (ya da silinen kayıt) servis yeniden başlasa da kaybolmasın
+            recycle_free_space(job)   # geri dönüşüm: yedeğin sonunda da diskteki boş yere bak
             failed_count = len(state["failed_paths"])
             if failed_count == 0:
                 log.info("log.job_done", source=job["source"], target=job["target"])
@@ -1898,6 +2043,7 @@ def build_status():
             "system": system_name(),   # "Ubuntu 24.04.1 LTS": panelde makinenin adının altında görünür
             "version": VERSION,        # servisin sürümü (panelde sistemin yanında)
             "compressions": COMPRESSIONS,   # servisin yapabildiği sıkıştırmalar (panel 7z'yi buna göre açar)
+            "features": FEATURES,   # servisin yapabildiği diğer şeyler (geri dönüşüm klasörü)
             "config_errors": list(config_errors),
             "jobs": job_list,
             "active": [measure_speed(info) for info in active.values()]
@@ -2192,6 +2338,8 @@ def run():
                             with running_lock:
                                 folder = unf["folder"]
                             clean_temp(job, folder)   # ani kesintide yarım kalan geçici dosyalar
+                            recycle_clean_temp(job, folder)
+                        recycle_free_space(job)   # geri dönüşüm: diskte yer azsa en eski dosyaları sil (yedeğin başında)
                         paths = list_files(job["source"])
                         listed = list(paths)   # kaynaktaki bütün dosyalar (katalog: kaynağın bu andaki hali)
                         verify = {}

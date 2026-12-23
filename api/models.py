@@ -171,6 +171,10 @@ class Job(Base):
     # keep: son kaç yedek saklansın (boş: hepsi). Fazlası en eskiden başlayarak silinir; silinmeden önce kalan
     # yedeklerin ihtiyaç duyduğu dosyalar bir sonraki yedeğin klasörüne taşınır. Taşı işlerinde hep boş.
     keep: Mapped[int | None] = mapped_column(Integer)
+    # recycle_free_gb: geri dönüşüm klasörü (sadece Taşı + yerel hedef). Boş: kapalı (taşınan dosya kaynaktan silinir).
+    # Sayı: taşınan dosyalar açık haliyle hedefteki _bykup_recycle/<tarih>/ altına taşınır; diskte boş yer bu kadar
+    # GB'ın altına düşünce oradaki en eski dosyalar silinir (yedeklere dokunulmaz)
+    recycle_free_gb: Mapped[int | None] = mapped_column(Integer)
 
 
 class CatalogRun(Base):

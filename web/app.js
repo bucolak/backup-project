@@ -2017,6 +2017,15 @@ function validate(job) {
   if (!job.target) return t("form.error_target");
   const nested = pathError(job);
   if (nested) return nested;
+  // Geri dönüşüm: boş yer sınırı zorunlu; servisin yeni sürümü yapar (eski servis taşınan dosyaları yine siler)
+  if (job.recycle_free_gb !== null) {
+    if (!Number.isInteger(job.recycle_free_gb) || job.recycle_free_gb < 1 || job.recycle_free_gb > 100000) {
+      return t("form.error_recycle_gb");
+    }
+    if (!((statuses[job.machine_id] || {}).status?.features || []).includes("recycle")) {
+      return t("form.error_recycle_unsupported");
+    }
+  }
   // 7z'yi servisin yeni sürümü yapar: eski servis 7z'li işi çalıştıramaz (API de bakar)
   if (job.compression === "7z" && !((statuses[job.machine_id] || {}).status?.compressions || []).includes("7z")) {
     return t("form.error_7z_unsupported");
@@ -2060,6 +2069,8 @@ function readForm() {
     compression: getSeg("compression"),
     backup_type: getSeg("backup-type"),
     keep: getSeg("keep") === "last" ? Number($("keep-count").value) : null,   // null: hepsi
+    // Geri dönüşüm klasörü: kutu görünüyor ve açıksa boş yer sınırı (GB), değilse null (kapalı)
+    recycle_free_gb: recycleShown() && getSeg("recycle") === "on" ? Number($("recycle-gb").value) : null,
     // Kanallar alınamadıysa seçim yapılamadı: düzenlenen işin kanalları olduğu gibi kalır
     channel_ids: channelsLoaded
       ? channels.filter((c) => $("job-channel-" + c.id).checked).map((c) => c.id)
@@ -2253,8 +2264,12 @@ function fillForm(job) {
   setSeg("backup-type", job.backup_type || "full");
   setSeg("keep", job.keep ? "last" : "all");
   if (job.keep) $("keep-count").value = job.keep;
+  // Geri dönüşüm: işte açıksa açık; recycle'sız kaydedilmiş Taşı işinde kapalı; Kopyala işi Taşı'ya geçerse açık gelir
+  setSeg("recycle", job.recycle_free_gb ? "on" : (job.mode === "move" ? "off" : "on"));
+  $("recycle-gb").value = job.recycle_free_gb || "";
   updateKeepField();
   updateTargetField();
+  updateRecycleBox();
   $("type").value = job.schedule.type;
   if (job.schedule.time) $("time").value = job.schedule.time;
   if (job.schedule.minutes) $("minutes").value = job.schedule.minutes;
@@ -2289,12 +2304,32 @@ function updateKeepField() {
 }
 form.addEventListener("change", (e) => {
   if (e.target.name === "mode" || e.target.name === "keep") updateKeepField();
+  if (["mode", "recycle"].includes(e.target.name) || e.target.id === "target-type") updateRecycleBox();
 });
+
+// ---- Geri dönüşüm klasörü (Taşı + yerel hedef) ----
+const RECYCLE_DIR = "_bykup_recycle";
+function recycleShown() {
+  return getSeg("mode") === "move" && Boolean(targetInfo($("target-type").value).local_path);
+}
+// Kutuyu göster/gizle; açıkken taşınan dosyaların gideceği yol hedefe göre yazılır
+function updateRecycleBox() {
+  const shown = recycleShown(), on = getSeg("recycle") === "on";
+  $("recycle-box").hidden = !shown;
+  $("recycle-fields").hidden = !on;
+  $("recycle-off-note").hidden = on;
+  $("recycle-gb").required = shown && on;
+  const target = $("target").value.trim().replace(/[\\/]+$/, "");
+  const sep = /^[A-Za-z]:|^\\\\/.test(target) || target.includes("\\") ? "\\" : "/";
+  $("recycle-path").textContent = (target || t("target.local.target_label")) + sep + RECYCLE_DIR + sep + t("form.recycle_date") + sep;
+}
+$("target").addEventListener("input", updateRecycleBox);
 
 function openForm(open, index = null) {
   editIndex = open ? index : null;
   form.reset();
   updateKeepField();
+  updateRecycleBox();
   if (open) Promise.allSettled([loadMachines(), refreshTargetTypes()]).then(rebaseForm);   // yeni kaydolan makineler, güncel hedef türleri
   renderJobChannels();
   updateScheduleFields();

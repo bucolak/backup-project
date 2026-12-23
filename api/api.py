@@ -1228,7 +1228,7 @@ def job_dict(job):
     # İş -> panele ve servise giden biçim
     return {"id": job.id, "machine_id": job.machine_id, "source": job.source, "target_type": job.target_type,
             "target": job.target, "schedule": job.schedule, "mode": job.mode, "compression": job.compression,
-            "backup_type": job.backup_type, "keep": job.keep}
+            "backup_type": job.backup_type, "keep": job.keep, "recycle_free_gb": job.recycle_free_gb}
 
 
 def same_path(a, b):
@@ -1345,6 +1345,17 @@ def check_job_body(db, job, account_id, job_id=None):
         raise HTTPException(400, "job_keep_invalid")
     if keep is not None and job.get("mode", "copy") == "move":
         raise HTTPException(400, "job_keep_move")
+    # Geri dönüşüm klasörü: boş (kapalı) ya da boş yer sınırı 1-100000 GB; sadece Taşı + yerel hedefte. Yeni servis yapar:
+    # eski servis bu alanı tanımaz, taşınan dosyaları yine siler; o yüzden servisi bildirmeyen makinede açılamaz.
+    recycle = job.get("recycle_free_gb")
+    if recycle is not None:
+        if not isinstance(recycle, int) or isinstance(recycle, bool) or not 1 <= recycle <= RECYCLE_GB_MAX:
+            raise HTTPException(400, "job_recycle_invalid")
+        if job.get("mode", "copy") != "move" or not TARGET_TYPES[job["target_type"]].get("local_path"):
+            raise HTTPException(400, "job_recycle_move_local")
+        status = db.scalar(select(MachineStatus.status).where(MachineStatus.machine_id == job["machine_id"]))
+        if not isinstance(status, dict) or "recycle" not in (status.get("features") or []):
+            raise HTTPException(400, "job_recycle_unsupported")
 
 
 def own_job(db, job_id, account_id):
@@ -1366,6 +1377,7 @@ def fill_job(job, body):
     job.compression = body.get("compression", "none")
     job.backup_type = body.get("backup_type", "full")
     job.keep = body.get("keep")
+    job.recycle_free_gb = body.get("recycle_free_gb")
 
 
 def check_channel_ids(account_id, channel_ids):
@@ -1601,6 +1613,7 @@ BACKUP_FOLDER = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}$")   # servisi
 
 
 KEEP_MAX = 1000   # "son kaç yedek saklansın" en fazla
+RECYCLE_GB_MAX = 100000   # geri dönüşüm klasörünün boş yer sınırı en fazla (GB)
 
 
 def catalog_state(db, job_id, run_id):
