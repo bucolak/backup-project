@@ -2748,6 +2748,7 @@ function initials(text) {
 function loadAccount() {
   apiJson("/account").then((account) => {
     $("user-company").textContent = account.company || "";
+    $("code-commit").textContent = account.commit || "";   // sunucudaki kodun Git commit numarası
     $("user-name").textContent = account.username;
     $("account-company").textContent = account.company || "—";
     $("account-avatar").textContent = initials(account.company || account.username);

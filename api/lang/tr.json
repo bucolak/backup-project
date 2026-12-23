@@ -3,6 +3,7 @@
   "app.html_lang": "tr",
   "app.title": "BYKUP · Yedekleme paneli",
   "app.name": "BYKUP",
+  "app.commit_tip": "Sunucudaki kodun sürümü (Git commit)",
   "app.logout": "Çıkış",
   "app.menu_collapse": "Menüyü daralt",
   "app.menu_expand": "Menüyü genişlet",

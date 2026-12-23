@@ -3,6 +3,7 @@
   "app.html_lang": "en",
   "app.title": "BYKUP · Backup panel",
   "app.name": "BYKUP",
+  "app.commit_tip": "Version of the code on the server (Git commit)",
   "app.logout": "Log out",
   "app.menu_collapse": "Collapse menu",
   "app.menu_expand": "Expand menu",

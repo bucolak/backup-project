@@ -3123,6 +3123,27 @@ def overview(account_id: int = Depends(require_login)):
 
 
 # ---------------- Ayarlar ----------------
+def code_commit():
+    # Sunucudaki kodun Git commit numarası (panelde şirket adının yanında görünür; hangi kodun çekildiği anlaşılsın).
+    # .git klasöründen okunur (git programı çalıştırılmaz); her istekte okunduğu için pull sonrası hemen günceldir.
+    git_dir = os.path.join(ROOT_DIR, ".git")
+    try:
+        with open(os.path.join(git_dir, "HEAD"), encoding="utf-8") as f:
+            head = f.read().strip()
+        if head.startswith("ref: "):
+            ref = head[5:]
+            ref_file = os.path.join(git_dir, *ref.split("/"))
+            if os.path.isfile(ref_file):
+                with open(ref_file, encoding="utf-8") as f:
+                    head = f.read().strip()
+            else:   # eski dallar packed-refs dosyasında tutulur: "<numara> refs/heads/master"
+                with open(os.path.join(git_dir, "packed-refs"), encoding="utf-8") as f:
+                    head = next((line.split()[0] for line in f if line.rstrip().endswith(" " + ref)), "")
+    except OSError:
+        return None
+    return head[:7] if re.fullmatch(r"[0-9a-f]{40}", head) else None
+
+
 @app.get("/account")
 def get_account(account_id: int = Depends(require_login)):
     # Panel: hesabın bilgileri
@@ -3135,7 +3156,8 @@ def get_account(account_id: int = Depends(require_login)):
             TrustedDevice.account_id == account_id, TrustedDevice.expires_at > now))
         return {"username": account.username, "company": account.company, "email": account.email,
                 "email_verified": bool(account.email_verified_at), "created_at": account.created_at,
-                "sessions": sessions, "trusted_devices": devices, "language": account_language(db, account_id)}
+                "sessions": sessions, "trusted_devices": devices, "language": account_language(db, account_id),
+                "commit": code_commit()}
 
 
 @app.put("/account/language")
