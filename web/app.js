@@ -2374,6 +2374,9 @@ function updateKeepField() {
   if (move) setSeg("keep", "all");
   form.querySelector('input[name="keep"][value="last"]').disabled = move;
   $("keep-count").disabled = move || getSeg("keep") !== "last";
+  // Taşı'da seçim gizlenir (değiştirilemez, form kalabalık olmasın); nedeni tek satır not olarak kalır
+  $("keep-legend").hidden = move;
+  form.querySelector(".keep-row").hidden = move;
   $("keep-move").hidden = !move;
 }
 form.addEventListener("change", (e) => {

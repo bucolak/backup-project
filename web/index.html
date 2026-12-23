@@ -301,9 +301,10 @@
         </div>
         <p class="hint" id="recycle-off-note" data-t="form.recycle_off_note" hidden></p>
       </section>
-      <!-- Son kaç yedek saklansın: Hepsi / Son N. Taşı'da hep Hepsi (dosyaların tek kopyası yedekte) -->
-      <fieldset class="field">
-        <div class="legend-row"><legend data-t="form.keep"></legend><button class="tip" type="button" data-t-aria-label="form.keep_about" data-t-tip="form.keep_tip">!</button></div>
+      <!-- Son kaç yedek saklansın: Hepsi / Son N. Taşı'da gizli, yerine sadece not görünür (hep Hepsi: dosyaların tek
+           kopyası yedekte) -->
+      <fieldset class="field" id="keep-field">
+        <div class="legend-row" id="keep-legend"><legend data-t="form.keep"></legend><button class="tip" type="button" data-t-aria-label="form.keep_about" data-t-tip="form.keep_tip">!</button></div>
         <div class="keep-row">
           <div class="seg" role="radiogroup" data-t-aria-label="form.keep">
             <label><input type="radio" name="keep" value="all" checked><span data-t="keep.all"></span></label>
