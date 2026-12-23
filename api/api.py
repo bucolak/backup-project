@@ -1345,6 +1345,10 @@ def check_job_body(db, job, account_id, job_id=None):
         raise HTTPException(400, "job_keep_invalid")
     if keep is not None and job.get("mode", "copy") == "move":
         raise HTTPException(400, "job_keep_move")
+    # Kaynak klasör: panelin yaptırdığı son kontrol "yok / erişilemiyor" dediyse kaydedilmez (kontrol yapılamadıysa geçer)
+    bad = known_bad_source(job["machine_id"], job["source"])
+    if bad:
+        raise HTTPException(400, "job_source_" + bad)
     # Geri dönüşüm klasörü: boş (kapalı) ya da boş yer sınırı 1-100000 GB; sadece Taşı + yerel hedefte. Yeni servis yapar:
     # eski servis bu alanı tanımaz, taşınan dosyaları yine siler; o yüzden servisi bildirmeyen makinede açılamaz.
     recycle = job.get("recycle_free_gb")
@@ -2383,6 +2387,95 @@ def own_request(request_id, machine_id):
     # Servis sadece kendi makinesine ait isteğe cevap verebilir
     if get_restore(request_id)["machine_id"] != machine_id:
         raise HTTPException(403, "restore_request_other_machine")
+
+
+# ---- Kaynak klasör kontrolü ----
+# İş formunda kaynak yazılınca panel sorar: klasör o makinede var mı? Servis 5 saniyede bir bekleyen kontrollere bakar,
+# makinede bakıp sonucu gönderir. Makine çevrimdışıysa (ya da servisi eskiyse) kontrol yapılamaz: panel uyarır ama iş
+# kaydedilebilir. Kontroller hafızada tutulur (API tek süreç çalışır), kısa sürede silinir.
+PATH_CHECK_TTL = 120             # kontrol kaç saniye saklanır (iş kaydedilirken son sonuca bakılır)
+PATH_CHECK_WAIT = 20             # servis bu kadar saniyede cevap vermezse "kontrol edilemedi"
+PATH_CHECK_ONLINE = 60           # makinenin son durumu bu kadar saniyeden eskiyse çevrimdışı sayılır
+PATH_RESULTS = ("ok", "missing", "not_folder", "no_access", "not_absolute")
+path_checks = {}                 # numara -> {"machine_id", "account_id", "path", "created", "result"}
+path_lock = threading.Lock()
+
+
+def clean_path_checks():
+    limit = time.time() - PATH_CHECK_TTL
+    for key in [k for k, v in path_checks.items() if v["created"] < limit]:
+        del path_checks[key]
+
+
+@app.post("/machines/{machine_id}/path-check")
+def path_check_start(machine_id: str, body: dict = Body(), account_id: int = Depends(require_login)):
+    # Panel: Body {"path": "..."} -> {"id"} ya da kontrol yapılamıyorsa {"result": "unavailable", "reason"}
+    path = body.get("path")
+    if not text_field(path):
+        raise HTTPException(400, "path_invalid")
+    with Session() as db:
+        own_machine(db, machine_id, account_id)
+        row = db.get(MachineStatus, machine_id)
+    status = row.status if row and isinstance(row.status, dict) else {}
+    seen = datetime.fromisoformat(row.updated_at) if row and row.updated_at else None
+    if seen is not None and seen.tzinfo is None:
+        seen = seen.replace(tzinfo=timezone.utc)
+    if seen is None or (now_utc() - seen).total_seconds() > PATH_CHECK_ONLINE:
+        return {"result": "unavailable", "reason": "offline"}
+    if "path_check" not in (status.get("features") or []):
+        return {"result": "unavailable", "reason": "old_service"}
+    with path_lock:
+        clean_path_checks()
+        if sum(1 for v in path_checks.values() if v["account_id"] == account_id) >= 50:
+            raise HTTPException(429, "too_many_requests")
+        check_id = secrets.token_urlsafe(12)
+        path_checks[check_id] = {"machine_id": machine_id, "account_id": account_id, "path": path.strip(),
+                                 "created": time.time(), "result": None}
+    return {"id": check_id}
+
+
+@app.get("/path-checks/{check_id}")
+def path_check_result(check_id: str, account_id: int = Depends(require_login)):
+    # Panel: {"result": null} (bekliyor), "ok" / "missing" / ... ya da "unavailable" (servis zamanında cevap vermedi)
+    with path_lock:
+        check = path_checks.get(check_id)
+        if check is None or check["account_id"] != account_id:
+            raise HTTPException(404, "path_check_not_found")
+        if check["result"] is None and time.time() - check["created"] > PATH_CHECK_WAIT:
+            return {"result": "unavailable", "reason": "no_answer"}
+        return {"result": check["result"]}
+
+
+@app.get("/machine/path-checks")
+def path_checks_pending(machine_id: str = Depends(require_machine)):
+    # Servis: bu makinenin bekleyen kaynak klasör kontrolleri
+    with path_lock:
+        clean_path_checks()
+        return [{"id": k, "path": v["path"]} for k, v in path_checks.items()
+                if v["machine_id"] == machine_id and v["result"] is None]
+
+
+@app.post("/machine/path-checks/{check_id}")
+def path_check_done(check_id: str, body: dict = Body(), machine_id: str = Depends(require_machine)):
+    # Servis: Body {"result": "ok" | "missing" | "not_folder" | "no_access" | "not_absolute"}
+    result = body.get("result")
+    if result not in PATH_RESULTS:
+        raise HTTPException(400, "path_result_invalid")
+    with path_lock:
+        check = path_checks.get(check_id)
+        if check is None or check["machine_id"] != machine_id:
+            raise HTTPException(404, "path_check_not_found")
+        check["result"] = result
+    return {"saved": True}
+
+
+def known_bad_source(machine_id, path):
+    # İş kaydedilirken: bu kaynak için yakın zamanda yapılan kontrol "yok / erişilemiyor" dediyse hata kodu
+    with path_lock:
+        for check in sorted(path_checks.values(), key=lambda v: v["created"], reverse=True):
+            if check["machine_id"] == machine_id and check["path"] == (path or "").strip() and check["result"]:
+                return None if check["result"] == "ok" else check["result"]
+    return None
 
 
 @app.get("/restore/pending")

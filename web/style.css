@@ -259,6 +259,12 @@ fieldset { border: 0; padding: 0; margin: 0; display: flex; flex-direction: colu
 .error { margin: 0; padding: 9px 12px; border-radius: 7px; background: var(--err-soft); color: var(--fg); border-left: 3px solid var(--err); font-size: 14px; }
 /* Alanın altındaki anında uyarı (kaynak/hedef iç içe): alan kırmızı çerçeveli */
 .field-error { margin: 6px 0 0; font-size: 13px; color: var(--err); line-height: 1.4; }
+/* Kaynak klasör kontrolü: kontrol ediliyor (soluk), bulundu (yeşil), kontrol edilemedi (sarı), yok (kırmızı) */
+.field-note { margin: 6px 0 0; font-size: 13px; line-height: 1.4; color: var(--muted); display: flex; gap: 6px; align-items: baseline; }
+.field-note::before { content: ""; flex-shrink: 0; width: 7px; height: 7px; border-radius: 50%; background: currentColor; transform: translateY(-1px); }
+.field-note.ok { color: var(--good-fg); }
+.field-note.warn { color: var(--warn); }
+.field-note.err { color: var(--err); }
 input[aria-invalid="true"] { border-color: var(--err); }
 input[aria-invalid="true"]:focus-visible { outline-color: var(--err); }
 .ok-msg { margin: 0; padding: 9px 12px; border-radius: 7px; background: var(--accent-soft); color: var(--accent); border-left: 3px solid var(--accent); font-size: 14px; }

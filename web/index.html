@@ -201,7 +201,9 @@
       </div>
       <div class="field">
         <label class="req" for="source" data-t="form.source"></label>
-        <input class="path" type="text" id="source" aria-required="true" data-t-placeholder="form.source_placeholder" autocomplete="off" spellcheck="false">
+        <input class="path" type="text" id="source" aria-required="true" data-t-placeholder="form.source_placeholder" autocomplete="off" spellcheck="false" aria-describedby="source-check">
+        <!-- Kaynak klasör o makinede var mı: servis makinede bakar (1-5 sn); yoksa iş kaydedilmez -->
+        <p class="field-note" id="source-check" aria-live="polite" hidden></p>
       </div>
       <div class="field">
         <label class="req" for="target-type" data-t="form.target_type"></label>

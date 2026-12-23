@@ -208,6 +208,12 @@ let targetTypes = {};   // hedef türleri (API'deki targets.json): tür -> ad, a
 let editIndex = null;   // düzenlenen işin sırası; yeni iş eklenirken null
 let formBaseline = "";   // formun açıldığı andaki hali (kaydedilmemiş değişiklik kontrolü)
 let formTouched = false;   // kullanıcı formda bir şeye dokundu mu (makine listesi gibi sonradan yüklenenler sayılmaz)
+// Kaynak klasör kontrolü (aşağıda "Kaynak klasör kontrolü")
+const SOURCE_BAD = ["missing", "not_folder", "no_access", "not_absolute"];
+let sourceCheck = { key: "", state: "" };   // state: checking, ok, unavailable ya da SOURCE_BAD'dekiler
+let sourceCheckTimer = null;
+let sourceCheckSeq = 0;
+let submitAfterCheck = false;   // kontrol sürerken Save'e basıldı: sonuç gelince kaydet
 let channels = [];      // hesabın bildirim kanalları (bildirim sisteminden, API üzerinden): {id, type, address}
 let channelsLoaded = false;   // kanallar alınamadıysa formdaki seçim kaydedilmez, işin eski kanalları korunur
 let channelsError = "";
@@ -1997,11 +2003,78 @@ function updatePathError() {
   const message = form.hidden ? null : pathError(readForm());
   $("path-error").textContent = message || "";
   $("path-error").hidden = !message;
-  ["source", "target"].forEach((id) => {
-    if (message) $(id).setAttribute("aria-invalid", "true");
-    else $(id).removeAttribute("aria-invalid");
-  });
+  setInvalid("target", Boolean(message));
+  setInvalid("source", Boolean(message) || sourceBad());
 }
+function setInvalid(id, bad) {
+  if (bad) $(id).setAttribute("aria-invalid", "true");
+  else $(id).removeAttribute("aria-invalid");
+}
+
+// ---- Kaynak klasör kontrolü: yazılan klasör o makinede var mı ----
+// Panel API'ye sorar, servis makinede bakıp cevaplar (servis 5 saniyede bir sorduğu için 1-5 sn sürer). Klasör yoksa,
+// klasör değilse ya da servis okuyamıyorsa iş kaydedilmez. Makine çevrimdışıysa (ya da servisi eskiyse) kontrol
+// yapılamaz: sarı uyarı çıkar, iş yine kaydedilebilir.
+function sourceKey() { return $("machine").value + "\n" + $("source").value.trim(); }
+function currentCheck() { return sourceCheck.key && sourceCheck.key === sourceKey() ? sourceCheck.state : ""; }
+function sourceBad() { return SOURCE_BAD.includes(currentCheck()); }
+function startSourceCheck() {
+  clearTimeout(sourceCheckTimer);
+  sourceCheckTimer = null;
+  const machineId = $("machine").value, path = $("source").value.trim(), key = sourceKey();
+  if (form.hidden || !machineId || !path) {
+    sourceCheck = { key: "", state: "" };
+    renderSourceCheck();
+    return;
+  }
+  if (sourceCheck.key === key && sourceCheck.state) return;   // bu yol zaten kontrol edildi (ya da ediliyor)
+  const seq = ++sourceCheckSeq;
+  sourceCheck = { key, state: "checking" };
+  renderSourceCheck();
+  const finish = (state, reason) => {
+    if (seq !== sourceCheckSeq) return;   // bu arada yol değişti
+    sourceCheck = { key, state, reason };
+    renderSourceCheck();
+    if (submitAfterCheck) {
+      submitAfterCheck = false;
+      if (!form.hidden) form.requestSubmit();
+    }
+  };
+  postJson("/machines/" + encodeURIComponent(machineId) + "/path-check", { path })
+    .then((data) => {
+      if (data.result) { finish(data.result, data.reason); return; }
+      let tries = 0;
+      const poll = () => {
+        if (seq !== sourceCheckSeq || form.hidden) return;
+        apiJson("/path-checks/" + encodeURIComponent(data.id))
+          .then((r) => {
+            if (r.result) finish(r.result, r.reason);
+            else if (++tries < 30) setTimeout(poll, 1000);
+            else finish("unavailable", "no_answer");
+          })
+          .catch(() => finish("unavailable", "no_answer"));
+      };
+      setTimeout(poll, 1000);
+    })
+    .catch(() => finish("unavailable", "no_answer"));
+}
+function renderSourceCheck() {
+  const el = $("source-check"), state = currentCheck();
+  const text = !state ? "" : state === "checking" ? t("form.source_checking")
+    : state === "ok" ? t("form.source_found")
+    : state === "unavailable" ? t("form.source_unchecked_" + (sourceCheck.reason || "no_answer"))
+    : t("form.error_source_" + state);
+  el.textContent = text;
+  el.hidden = !text;
+  el.className = "field-note" + (state === "ok" ? " ok" : state === "unavailable" ? " warn" : sourceBad() ? " err" : "");
+  setInvalid("source", sourceBad() || !$("path-error").hidden);
+}
+$("source").addEventListener("input", () => {
+  clearTimeout(sourceCheckTimer);
+  renderSourceCheck();   // eski sonuç bu yola ait değilse silinir
+  sourceCheckTimer = setTimeout(startSourceCheck, 800);
+});
+$("source").addEventListener("blur", () => { if (sourceCheckTimer) startSourceCheck(); });
 form.addEventListener("input", (e) => {
   if (!["source", "target"].includes(e.target.id)) return;
   clearTimeout(pathCheckTimer);
@@ -2017,6 +2090,7 @@ function validate(job) {
   if (!job.target) return t("form.error_target");
   const nested = pathError(job);
   if (nested) return nested;
+  if (sourceBad()) return t("form.error_source_" + currentCheck());
   // Geri dönüşüm: boş yer sınırı zorunlu; servisin yeni sürümü yapar (eski servis taşınan dosyaları yine siler)
   if (job.recycle_free_gb !== null) {
     if (!Number.isInteger(job.recycle_free_gb) || job.recycle_free_gb < 1 || job.recycle_free_gb > 100000) {
@@ -2327,6 +2401,11 @@ $("target").addEventListener("input", updateRecycleBox);
 
 function openForm(open, index = null) {
   editIndex = open ? index : null;
+  sourceCheck = { key: "", state: "" };
+  submitAfterCheck = false;
+  sourceCheckSeq++;
+  clearTimeout(sourceCheckTimer);
+  sourceCheckTimer = null;
   form.reset();
   updateKeepField();
   updateRecycleBox();
@@ -2345,6 +2424,8 @@ function openForm(open, index = null) {
   updateMachineNote();
   updateMoveOption();
   updatePathError();   // düzenlenen işte de (ya da boş formda temizlenir)
+  renderSourceCheck();
+  if (open && editIndex !== null) startSourceCheck();   // düzenlenen işin kaynağı hâlâ duruyor mu
   if (open) $("machine-dd").focus();
   // Kaydedilmemiş değişiklik var mı: formun açıldığı andaki hali saklanır, kapatırken karşılaştırılır
   formTouched = false;
@@ -2381,6 +2462,7 @@ $("target-type").addEventListener("change", updateTargetField);
 $("machine").addEventListener("change", updateTargetField);   // bulut türlerinde örnek yolda makinenin adı var
 $("machine").addEventListener("change", updateMachineNote);
 $("machine").addEventListener("change", updateMoveOption);
+$("machine").addEventListener("change", startSourceCheck);   // kaynak klasör bu makinede var mı
 $("source").addEventListener("input", updateMoveOption);
 
 // Aynı makinede bu kaynağı (ya da iç içe bir klasörü) başka bir iş kullanıyorsa Taşı seçilemez; sebebi altında yazar.
@@ -2410,6 +2492,14 @@ function updateMachineNote() {
 
 form.addEventListener("submit", (e) => {
   e.preventDefault();
+  // Kaynak klasör kontrolü sürüyorsa (ya da yazmayı yeni bitirdiyse) sonucu bekle, gelince kendiliğinden kaydedilir
+  if (sourceCheckTimer || (sourceKey() !== sourceCheck.key && $("machine").value && $("source").value.trim())) startSourceCheck();
+  if (currentCheck() === "checking") {
+    submitAfterCheck = true;
+    $("form-error").textContent = t("form.source_wait");
+    $("form-error").hidden = false;
+    return;
+  }
   const job = readForm();
   const error = validate(job);
   if (error) {

@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zlib
 from collections import deque
@@ -1426,7 +1427,7 @@ def backup_rel_path(job, path, folder, zipped):
 # yer sınırın (GB) altına düşünce recycle'daki en eski tarih klasöründen başlayarak dosyalar silinir; yedeklere
 # (zip'ler, tarih klasörleri) hiç dokunulmaz. Kontrol her yedeğin başında ve sonunda yapılır.
 RECYCLE_DIR = "_bykup_recycle"
-FEATURES = ["recycle"]   # servisin yapabildikleri (panel ve API, eski servisli makinede bu seçeneği engeller)
+FEATURES = ["recycle", "path_check"]   # servisin yapabildikleri (panel ve API, eski servisli makinede bunları kullanmaz)
 
 
 def recycle_limit(job):
@@ -2166,10 +2167,56 @@ def handle_restores():
                 pass
 
 
+def check_source_path(path):
+    """İş formundaki kaynak klasör bu makinede kullanılabilir mi: "ok", "missing" (yok), "not_folder" (klasör değil),
+    "no_access" (servis okuyamıyor) ya da "not_absolute" (tam yol değil). Windows'ta servis SYSTEM hesabıyla çalışır:
+    kullanıcının bağladığı ağ sürücüleri (Z: gibi) ona görünmez, onlar için \\\\sunucu\\paylasim yazılmalı."""
+    path = path.strip()
+    if not os.path.isabs(path):
+        return "not_absolute"
+    if not os.path.exists(lp(path)):
+        return "missing"
+    if not os.path.isdir(lp(path)):
+        return "not_folder"
+    try:
+        with os.scandir(lp(path)) as entries:
+            next(entries, None)
+    except OSError:
+        return "no_access"
+    return "ok"
+
+
+def handle_path_checks():
+    """API'deki bekleyen kaynak klasör kontrollerini yapar (paneldeki iş formu sorar)."""
+    if machine is None:
+        return
+    try:
+        request = urllib.request.Request(API_URL + "/machine/path-checks", headers=machine_headers())
+        with urllib.request.urlopen(request, timeout=5, context=API_SSL) as response:
+            checks = json.loads(response.read().decode("utf-8"))
+    except (OSError, ValueError):
+        return   # API'ye ulaşılamadı: bir sonraki turda tekrar sorulur
+    for check in checks:
+        try:
+            result = check_source_path(check["path"])
+        except Exception:
+            result = "no_access"
+        try:
+            body = json.dumps({"result": result}).encode("utf-8")
+            request = urllib.request.Request(API_URL + "/machine/path-checks/" + urllib.parse.quote(check["id"]),
+                                             data=body, method="POST",
+                                             headers=dict(machine_headers(), **{"Content-Type": "application/json"}))
+            urllib.request.urlopen(request, timeout=5, context=API_SSL).close()
+        except OSError:
+            pass
+
+
 def restore_loop():
-    """Ayrı thread: 5 saniyede bir geri yükleme isteklerine bakar (yedeklemeyi bekletmesin diye)."""
+    """Ayrı thread: 5 saniyede bir geri yükleme isteklerine ve kaynak klasör kontrollerine bakar (yedeklemeyi
+    bekletmesin diye)."""
     while not stopping.wait(STATUS_REPORT_SECONDS):
         handle_restores()
+        handle_path_checks()
 
 
 def report_status(data):
