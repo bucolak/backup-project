@@ -211,7 +211,7 @@ let formTouched = false;   // kullanıcı formda bir şeye dokundu mu (makine li
 // Kaynak klasör kontrolü (aşağıda "Kaynak klasör kontrolü")
 // Sarı (uyarı) gösterilen sorunlar; diğerleri kırmızı
 const WARN_PROBLEMS = ["no_success", "offline", "recycle_low"];
-const SOURCE_BAD = ["missing", "not_folder", "no_access", "not_absolute"];
+const SOURCE_BAD = ["missing", "not_folder", "no_access", "not_absolute", "system"];
 let sourceCheck = { key: "", state: "" };   // state: checking, ok, unavailable ya da SOURCE_BAD'dekiler
 let sourceCheckTimer = null;
 let sourceCheckSeq = 0;
@@ -1106,11 +1106,47 @@ document.addEventListener("click", (e) => {
   }).catch(() => {});
 });
 
+// ---- Şifre onayı ----
+// API kritik işlemlerde (iş eklemek; işin makinesini, kaynağını, hedefini ya da işlemini değiştirmek; yedekleri silmek;
+// makine eklemek, kaldırmak) son 10 dakikada şifre girilmediyse 403 confirm_required döner. Bütün istekler buradan
+// geçer: panel şifreyi sorar, doğrulanınca aynı isteği tekrar gönderir. Vazgeçilirse ilk cevap (403) olduğu gibi döner.
+const rawFetch = window.fetch.bind(window);
+let confirming = null;   // aynı anda birkaç istek şifre isterse tek pencere açılsın
+window.fetch = (url, options) => rawFetch(url, options).then((response) => {
+  if (response.status !== 403) return response;
+  return response.clone().json().catch(() => ({})).then((data) => {
+    if (data.detail !== "confirm_required") return response;
+    if (!confirming) confirming = askPassword().finally(() => { confirming = null; });
+    return confirming.then((ok) => (ok ? rawFetch(url, options) : response));
+  });
+});
+
+// Şifreyi sorar ve API'ye doğrulatır: doğruysa true, vazgeçilirse ya da çok fazla yanlış denemede false
+function askPassword(note = "") {
+  return askConfirm({ title: t("confirm.title"), text: note || t("confirm.text"), ok: t("confirm.button"),
+    input: "", password: true, danger: false })
+    .then((password) => {
+      if (password === null) return false;
+      return rawFetch(API_URL + "/account/confirm", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password }) })
+        .then((response) => {
+          if (response.ok) return true;
+          if (response.status === 429) {
+            return askConfirm({ title: t("confirm.title"), text: t("common.too_many_attempts"), ok: t("common.close"),
+              code: null, danger: false }).then(() => false);
+          }
+          const left = attemptsLeft(response);
+          return askPassword(left ? t("confirm.wrong_left", { n: left }) : t("confirm.wrong"));
+        })
+        .catch(() => false);
+    });
+}
+
 // Pencere (tarayıcının confirm() / prompt() kutuları yerine). Promise: Onayla -> true, Vazgeç / Esc / dışına
 // tıklama -> false. code verilirse kopyalanabilir bir kod gösterilir ve tek buton (Kapat) olur. input verilirse
 // (başlangıç değeri) bir yazı kutusu olur: Onayla -> yazılan, Vazgeç -> null. danger: false ise Onayla mavi.
 // check verilirse (yazısı) bir onay kutusu olur: Onayla -> { checked }, Vazgeç -> false.
-function askConfirm({ title, text, ok, cancel = null, code = null, input = null, danger = true, check = null }) {
+function askConfirm({ title, text, ok, cancel = null, code = null, input = null, danger = true, check = null, password = false }) {
   const dialog = $("dialog");
   const field = $("dialog-input");
   $("dialog-title").textContent = title;
@@ -1124,6 +1160,9 @@ function askConfirm({ title, text, ok, cancel = null, code = null, input = null,
   $("dialog-code-value").textContent = code || "";
   $("dialog-copy").textContent = t("common.copy");
   field.hidden = input === null;
+  field.type = password ? "password" : "text";
+  field.autocomplete = password ? "current-password" : "off";
+  field.maxLength = password ? 1000 : 100;
   $("dialog-check").hidden = !check;
   $("dialog-check-text").textContent = check || "";
   $("dialog-check-box").checked = false;
@@ -1136,6 +1175,7 @@ function askConfirm({ title, text, ok, cancel = null, code = null, input = null,
     const close = (confirmed) => {
       const answer = check ? (confirmed && { checked: $("dialog-check-box").checked })
         : input === null ? confirmed : (confirmed ? field.value : null);
+      if (password) { field.value = ""; field.type = "text"; }   // şifre sayfada kalmasın
       dialog.hidden = true;
       $("dialog-ok").removeEventListener("click", yes);
       $("dialog-cancel").removeEventListener("click", no);

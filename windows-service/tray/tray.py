@@ -25,6 +25,7 @@ import win32api
 import win32event
 import win32file
 import win32pipe
+import win32security
 import winerror
 from PIL import Image, ImageDraw, ImageFont
 
@@ -36,6 +37,24 @@ ERROR = "#c42b1c"
 
 
 # ---------------- Servisle konuşmak ----------------
+# Pipe'a sadece okuma + yazma + ayar izniyle bağlanılır (servis kullanıcılara yeni pipe kopyası açma izni vermez).
+PIPE_ACCESS = win32file.GENERIC_READ | 0x0002 | 0x0100   # FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES
+# SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION: karşıdaki program tepsinin kullanıcısı adına iş yapamaz
+SQOS_IDENTIFICATION = 0x00100000 | 0x00010000
+
+
+def opened_by_service(handle):
+    """Bağlanılan pipe'ı gerçekten servis mi (SYSTEM) açmış? Servis çalışmazken başka bir program aynı adla pipe açıp
+    tepsinin göndereceği kaldırma kodunu bekleyebilirdi: pipe'ın sahibi SYSTEM ya da yöneticiler değilse konuşulmaz."""
+    try:
+        owner = win32security.GetSecurityInfo(handle, win32security.SE_KERNEL_OBJECT,
+                                              win32security.OWNER_SECURITY_INFORMATION).GetSecurityDescriptorOwner()
+    except pywintypes.error:
+        return False
+    return owner in (win32security.CreateWellKnownSid(win32security.WinLocalSystemSid),
+                     win32security.CreateWellKnownSid(win32security.WinBuiltinAdministratorsSid))
+
+
 def ask_service(request):
     """Servise bir istek gönderir, cevabı döndürür. Servis çalışmıyorsa None.
     (Remove'da servis kodu sunucuya sorar: cevap birkaç saniye sürebilir.)"""
@@ -43,8 +62,8 @@ def ask_service(request):
     for _ in range(5):
         try:
             win32pipe.WaitNamedPipe(PIPE_NAME, 2000)
-            handle = win32file.CreateFile(PIPE_NAME, win32file.GENERIC_READ | win32file.GENERIC_WRITE,
-                                          0, None, win32file.OPEN_EXISTING, 0, None)
+            handle = win32file.CreateFile(PIPE_NAME, PIPE_ACCESS, 0, None, win32file.OPEN_EXISTING,
+                                          SQOS_IDENTIFICATION, None)
             break
         except pywintypes.error as error:
             if error.winerror != winerror.ERROR_PIPE_BUSY:
@@ -53,6 +72,8 @@ def ask_service(request):
     else:
         return None
     try:
+        if not opened_by_service(handle):
+            return None
         win32pipe.SetNamedPipeHandleState(handle, win32pipe.PIPE_READMODE_MESSAGE, None, None)
         win32file.WriteFile(handle, json.dumps(request).encode("utf-8"))
         _, data = win32file.ReadFile(handle, 65536)

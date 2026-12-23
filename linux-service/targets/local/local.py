@@ -70,16 +70,10 @@ class Target:
         return self.full(rel)
 
     def lock_backup_folder(self, rel):
-        """Linux: yedeğin tarih klasörünü sadece root açabilsin (servis root olarak çalışır). Yoksa kaynakta sadece
-        sahibinin okuyabildiği bir dosya, yedekte makinedeki herkesin okuyabileceği hale gelirdi.
-        Geri yükleme panelden yapılır (servis yapar), kimse bir şey kaybetmez. Windows'ta klasör izinleri üst
-        klasörden gelir, dokunulmaz."""
-        if os.name != "posix":
-            return
-        try:
-            os.chmod(self.svc.lp(self.full(rel.split("/")[0])), 0o700)
-        except OSError:
-            pass   # izin değiştirilemedi (ör. ağ klasörü): yedek yine alınır
+        """Yedeğin tarih klasörüne sadece servis (root / SYSTEM) ve yöneticiler girebilsin (servisin lock_folder'ı).
+        Yoksa kaynakta sadece sahibinin okuyabildiği bir dosya, yedekte makinedeki herkesin okuyabileceği hale gelirdi.
+        Geri yükleme panelden yapılır (servis yapar), kimse bir şey kaybetmez."""
+        self.svc.lock_folder(self.full(rel.split("/")[0]))
 
     def check(self):
         # Hedef: klasör oluşturulabiliyor mu, içine yazılabiliyor mu

@@ -55,7 +55,8 @@ uninstall() {
             echo "invalid code"; fail "the removal code is wrong, expired or already used. Get a new one in the panel. Nothing was removed."
         fi
         echo "ok"
-        curl -fsS -m 10 -X POST "$API_URL/machine/removed" -H "X-Machine-Id: $ID" -H "X-Machine-Secret: $SECRET" \
+        # Gizli anahtar komut satırında değil (ps ile görünürdü): curl'e ayrı bir dosya tanıtıcısından verilir
+        curl -fsS -m 10 -X POST "$API_URL/machine/removed" -H "X-Machine-Id: $ID" -H @<(printf 'X-Machine-Secret: %s\n' "$SECRET") \
             -H "Content-Type: application/json" -d "{\"code\": \"$REMOVAL_CODE\", \"via\": \"command\"}" >/dev/null \
             || fail "could not tell the server. Nothing was removed; try again."
     fi
@@ -206,6 +207,10 @@ ExecStart=$START
 Restart=on-failure
 RestartSec=10
 TimeoutStopSec=30
+# Servisin yazdığı dosyalar sadece root'un (UMask); /tmp'si kendine özel, başka kullanıcılar göremez (PrivateTmp)
+UMask=0077
+PrivateTmp=yes
+NoNewPrivileges=yes
 
 [Install]
 WantedBy=multi-user.target

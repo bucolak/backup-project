@@ -72,6 +72,7 @@ class LoginSession(Base):
     account_id: Mapped[int] = mapped_column(Integer, ForeignKey("accounts.id", ondelete="CASCADE"))
     created_at: Mapped[str | None] = mapped_column(Text)
     last_seen: Mapped[str] = mapped_column(Text)
+    confirmed_at: Mapped[str | None] = mapped_column(Text)   # şifre en son ne zaman onaylandı (kritik işlemler için)
 
 
 class TrustedDevice(Base):

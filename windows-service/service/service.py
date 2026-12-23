@@ -1139,8 +1139,81 @@ def clear_readonly(path):
         os.chmod(lp(path), mode | stat.S_IWRITE)
 
 
+# ---- Sistem klasörleri ----
+# Servis root (Linux) / SYSTEM (Windows) olarak çalışır: makinedeki hemen her dosyayı okuyabilir ve silebilir. Panel
+# hesabı ele geçirilse bile işletim sisteminin ve programların klasörleri yedeklenemesin, Taşı ile silinemesin, içlerine
+# yedek yazılamasın diye bunlar ve bunları içine alan klasörler (C:\ ya da / gibi) kaynak ve yerel hedef olamaz.
+_system_folders = None
+
+
+def real_path(path):
+    """Karşılaştırma için yolun gerçek hali: bağlantılar çözülmüş, Windows'ta küçük harf, sonunda ayraç yok."""
+    path = os.path.normcase(os.path.realpath(unlp(path)))
+    return path.rstrip("\\/") or path
+
+
+def system_folders():
+    global _system_folders
+    if _system_folders is None:
+        if os.name == "nt":
+            names = [os.environ.get(name) for name in ("SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432",
+                                                       "ProgramData")]
+            names += [r"C:\Windows", r"C:\Program Files", r"C:\Program Files (x86)", r"C:\ProgramData"]
+        else:
+            names = ["/etc", "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/boot", "/proc", "/sys",
+                     "/dev", "/run", "/var/lib", "/var/run", "/var/spool", "/root", "/snap"]
+        names += [BASE_DIR, globals().get("DATA_DIR"), globals().get("KEY_DIR"), globals().get("INSTALL_DIR")]
+        _system_folders = sorted({real_path(name) for name in names if name})
+    return _system_folders
+
+
+def in_system_folder(path):
+    """Yol bir sistem klasörü mü, içinde mi, ya da bir sistem klasörünü içine alıyor mu (C:\\, /, /var ...)?"""
+    p = real_path(path)
+    for folder in system_folders():
+        if p == folder or p.startswith(folder + os.sep) or folder.startswith(p if p.endswith(os.sep) else p + os.sep):
+            return True
+    return False
+
+
+def lock_folder(path):
+    """Yedeğin tarih klasörüne ve recycle klasörüne sadece servis (root / SYSTEM) ve yöneticiler girebilsin: kaynakta
+    sadece sahibinin okuyabildiği bir dosya, yedekte makinedeki herkesin okuyabileceği hale gelmesin. Geri yükleme
+    panelden (servis) yapılır. Her klasöre bir kez bakılır; izin değiştirilemezse (FAT diski ...) yedek yine alınır.
+    Windows'ta ağ klasörüne (\\\\sunucu\\paylasim) dokunulmaz: oradaki SYSTEM ve yöneticiler o sunucununkiler olduğu
+    için servis kendi klasörüne giremez olurdu."""
+    key = os.path.normcase(os.path.abspath(unlp(path)))
+    if key in locked_folders:
+        return
+    locked_folders.add(key)
+    try:
+        if os.name != "nt":
+            os.chmod(lp(path), 0o700)
+        elif INSTALLED and not key.startswith("\\\\"):
+            import ntsecuritycon
+            import win32security
+            dacl = win32security.ACL()
+            for sid in (win32security.WinLocalSystemSid, win32security.WinBuiltinAdministratorsSid):
+                dacl.AddAccessAllowedAceEx(win32security.ACL_REVISION,
+                                           ntsecuritycon.OBJECT_INHERIT_ACE | ntsecuritycon.CONTAINER_INHERIT_ACE,
+                                           ntsecuritycon.FILE_ALL_ACCESS, win32security.CreateWellKnownSid(sid))
+            win32security.SetNamedSecurityInfo(
+                unlp(path), win32security.SE_FILE_OBJECT,
+                win32security.DACL_SECURITY_INFORMATION | win32security.PROTECTED_DACL_SECURITY_INFORMATION,
+                None, None, dacl, None)
+    except Exception:
+        pass
+
+
+locked_folders = set()
+
+
 def check_access(job):
     """İş için gereken izinler varsa None, yoksa sorunu ({"code", "params"}) döndürür."""
+    if in_system_folder(job["source"]):
+        return err("error.source_system")
+    if job.get("target_type", "local") == "local" and in_system_folder(job["target"]):
+        return err("error.target_system")
     # Kaynak: klasör var mı, listelenebiliyor mu, içindeki bir dosya okunabiliyor mu
     try:
         with os.scandir(lp(job["source"])) as entries:
@@ -1273,7 +1346,7 @@ def helpers():
         _helpers = SimpleNamespace(
             upload_chunk_size=upload_chunk_size, HashingReader=HashingReader, FOLDER_PATTERN=FOLDER_PATTERN,
             BASE_DIR=BASE_DIR, DATA_DIR=DATA_DIR, CHUNK_SIZE=CHUNK_SIZE, TEMP_SUFFIX=TEMP_SUFFIX, stopping=stopping,
-            lp=lp, norm_path=norm_path, calculate_hash=calculate_hash, clear_readonly=clear_readonly,
+            lp=lp, norm_path=norm_path, lock_folder=lock_folder, calculate_hash=calculate_hash, clear_readonly=clear_readonly,
             reserve_space=reserve_space, release_space=release_space, list_files=list_files,
             ServiceError=ServiceError, err=err, error_info=error_info, cloud_token=cloud_token)
     return _helpers
@@ -1316,6 +1389,7 @@ def recycle_source(job, path, folder, info=None):
     rel = backup_rel_path(job, path, folder, False)
     dest = os.path.join(job["target"], RECYCLE_DIR, *rel.split("/"))
     os.makedirs(lp(os.path.dirname(dest)), exist_ok=True)
+    lock_folder(os.path.join(job["target"], RECYCLE_DIR))
     if os.path.exists(lp(dest)):
         # Aynı adla daha önce taşınmış (örneğin kesintiden sonra): ikisi de kalsın
         base, ext = os.path.splitext(dest)
@@ -1512,14 +1586,56 @@ def save_file(job, target, path, folder, info, source_info):
     return zipped, source_sha256, stored_hash
 
 
+LINK_TAGS = (0xA0000003, 0xA000000C)   # Windows: junction (bağlantı noktası) ve symlink
+
+
+def entry_is_link(entry):
+    """Klasör girdisi bir bağlantı mı (Linux symlink; Windows symlink ya da junction)?"""
+    if entry.is_symlink():
+        return True
+    if os.name == "nt":
+        try:
+            return getattr(entry.stat(follow_symlinks=False), "st_reparse_tag", 0) in LINK_TAGS
+        except OSError:
+            return False
+    return False
+
+
 def list_files(source):
-    paths = []
-    for folder, _, files in os.walk(lp(source)):
-        for name in files:
-            if name.endswith(TEMP_SUFFIX):
+    """Kaynaktaki dosyalar, alt klasörler dahil (os.walk sırasıyla). Bağlantılar (symlink, junction) kaynağın dışını
+    gösterebilir; servis root / SYSTEM olduğu için yoksa makinedeki herhangi bir dosya (ya da klasör) bir bağlantıyla
+    yedeğe sokulabilir, Taşı ile silinebilirdi. O yüzden bağlantı klasörlerine girilmez; bağlantı dosya kaynağın
+    dışını gösteriyorsa yedeklenmez."""
+    paths, root, folders = [], None, [lp(source)]
+    while folders:
+        folder = folders.pop()
+        try:
+            with os.scandir(folder) as iterator:
+                entries = list(iterator)
+        except OSError:
+            continue   # açılamayan klasör atlanır (os.walk gibi)
+        subfolders = []
+        for entry in entries:
+            link = entry_is_link(entry)
+            try:
+                is_dir = entry.is_dir()
+            except OSError:
+                is_dir = False
+            if is_dir:
+                if not link:
+                    subfolders.append(entry.path)
+                continue
+            if entry.name.endswith(TEMP_SUFFIX):
                 continue   # yarım kalmış geçici dosya: yedekleme
+            if link:
+                if root is None:
+                    root = real_path(source)
+                target = real_path(entry.path)
+                if target != root and not target.startswith(root + os.sep):
+                    continue
             # Önekli yolu loglarda ve hesaplarda normal haliyle kullan
-            paths.append(unlp(os.path.join(folder, name)))
+            paths.append(unlp(entry.path))
+        folders.extend(reversed(subfolders))
     return paths
 
 
@@ -2076,11 +2192,14 @@ def handle_restores():
 
 def check_source_path(path):
     """İş formundaki kaynak klasör bu makinede kullanılabilir mi: "ok", "missing" (yok), "not_folder" (klasör değil),
-    "no_access" (servis okuyamıyor) ya da "not_absolute" (tam yol değil). Windows'ta servis SYSTEM hesabıyla çalışır:
+    "no_access" (servis okuyamıyor), "not_absolute" (tam yol değil) ya da "system" (sistem klasörü).
+    Windows'ta servis SYSTEM hesabıyla çalışır:
     kullanıcının bağladığı ağ sürücüleri (Z: gibi) ona görünmez, onlar için \\\\sunucu\\paylasim yazılmalı."""
     path = path.strip()
     if not os.path.isabs(path):
         return "not_absolute"
+    if in_system_folder(path):
+        return "system"
     if not os.path.exists(lp(path)):
         return "missing"
     if not os.path.isdir(lp(path)):
@@ -2437,21 +2556,34 @@ def remove_with_code(code):
     return {"ok": True}
 
 
+PIPE_ACCESS = 0x0012018B   # kullanıcılara: okuma + yazma (FILE_WRITE_DATA) + ayar (FILE_WRITE_ATTRIBUTES); yeni kopya açma yok
+FIRST_PIPE_INSTANCE = 0x00080000   # FILE_FLAG_FIRST_PIPE_INSTANCE: bu adla başka program önce pipe açtıysa açılmaz
+REJECT_REMOTE_CLIENTS = 0x00000008   # PIPE_REJECT_REMOTE_CLIENTS: ağdan (SMB) bağlanılamaz
+
+
 def pipe_server():
-    """Ayrı thread: tepsi programının isteklerini dinler. Bilgisayara giriş yapmış her kullanıcı bağlanabilir."""
+    """Ayrı thread: tepsi programının isteklerini dinler. Sadece bu bilgisayarda oturum açmış kullanıcılar
+    bağlanabilir: ağdan bağlantı kabul edilmez. Kullanıcılar pipe'ın yeni bir kopyasını açamaz (yoksa biri araya girip
+    tepsinin gönderdiği kaldırma kodunu alabilirdi); servis her an bir kopyayı açık tutar ki ad hep onda kalsın."""
     import win32file
     import win32pipe
     import win32security
     security = win32security.SECURITY_ATTRIBUTES()
-    # SY: SYSTEM, BA: yöneticiler (tam yetki); AU: giriş yapmış kullanıcılar (okuma + yazma)
+    # NU (ağdan giriş): yasak. SY: SYSTEM, BA: yöneticiler (tam yetki); IU: bu bilgisayarda oturum açmış kullanıcılar
     security.SECURITY_DESCRIPTOR = win32security.ConvertStringSecurityDescriptorToSecurityDescriptor(
-        "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)", win32security.SDDL_REVISION_1)
+        "D:P(D;;GA;;;NU)(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x%08x;;;IU)" % PIPE_ACCESS, win32security.SDDL_REVISION_1)
+
+    def create(first):
+        return win32pipe.CreateNamedPipe(
+            PIPE_NAME, win32pipe.PIPE_ACCESS_DUPLEX | (FIRST_PIPE_INSTANCE if first else 0),
+            win32pipe.PIPE_TYPE_MESSAGE | win32pipe.PIPE_READMODE_MESSAGE | win32pipe.PIPE_WAIT | REJECT_REMOTE_CLIENTS,
+            win32pipe.PIPE_UNLIMITED_INSTANCES, 65536, 65536, 0, security)
+
+    pipe = None
     while not stopping.is_set():
         try:
-            pipe = win32pipe.CreateNamedPipe(
-                PIPE_NAME, win32pipe.PIPE_ACCESS_DUPLEX,
-                win32pipe.PIPE_TYPE_MESSAGE | win32pipe.PIPE_READMODE_MESSAGE | win32pipe.PIPE_WAIT,
-                win32pipe.PIPE_UNLIMITED_INSTANCES, 65536, 65536, 0, security)
+            if pipe is None:
+                pipe = create(True)
         except Exception:
             log.exception("log.pipe_failed")
             time.sleep(5)
@@ -2465,12 +2597,16 @@ def pipe_server():
             win32file.FlushFileBuffers(pipe)
         except Exception:
             pass   # tepsi bağlantıyı yarıda kesti: bir sonrakini bekle
-        finally:
-            try:
-                win32pipe.DisconnectNamedPipe(pipe)
-            except Exception:
-                pass
-            win32file.CloseHandle(pipe)
+        try:
+            following = create(False)   # eskisi kapanmadan yenisi: ad bir an bile boşta kalmasın
+        except Exception:
+            following = None
+        try:
+            win32pipe.DisconnectNamedPipe(pipe)
+        except Exception:
+            pass
+        win32file.CloseHandle(pipe)
+        pipe = following
 
 
 # ---------------- Beklenmedik kapanma ----------------

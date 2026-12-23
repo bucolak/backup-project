@@ -9,6 +9,13 @@ WorkingDirectory=/opt/backup-project/api
 ExecStart=/opt/backup-project/venv/bin/uvicorn api:app --host 127.0.0.1 --port 8001 --proxy-headers --forwarded-allow-ips 127.0.0.1
 Restart=on-failure
 RestartSec=10
+# Güvenlik: API'nin yazdığı dosyalar (geri yükleme dosyaları, veritabanı) sadece backupapp'in; /tmp'si kendine özel;
+# sistem klasörlerine ve /home'a yazamaz; yetki yükseltemez
+UMask=0077
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=yes
+NoNewPrivileges=yes
 
 [Install]
 WantedBy=multi-user.target

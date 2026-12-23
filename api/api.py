@@ -151,7 +151,16 @@ async def panel_no_cache(request: Request, call_next):
     response = await call_next(request)
     if request.url.path == "/" or request.url.path.startswith("/assets/"):
         response.headers["Cache-Control"] = "no-cache"
+    # Tarayıcıya kurallar: sayfa sadece bu sunucudan gelen betiği çalıştırır (araya sokulan bir <script> ya da
+    # onclick="..." çalışmaz), sadece bu sunucuya istek atar, başka sitenin içinde gösterilmez
+    response.headers["Content-Security-Policy"] = CSP
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
     return response
+
+
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+       "font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; "
+       "frame-ancestors 'none'")
 
 
 @app.get("/panel-version")
@@ -297,8 +306,30 @@ def start_session(db, response, account_id):
     # Yeni oturum: anahtar tarayıcıya çerezle, hash'i veritabanına
     token = secrets.token_urlsafe(32)
     now = utc_text(now_utc())
-    db.add(LoginSession(token_hash=token_hash(token), account_id=account_id, created_at=now, last_seen=now))
+    db.add(LoginSession(token_hash=token_hash(token), account_id=account_id, created_at=now, last_seen=now,
+                        confirmed_at=now))
     response.set_cookie("session", token, **COOKIE)
+
+
+# Şifre onayı: kritik işlemlerden önce (iş eklemek; işin kaynağını, hedefini ya da işlemini değiştirmek; yedekleri
+# silmek; makine eklemek, kaldırmak) şifre son 10 dakikada girilmemişse 403 confirm_required. Panel şifreyi sorar
+# (POST /account/confirm) ve isteği tekrarlar. Böylece açık unutulan bir tarayıcıdan ya da çalınan bir oturumla
+# makinelerdeki dosyalar başka yere yedeklenemez, Taşı ile silinemez.
+CONFIRM_WINDOW = timedelta(minutes=10)
+
+
+def check_confirmed(session):
+    with Session() as db:
+        row = db.get(LoginSession, token_hash(session or ""))
+    if row is None or not row.confirmed_at or datetime.fromisoformat(row.confirmed_at) < now_utc() - CONFIRM_WINDOW:
+        raise HTTPException(403, "confirm_required")
+
+
+def require_confirmed(session: Optional[str] = Cookie(None)):
+    # require_login + şifre son 10 dakikada onaylanmış olmalı
+    account_id = require_login(session)
+    check_confirmed(session)
+    return account_id
 
 
 def device_text(user_agent, lang=None):
@@ -802,7 +833,7 @@ def enroll_machine(request: Request, body: dict = Body()):
 
 
 @app.post("/enroll-codes", status_code=201)
-def create_enroll_code(body: dict = Body(), account_id: int = Depends(require_login)):
+def create_enroll_code(body: dict = Body(), account_id: int = Depends(require_confirmed)):
     # Panel: Body {"name"} (isteğe bağlı) -> yeni kurulum kodu
     name = body.get("name")
     name = name.strip() if isinstance(name, str) and name.strip() else None
@@ -920,7 +951,7 @@ REMOVAL_CODE_LIFETIME = timedelta(hours=24)
 
 
 @app.post("/machines/{machine_id}/removal-code", status_code=201)
-def create_removal_code(machine_id: str, account_id: int = Depends(require_login)):
+def create_removal_code(machine_id: str, account_id: int = Depends(require_confirmed)):
     # Panel ("Removal code"): makinenin yeni kaldırma kodu; varsa eskisi silinir
     with Session() as db, db.begin():
         own_machine(db, machine_id, account_id)
@@ -984,7 +1015,7 @@ def use_removal_code(request: Request, body: dict = Body()):
 
 
 @app.delete("/machines/{machine_id}")
-def remove_machine(machine_id: str, account_id: int = Depends(require_login)):
+def remove_machine(machine_id: str, account_id: int = Depends(require_confirmed)):
     # Panel (çöp kutusu): makine "kaldırılıyor" olur; servis kendini kaldırınca hesaptan çıkar
     with Session() as db, db.begin():
         name = own_machine(db, machine_id, account_id)
@@ -1206,12 +1237,17 @@ def get_cloud_token(kind: str, machine_id: str = Depends(require_machine)):
     # (iptal edilmiş ...), yeniden eklenmeli; 502 cloud_unreachable: buluta ulaşılamadı
     if kind not in cloud.cloud_kinds():
         raise HTTPException(404, "cloud_account_missing")
+    # Bulut erişimi sadece bu türden (pCloud, Drive ...) işi olan, kaldırılmakta olmayan makineye verilir: ele geçirilen
+    # bir makine, işi olmayan bir bulut hesabının erişimini alamasın. Her veriliş API'nin loguna yazılır.
     with Session() as db:
         machine = db.get(Machine, machine_id)
+        has_job = db.scalar(select(Job.id).where(Job.machine_id == machine_id, Job.target_type == kind).limit(1))
         row = db.scalar(select(CloudAccount).where(CloudAccount.account_id == machine.account_id,
-                                                   CloudAccount.kind == kind)) if machine.account_id else None
+                                                   CloudAccount.kind == kind)) \
+            if machine.account_id and has_job is not None and not machine.removal_requested_at else None
     if row is None:
         raise HTTPException(404, "cloud_account_missing")
+    log.info("Cloud access (%s) given to machine %s (account %s)", kind, machine_id, machine.account_id)
     try:
         return cloud.machine_token(row)
     except cloud.CloudError as error:
@@ -1304,10 +1340,41 @@ def inside(child, parent):
     return c.startswith(q + sep)
 
 
+# Sistem klasörleri: servis root / SYSTEM olarak çalışır; işletim sisteminin ve programların klasörleri (ve bunları içine
+# alan C:\, /, /var gibi klasörler) kaynak ya da yerel hedef olamaz: panel hesabı ele geçirilse bile bunlar başka
+# yere yedeklenemesin, Taşı ile silinemesin. Servis de aynı kontrolü (makinenin gerçek klasörleriyle) yapar.
+SYSTEM_FOLDERS_WINDOWS = ("windows", "program files", "program files (x86)", "programdata")
+SYSTEM_FOLDERS_LINUX = ("/etc", "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/boot", "/proc", "/sys",
+                        "/dev", "/run", "/var/lib", "/var/run", "/var/spool", "/root", "/snap", "/opt/superbackup")
+
+
+def system_path(path):
+    # Yol bir sistem klasörü mü, içinde mi, ya da bir sistem klasörünü içine alıyor mu?
+    path = (path or "").strip()
+    match = re.match(r"^([A-Za-z]):[\\/]*(.*)$", path)
+    if match:
+        parts = [p for p in re.split(r"[\\/]+", match.group(2).lower()) if p not in ("", ".")]
+        if ".." in parts:
+            return True   # yolu kısaltan ".." ile sistem klasörüne çıkılmasın
+        # C:\ (sistem diski) bütünüyle; herhangi bir diskteki Windows, Program Files, ProgramData
+        return (not parts and match.group(1).upper() == "C") or bool(parts and parts[0] in SYSTEM_FOLDERS_WINDOWS)
+    if path.startswith("/"):
+        parts = [p for p in path.split("/") if p not in ("", ".")]
+        if ".." in parts:
+            return True
+        p = "/" + "/".join(parts)
+        return any(p == f or p.startswith(f + "/") or f.startswith(p.rstrip("/") + "/") for f in SYSTEM_FOLDERS_LINUX)
+    return False
+
+
 def check_job_body(db, job, account_id, job_id=None):
     # Panelden gelen iş: önce alanları (check_job_fields), sonra makinesi bu hesabın olmalı, aynı makinede aynı kaynak
     # ve hedefle başka iş olmamalı (servis işleri kaynak + hedefle tanır; ikisi birbirine karışır). job_id: düzenlenen iş
     check_job_fields(job)
+    if system_path(job.get("source")):
+        raise HTTPException(400, "job_source_system")
+    if TARGET_TYPES.get(job["target_type"], {}).get("local_path") and system_path(job.get("target")):
+        raise HTTPException(400, "job_target_system")
     if db.scalar(select(Machine.id).where(Machine.id == job.get("machine_id"), Machine.account_id == account_id)) is None:
         raise HTTPException(400, "job_machine_not_in_account")
     # 7z'yi servisin yeni sürümü yapar: eski servis 7z'li işi tanımaz, hiç çalıştırmaz. Servis yapabildiklerini
@@ -1414,7 +1481,7 @@ def write_job_channels(db, job_id, body):
 
 
 @app.post("/jobs", status_code=201)
-def add_job(body: dict = Body(), account_id: int = Depends(require_login)):
+def add_job(body: dict = Body(), account_id: int = Depends(require_confirmed)):
     # Panel: yeni iş -> {"id"}
     check_channel_ids(account_id, body.get("channel_ids") or [])
     with Session() as db, db.begin():
@@ -1428,11 +1495,17 @@ def add_job(body: dict = Body(), account_id: int = Depends(require_login)):
 
 
 @app.put("/jobs/{job_id}")
-def update_job(job_id: int, body: dict = Body(), account_id: int = Depends(require_login)):
+def update_job(job_id: int, body: dict = Body(), account_id: int = Depends(require_login),
+               session: Optional[str] = Cookie(None)):
     # Panel: işi düzenle. Numarası değişmez: açık sorunları, geçmişi ve kanalları işle birlikte kalır.
+    # Makine, kaynak, hedef ya da işlem (Kopyala / Taşı) değişiyorsa şifre onayı gerekir; zamanlama gibi ayarlar için değil.
     check_channel_ids(account_id, body.get("channel_ids") or [])
     with Session() as db, db.begin():
         job = own_job(db, job_id, account_id)
+        if (body.get("machine_id") != job.machine_id or not same_path(body.get("source"), job.source)
+                or body.get("target_type") != job.target_type or not same_path(body.get("target"), job.target)
+                or body.get("mode", "copy") != (job.mode or "copy")):
+            check_confirmed(session)
         check_job_body(db, body, account_id, job_id)
         old_machine, old_source, old_target = job.machine_id, job.source, (job.target_type, job.target)
         fill_job(job, body)
@@ -1449,10 +1522,14 @@ def update_job(job_id: int, body: dict = Body(), account_id: int = Depends(requi
 
 
 @app.delete("/jobs/{job_id}")
-def delete_job(job_id: int, backups: str = "keep", account_id: int = Depends(require_login)):
+def delete_job(job_id: int, backups: str = "keep", account_id: int = Depends(require_login),
+               session: Optional[str] = Cookie(None)):
     # Panel: işi sil. Kanal bağları, sağlık kaydı ve geçmişi CASCADE ile silinir; açık sorunları burada.
     # backups=keep: yedekler hedefte kalır, Geri yükle'de "(silinmiş iş)" olarak görünür.
     # backups=delete: yedekler de silinir (servis hedefteki tarih klasörlerini siler; makine kapalıysa açılınca).
+    # Yedekleri silmek şifre onayı ister.
+    if backups == "delete":
+        check_confirmed(session)
     with Session() as db, db.begin():
         job = own_job(db, job_id, account_id)
         archive = archive_catalog(db, account_id, job_id, job.machine_id, job.source, job.target_type, job.target,
@@ -1947,7 +2024,7 @@ def search_archive(archive_id: int, q: str = "", account_id: int = Depends(requi
 
 
 @app.post("/archives/{archive_id}/delete")
-def delete_archive(archive_id: int, account_id: int = Depends(require_login)):
+def delete_archive(archive_id: int, account_id: int = Depends(require_confirmed)):
     # Panel (Geri yükle): eski yedekleri hedeften sil. Servis siler (makine kapalıysa açılınca), sonra arşiv kalkar.
     with Session() as db, db.begin():
         return {"id": request_archive_delete(db, own_archive(db, archive_id, account_id))}
@@ -2396,7 +2473,7 @@ def own_request(request_id, machine_id):
 PATH_CHECK_TTL = 120             # kontrol kaç saniye saklanır (iş kaydedilirken son sonuca bakılır)
 PATH_CHECK_WAIT = 20             # servis bu kadar saniyede cevap vermezse "kontrol edilemedi"
 PATH_CHECK_ONLINE = 60           # makinenin son durumu bu kadar saniyeden eskiyse çevrimdışı sayılır
-PATH_RESULTS = ("ok", "missing", "not_folder", "no_access", "not_absolute")
+PATH_RESULTS = ("ok", "missing", "not_folder", "no_access", "not_absolute", "system")
 path_checks = {}                 # numara -> {"machine_id", "account_id", "path", "created", "result"}
 path_lock = threading.Lock()
 
@@ -3313,28 +3390,48 @@ def set_language(body: dict = Body(), account_id: int = Depends(require_login)):
     return {"language": code}
 
 
+@app.post("/account/confirm")
+def confirm_password(body: dict = Body(), session: Optional[str] = Cookie(None)):
+    # Panel: Body {"password"}. Doğruysa bu oturum 10 dakika kritik işlemleri yapabilir. Yanlış denemeler şifre
+    # değiştirmedeki gibi sayılır (10 dakikada 5 yanlış -> 10 dakika engel).
+    account_id = require_login(session)
+    check_current_password(account_id, body.get("password"), "wrong_password")
+    with Session() as db, db.begin():
+        db.get(LoginSession, token_hash(session)).confirmed_at = utc_text(now_utc())
+    return {"confirmed": True}
+
+
+def check_current_password(account_id, password, wrong_code):
+    # Hesabın şifresi bu mu? Yanlışsa sayılır: 10 dakikada 5 yanlış -> 10 dakika 429
+    now = datetime.now()
+    if PASSWORD_BLOCKED.get(account_id, now) > now:
+        raise blocked(PASSWORD_BLOCKED[account_id], now)
+    if not isinstance(password, str):
+        raise HTTPException(400, "password_not_text")
+    with Session() as db:
+        account = db.get(Account, account_id)
+    if not hmac.compare_digest(password_hash(password, account.salt, account.iterations), account.hash):
+        fails = [t for t in PASSWORD_FAILS.get(account_id, []) if now - t < LOGIN_FAIL_WINDOW] + [now]
+        if len(fails) >= LOGIN_MAX_FAILS:
+            PASSWORD_BLOCKED[account_id] = now + LOGIN_BLOCK
+            PASSWORD_FAILS[account_id] = []
+            raise blocked(PASSWORD_BLOCKED[account_id], now)
+        PASSWORD_FAILS[account_id] = fails
+        raise wrong(wrong_code, LOGIN_MAX_FAILS - len(fails))
+    PASSWORD_FAILS.pop(account_id, None)   # doğru şifre: sayaç sıfırlanır
+
+
 @app.put("/account/password")
 def change_password(body: dict = Body(), session: Optional[str] = Cookie(None)):
     # Panel: Body {"current", "new"}. Mevcut şifre doğru olmalı; yeni şifre en az 8 karakter.
     # Başarılı olursa bu hesabın diğer açık oturumları kapatılır (bu oturum açık kalır).
     account_id = require_login(session)
-    now = datetime.now()
-    if PASSWORD_BLOCKED.get(account_id, now) > now:
-        raise blocked(PASSWORD_BLOCKED[account_id], now)
     current, new = body.get("current"), body.get("new")
     if not isinstance(current, str) or not isinstance(new, str):
         raise HTTPException(400, "password_not_text")
+    check_current_password(account_id, current, "wrong_current_password")
     with Session() as db, db.begin():
         account = db.get(Account, account_id)
-        if not hmac.compare_digest(password_hash(current, account.salt, account.iterations), account.hash):
-            fails = [t for t in PASSWORD_FAILS.get(account_id, []) if now - t < LOGIN_FAIL_WINDOW] + [now]
-            if len(fails) >= LOGIN_MAX_FAILS:
-                PASSWORD_BLOCKED[account_id] = now + LOGIN_BLOCK
-                PASSWORD_FAILS[account_id] = []
-                raise blocked(PASSWORD_BLOCKED[account_id], now)
-            PASSWORD_FAILS[account_id] = fails
-            raise wrong("wrong_current_password", LOGIN_MAX_FAILS - len(fails))
-        PASSWORD_FAILS.pop(account_id, None)   # mevcut şifre doğru: sayaç sıfırlanır
         if len(new) < PASSWORD_MIN_LENGTH:
             raise HTTPException(400, "new_password_too_short")
         for name, value in new_password_fields(new).items():
