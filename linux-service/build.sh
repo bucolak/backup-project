@@ -34,7 +34,10 @@ docker run --rm -v "$ROOT/linux-service:/src:ro" -v "$WORK:/out" "$IMAGE" bash -
     # Hedef türlerinin listesi (derlenmiş servis klasöre bakamaz): klasörlere bakılıp targets/__init__.py yazılır
     python make_target_list.py
     # --low-memory --jobs=1: dosyalar tek tek derlenir (sunucunun belleği az; aynı anda derlenince yetmiyor)
+    # pyasn1_modules: Google kütüphanesinin sadece "rsa" paketiyle imza atarken kullandığı çok büyük bir modül; servis
+    # kullanmıyor (Drive için cryptography kullanılıyor), derlemesi tek başına çok RAM istiyor: programa alınmaz
     python -m nuitka --standalone --assume-yes-for-downloads --low-memory --jobs=1 \
+        --nofollow-import-to=pyasn1_modules \
         --output-dir=/tmp/nuitka --output-filename=superbackup-service \
         --include-package=targets \
         service.py
