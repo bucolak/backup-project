@@ -4,3 +4,4 @@ requests
 sqlalchemy   # veritabanı (models.py)
 alembic      # veritabanı migration'ları (migrations/)
 cryptography   # make_cert.py ve bulut token'larının şifrelenmesi (cloud.py)
+segno   # iki adımlı girişin QR kodu (Ayarlar > Hesap)

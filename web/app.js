@@ -299,6 +299,7 @@ function loadStatus() {
     .then((data) => {
       statuses = {};
       data.forEach((row) => { statuses[row.machine_id] = row; });
+      if (!form.hidden) updateEncryptField();   // makinenin servisi şifreleme yapabiliyor mu (form açıkken değişebilir)
       render();
       if (!$("pane-machines").hidden && !$("settings-view").hidden) renderMachines();
       if (!$("overview-view").hidden) renderOverview();
@@ -1474,10 +1475,29 @@ function renderRestoreRuns() {
       ${r.incomplete   // yarım kalan yedek: kopyalanabilenler burada, kalanlar önceki yedeklerden
         ? `<span class="small rrun-incomplete">${esc(t("restore.incomplete", { done: r.incomplete.done, total: r.incomplete.total }))}</span>`
         : `<span class="muted small">${esc(t("restore.files", { n: r.files }))}</span>`}
-    </button>`).join("")
+    </button>`).join("") + encryptedRunNote(dayRuns)
     : `<p class="hint msg">${esc(t("restore.no_runs_day"))}</p>`;
 }
+// Seçili yedek şifreliyse: not + "Şifreyi göster" (7-Zip ile elle açmak için; panelden indirmek için gerekmez)
+function encryptedRunNote(dayRuns) {
+  const run = dayRuns.find((r) => r.id === R.run);
+  if (!run || !run.encrypted) return "";
+  return `<p class="hint rrun-key">${esc(t("restore.encrypted_note"))}
+    <button class="link-btn" type="button" id="r-show-key">${esc(t("restore.show_password"))}</button></p>`;
+}
+function showRunPassword() {
+  const run = R.runs.find((r) => r.id === R.run);
+  if (!run) return;
+  const body = R.job.archive ? { archive_id: R.job.archive, folder: run.folder } : { job_id: R.job.id, folder: run.folder };
+  fetch(API_URL + "/restore/password", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
+    .then((response) => response.json().then((data) => {
+      if (!response.ok) return;   // şifre onayından vazgeçildi ya da bulunamadı
+      askConfirm({ title: t("restore.password_title", { folder: run.folder }), text: t("restore.password_text"),
+        ok: t("common.close"), code: data.passwords.join("\n") });
+    })).catch(() => {});
+}
 $("r-runs").addEventListener("click", (e) => {
+  if (e.target.closest("#r-show-key")) { showRunPassword(); return; }
   const button = e.target.closest(".rrun");
   if (!button || (Number(button.dataset.run) === R.run && restoreView() !== "all")) return;
   leaveAllBackups();
@@ -2142,6 +2162,8 @@ function validate(job) {
       return t("form.error_recycle_unsupported");
     }
   }
+  if (job.encrypt && job.compression === "zip") return t("form.error_encrypt_zip");
+  if (job.encrypt && !encryptSupported(job.machine_id)) return t("form.error_encrypt_unsupported");
   // 7z'yi servisin yeni sürümü yapar: eski servis 7z'li işi çalıştıramaz (API de bakar)
   if (job.compression === "7z" && !((statuses[job.machine_id] || {}).status?.compressions || []).includes("7z")) {
     return t("form.error_7z_unsupported");
@@ -2183,6 +2205,7 @@ function readForm() {
     schedule,
     mode: getSeg("mode"),
     compression: getSeg("compression"),
+    encrypt: getSeg("encrypt") === "on",
     backup_type: getSeg("backup-type"),
     keep: getSeg("keep") === "last" ? Number($("keep-count").value) : null,   // null: hepsi
     // Geri dönüşüm klasörü: kutu görünüyor ve açıksa boş yer sınırı (GB), değilse null (kapalı)
@@ -2289,7 +2312,8 @@ function render() {
       ${items.map(({ j, i }) => {
         const s = statuses[j.machine_id] && statuses[j.machine_id].status.jobs.find((x) => x.id === j.id);
         const packed = { zip: "compression.zip_short", "7z": "compression.7z_short" }[j.compression || "none"];
-        const extra = [t("mode." + (j.mode || "copy")), packed ? t(packed) : ""].filter(Boolean).join(" · ");
+        const extra = [t("mode." + (j.mode || "copy")), packed ? t(packed) : "", j.encrypt ? t("jobs.encrypted") : ""]
+          .filter(Boolean).join(" · ");
         return `
       <div class="job${j.id === highlightJob && Date.now() < highlightUntil ? " hl" : ""}" data-job-id="${j.id}">
         <div class="route">
@@ -2324,7 +2348,11 @@ const STALL_SECONDS = 120;   // bu kadar süre hiç ilerleme olmazsa kartta uyar
 function stageText(a, j) {
   switch (a.status) {
     case "queued": return t("status.stage.queued");
-    case "zipping": return t("status.stage.zipping", { kind: a.compression === "7z" ? "7z" : "zip" });
+    case "zipping":
+      // Şifreli işte: "Sıkıştırılıp şifreleniyor" ya da (sıkıştırılmayan dosyada) "Şifreleniyor"
+      if (a.compression === "7z_encrypt") return t("status.stage.zipping_encrypt");
+      if (a.compression === "encrypt") return t("status.stage.encrypting");
+      return t("status.stage.zipping", { kind: a.compression === "7z" ? "7z" : "zip" });
     case "uploading": return t("status.stage.uploading", { target: typeLabel(j.target_type) });
     case "checking_archive": case "copying": case "verifying": case "recycling": case "deleting":
       return t("status.stage." + a.status);
@@ -2395,6 +2423,7 @@ function fillForm(job) {
   $("target").value = job.target;
   setSeg("mode", job.mode || "copy");
   setSeg("compression", job.compression || "none");
+  setSeg("encrypt", job.encrypt ? "on" : "off");
   setSeg("backup-type", job.backup_type || "full");
   setSeg("keep", job.keep ? "last" : "all");
   if (job.keep) $("keep-count").value = job.keep;
@@ -2404,6 +2433,7 @@ function fillForm(job) {
   updateKeepField();
   updateTargetField();
   updateRecycleBox();
+  updateEncryptField();
   $("type").value = job.schedule.type;
   if (job.schedule.time) $("time").value = job.schedule.time;
   if (job.schedule.minutes) $("minutes").value = job.schedule.minutes;
@@ -2439,7 +2469,28 @@ function updateKeepField() {
   form.querySelector(".keep-row").hidden = move;
   $("keep-move").hidden = !move;
 }
+// ---- Şifreleme ----
+// Açıkken yedekler şifreli 7z olur: Zip seçilemez (Zip'in şifresi zayıf; 7z AES-256). Sıkıştırma "None" ise dosyalar
+// sıkıştırılmadan sadece şifrelenir. Eski servisli makinede açılamaz. Yeni işte varsayılan açık.
+function encryptSupported(machineId) {
+  return !machineId || ((statuses[machineId] || {}).status?.features || []).includes("encrypt");
+}
+function updateEncryptField() {
+  const supported = encryptSupported($("machine").value);
+  const onInput = form.querySelector('input[name="encrypt"][value="on"]');
+  onInput.disabled = !supported;
+  if (!supported && onInput.checked) setSeg("encrypt", "off");
+  const on = getSeg("encrypt") === "on";
+  const zip = form.querySelector('input[name="compression"][value="zip"]');
+  zip.disabled = on;
+  if (on && zip.checked) setSeg("compression", "7z");
+  $("encrypt-note").textContent = !supported ? t("form.encrypt_unsupported")
+    : on ? t(getSeg("compression") === "none" ? "form.encrypt_note_plain" : "form.encrypt_note") : t("form.encrypt_off_note");
+  $("encrypt-note").classList.toggle("warn-note", supported && !on);
+}
+
 form.addEventListener("change", (e) => {
+  if (["encrypt", "compression"].includes(e.target.name)) updateEncryptField();
   if (e.target.name === "mode" || e.target.name === "keep") updateKeepField();
   if (["mode", "recycle"].includes(e.target.name) || e.target.id === "target-type") updateRecycleBox();
 });
@@ -2472,6 +2523,7 @@ function openForm(open, index = null) {
   form.reset();
   updateKeepField();
   updateRecycleBox();
+  updateEncryptField();
   if (open) Promise.allSettled([loadMachines(), refreshTargetTypes()]).then(rebaseForm);   // yeni kaydolan makineler, güncel hedef türleri
   renderJobChannels();
   updateScheduleFields();
@@ -2525,6 +2577,7 @@ $("target-type").addEventListener("change", updateTargetField);
 $("machine").addEventListener("change", updateTargetField);   // bulut türlerinde örnek yolda makinenin adı var
 $("machine").addEventListener("change", updateMachineNote);
 $("machine").addEventListener("change", updateMoveOption);
+$("machine").addEventListener("change", updateEncryptField);   // eski servisli makinede şifreleme yok
 $("machine").addEventListener("change", startSourceCheck);   // kaynak klasör bu makinede var mı
 $("source").addEventListener("input", updateMoveOption);
 
@@ -2805,7 +2858,8 @@ function resend(buttonId, infoId, errorId) {
   }).catch((error) => unreachable(errorId, error));
 }
 
-// E-posta kodu ekranı. mode: "verify" (e-posta doğrulama) ya da "login" (tanınmayan tarayıcı)
+// Kod ekranı. mode: "verify" (e-posta doğrulama), "login" (tanınmayan tarayıcı, e-posta kodu) ya da "totp" (iki adımlı
+// giriş açık: doğrulama uygulamasının kodu ya da bir kurtarma kodu)
 // afterSignup: kayıttan geliyorsa doğrulanınca Ayarlar > Makineler açılır
 let codeMode = "login";
 let codeAfterSignup = false;
@@ -2819,10 +2873,14 @@ function showCode(mode, email, afterSignup) {
   $("code-title").textContent = t("code." + mode + "_title");
   $("code-desc").textContent = t("code." + mode + "_desc", { email });
   $("code-submit").textContent = t("code." + mode + "_submit");
-  $("code-remember-row").hidden = mode !== "login";
+  $("code-remember-row").hidden = mode !== "login" && mode !== "totp";
   setCodeLocked("code-view", false);
   $("code-change").hidden = mode !== "verify" || !afterSignup;   // adres sadece kayıttan hemen sonra değiştirilebilir
-  startResendCountdown("code-resend");
+  // Uygulama kodu (iki adımlı giriş): e-posta gitmez, "tekrar gönder" yok; kurtarma kodu (XXXX-XXXX) da yazılabilir
+  $("code-input").maxLength = mode === "totp" ? 12 : 7;
+  $("code-input").inputMode = mode === "totp" ? "text" : "numeric";
+  document.querySelector("#code-view .code-links").hidden = mode === "totp";
+  if (mode !== "totp") startResendCountdown("code-resend");
 }
 
 $("code-view").addEventListener("submit", (e) => {
@@ -2945,11 +3003,84 @@ function loadAccount() {
     $("account-created").textContent = account.created_at ? dateText(account.created_at) : "—";
     $("account-verified").hidden = !account.email_verified;
     $("account-sessions").textContent = t("settings.sessions_count", { sessions: account.sessions, devices: account.trusted_devices });
+    renderTotp(account);
     // Dil seçici: API'deki dil dosyaları, her biri kendi dilindeki adıyla
     $("account-language").innerHTML = LANGUAGES.map((l) => `<option value="${esc(l.code)}">${esc(l.name)}</option>`).join("");
     $("account-language").value = account.language;
   }).catch(() => {});
 }
+
+// ---- İki adımlı giriş (doğrulama uygulaması) ----
+// Açıkken tanınmayan tarayıcıdan girişte e-posta kodu yerine telefondaki uygulamanın kodu sorulur.
+// Kurmak, kapatmak ve yeni kurtarma kodu almak şifre onayı ister (fetch sarmalayıcısı şifreyi sorar).
+function renderTotp(account) {
+  $("totp-on").hidden = !account.totp;
+  $("totp-start").hidden = account.totp;
+  $("totp-new-codes").hidden = $("totp-off").hidden = !account.totp;
+  $("totp-left").hidden = !account.totp;
+  if (account.totp) $("totp-left").textContent = t("settings.totp_codes_left", { n: account.recovery_left });
+}
+function totpFail(text) { $("totp-error").textContent = text; $("totp-error").hidden = false; }
+function showRecoveryCodes(codes) {
+  $("totp-setup").hidden = true;
+  $("totp-codes-list").textContent = codes.join("\n");
+  $("totp-codes").hidden = false;
+}
+$("totp-start").addEventListener("click", () => {
+  fetch(API_URL + "/account/totp/setup", { method: "POST" }).then((response) => response.json().then((data) => {
+    if (!response.ok) return;   // şifre onayından vazgeçildi
+    $("totp-qr").hidden = !data.qr;
+    if (data.qr) { $("totp-qr").src = data.qr; $("totp-qr").alt = t("settings.totp_qr_alt"); }
+    $("totp-secret").textContent = data.secret;
+    $("totp-code").value = "";
+    $("totp-error").hidden = true;
+    $("totp-codes").hidden = true;
+    $("totp-setup").hidden = false;
+    $("totp-start").hidden = true;
+    $("totp-code").focus();
+  })).catch(() => {});
+});
+$("totp-cancel").addEventListener("click", () => { $("totp-setup").hidden = true; $("totp-start").hidden = false; });
+$("totp-code").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); $("totp-enable").click(); } });
+$("totp-enable").addEventListener("click", () => {
+  const code = $("totp-code").value.trim();
+  if (!code) return totpFail(t("settings.totp_wrong"));
+  fetch(API_URL + "/account/totp/enable", { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ code }) })
+    .then((response) => response.json().then((data) => {
+      if (!response.ok) {
+        if (response.status === 403) return;
+        $("totp-code").value = "";
+        $("totp-code").focus();
+        return totpFail(t(data.detail === "totp_not_started" ? "settings.totp_expired" : "settings.totp_wrong"));
+      }
+      showRecoveryCodes(data.recovery_codes);
+      loadAccount();
+    })).catch((error) => totpFail(t("login.unreachable", { error: error.message })));
+});
+$("totp-codes-copy").addEventListener("click", () => {
+  navigator.clipboard.writeText($("totp-codes-list").textContent).then(() => {
+    $("totp-codes-copy").textContent = t("common.copied");
+    setTimeout(() => { $("totp-codes-copy").textContent = t("common.copy"); }, 1500);
+  }).catch(() => {});
+});
+$("totp-codes-done").addEventListener("click", () => { $("totp-codes").hidden = true; $("totp-codes-list").textContent = ""; });
+// Kapatmak ve yeni kurtarma kodu: uygulamanın kodu sorulur (kapatırken kurtarma kodu da geçer)
+function askTotpCode(title, text, ok, url, done, note = "") {
+  askConfirm({ title, text: note || text, ok, input: "", danger: false }).then((code) => {
+    if (code === null) return;
+    fetch(API_URL + url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code }) })
+      .then((response) => response.json().then((data) => {
+        if (response.ok) return done(data);
+        if (response.status === 429) return askConfirm({ title, text: t("common.too_many_attempts"), ok: t("common.close"), danger: false });
+        if (response.status !== 403) askTotpCode(title, text, ok, url, done, t("settings.totp_wrong"));
+      })).catch(() => {});
+  });
+}
+$("totp-off").addEventListener("click", () => askTotpCode(t("settings.totp_off") + "?", t("settings.totp_off_text"),
+  t("settings.totp_off"), "/account/totp/disable", () => loadAccount()));
+$("totp-new-codes").addEventListener("click", () => askTotpCode(t("settings.totp_new_codes"), t("settings.totp_new_codes_text"),
+  t("settings.totp_new_codes"), "/account/totp/recovery-codes", (data) => { showRecoveryCodes(data.recovery_codes); loadAccount(); }));
 
 // Dil değişince hesaba kaydedilir ve panel o dille yeniden açılır
 $("account-language").addEventListener("change", () => {
@@ -3000,7 +3131,7 @@ $("login-view").addEventListener("submit", (e) => {
       }
       if (!response.ok) return authError("login-error", response, data);
       if (data.next === "done") enterApp();
-      else showCode(data.next === "verify" ? "verify" : "login", data.email, false);
+      else showCode(data.next === "verify" ? "verify" : data.next === "totp" ? "totp" : "login", data.email, false);
     })
     .catch((error) => unreachable("login-error", error));
 });

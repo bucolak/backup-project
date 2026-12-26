@@ -950,6 +950,8 @@ def needs_zip(job, path):
     """Dosya nasıl sıkıştırılacak: True (zip), "7z" ya da False (olduğu gibi). Dosya zaten o biçimdeyse sıkıştırılmaz.
     Kayıtlarda da bu değer tutulur (zip için True: eski kayıtlarla aynı)."""
     compression = job.get("compression", "none")
+    if job.get("encrypt"):
+        return "7z"   # şifreli işte her dosya şifreli 7z olur (zaten .7z olan dosya da)
     if compression == "zip" and not path.lower().endswith(".zip"):
         return True
     if compression == "7z" and not path.lower().endswith(".7z"):
@@ -1024,16 +1026,26 @@ def sevenzip_number(n):
             return bytes([first]) + (n & ((1 << (8 * extra)) - 1)).to_bytes(extra, "little")
 
 
-def sevenzip_header(name, size, packed, crc, mtime_ns):
-    """Arşivin sonundaki dosya bilgisi (tek dosya). size 0 ise sıkıştırılmış veri yoktur (boş dosya)."""
+def sevenzip_header(name, size, packed, crc, mtime_ns, inner=None, aes=None, compress=True):
+    """Arşivin sonundaki dosya bilgisi (tek dosya). size 0 ise sıkıştırılmış veri yoktur (boş dosya).
+    aes (salt, iv) verilirse şifreli: iki kodlayıcı, önce sıkıştırma (LZMA2; compress False ise Copy) sonra 7zAES;
+    inner: sıkıştırılmış (şifrelenmeden önceki) boyut."""
     n = sevenzip_number
     h = b"\x01"   # Header
     if size:
         h += b"\x04"   # MainStreamsInfo
         h += b"\x06" + n(0) + n(1) + b"\x09" + n(packed) + b"\x00"   # PackInfo: veri 32. bayttan başlar, tek parça
         h += b"\x07\x0b" + n(1) + b"\x00"   # UnpackInfo, Folder: 1 tane, burada yazılı
-        h += n(1) + b"\x21\x21" + n(1) + bytes([SEVENZIP_DICT_PROP])   # 1 kodlayıcı: LZMA2 (id 0x21) + sözlük ayarı
-        h += b"\x0c" + n(size) + b"\x00"   # açılmış boyut
+        if aes is None:
+            h += n(1) + b"\x21\x21" + n(1) + bytes([SEVENZIP_DICT_PROP])   # 1 kodlayıcı: LZMA2 (id 0x21) + sözlük ayarı
+            h += b"\x0c" + n(size) + b"\x00"   # açılmış boyut
+        else:
+            salt, iv = aes
+            props = bytes([SEVENZIP_AES_CYCLES | 0xC0, ((len(salt) - 1) << 4) | (len(iv) - 1)]) + salt + iv
+            h += n(2) + ((b"\x21\x21" + n(1) + bytes([SEVENZIP_DICT_PROP])) if compress else b"\x01\x00")   # LZMA2 ya da Copy
+            h += b"\x24" + SEVENZIP_AES_ID + n(len(props)) + props   # 7zAES (id 06F10701) + salt ve IV
+            h += n(0) + n(1)   # bağ: 1. kodlayıcının girişi <- 2.'nin (AES) çıkışı
+            h += b"\x0c" + n(size) + n(inner) + b"\x00"   # açılmış boyut, şifre çözülmüş (sıkıştırılmış) boyut
         h += b"\x08\x0a\x01" + struct.pack("<I", crc) + b"\x00"   # SubStreamsInfo: dosyanın CRC'si (7-Zip de böyle yazar)
         h += b"\x00"   # MainStreamsInfo sonu
     h += b"\x05" + n(1)   # FilesInfo: 1 dosya
@@ -1049,11 +1061,16 @@ def sevenzip_header(name, size, packed, crc, mtime_ns):
     return h
 
 
-def sevenzip_one(path, archive_path, info, mtime_ns):
-    """Dosyayı tek başına archive_path'e 7z olarak sıkıştırır; kaynağın SHA-256'sını döndürür."""
+def sevenzip_one(path, archive_path, info, mtime_ns, crypt=None, compress=True):
+    """Dosyayı tek başına archive_path'e 7z olarak sıkıştırır; kaynağın SHA-256'sını döndürür.
+    crypt (şifre, numara) verilirse AES-256 ile şifreler (compress False ise sıkıştırmadan, sadece şifreler)."""
     source_hash = hashlib.sha256()
-    compressor = lzma.LZMACompressor(format=lzma.FORMAT_RAW, filters=SEVENZIP_FILTERS)
-    crc = size = packed = 0
+    compressor = lzma.LZMACompressor(format=lzma.FORMAT_RAW, filters=SEVENZIP_FILTERS) if compress else None
+    encryptor = aes = None
+    if crypt:
+        aes = (crypt[1], os.urandom(16))   # salt: şifrenin numarası; IV her dosyada rastgele
+        encryptor = aes_cipher(sevenzip_key(crypt[0], aes[0]), aes[1]).encryptor()
+    crc = size = packed = inner = 0
     with open(lp(path), "rb") as src, open(lp(archive_path), "wb") as dst:
         dst.write(b"\0" * 32)   # başlığın yeri: boyutlar belli olunca yazılır
         while True:
@@ -1071,17 +1088,25 @@ def sevenzip_one(path, archive_path, info, mtime_ns):
                 if stopping.is_set():
                     raise InterruptedError()
                 piece = chunk[start:start + SEVENZIP_SLICE]
-                out = compressor.compress(piece)
+                out = compressor.compress(piece) if compressor else piece
+                inner += len(out)
+                if encryptor:
+                    out = encryptor.update(out)
                 packed += len(out)
                 dst.write(out)
                 info["copied"] += len(piece)   # ilerleme: kaynaktan okunan bayt
         if size:
-            out = compressor.flush()
+            out = compressor.flush() if compressor else b""
+            inner += len(out)
+            if encryptor:
+                # AES 16 baytlık bloklarla çalışır: son blok sıfırla tamamlanır (gerçek boyut başlıkta: inner)
+                out = encryptor.update(out + b"\0" * (-inner % 16)) + encryptor.finalize()
             packed += len(out)
             dst.write(out)
         else:
             packed = 0   # boş dosya: veri yazılmaz
-        header = sevenzip_header(os.path.basename(path), size, packed, crc, mtime_ns)
+            aes = None
+        header = sevenzip_header(os.path.basename(path), size, packed, crc, mtime_ns, inner, aes, compress)
         dst.write(header)
         tail = struct.pack("<QQI", packed, len(header), zlib.crc32(header))
         dst.seek(0)
@@ -1099,8 +1124,9 @@ def sevenzip_inflate(decompressor, data):
         yield decompressor.decompress(b"", max_length=CHUNK_SIZE)
 
 
-def sevenzip_content_hash(archive_path, info=None):
-    """7z'nin içindeki dosyayı açıp okur, SHA-256'sını döndürür (doğrulama için). Bozuksa None."""
+def sevenzip_content_hash(archive_path, info=None, password=None):
+    """7z'nin içindeki dosyayı açıp okur, SHA-256'sını döndürür (doğrulama için). Bozuksa None.
+    Şifreliyse password ile çözülür (arşivdeki numara bu şifreninki olmalı)."""
     sha256 = hashlib.sha256()
     with open(lp(archive_path), "rb") as f:
         start = f.read(32)
@@ -1108,23 +1134,222 @@ def sevenzip_content_hash(archive_path, info=None):
         if start[:8] != SEVENZIP_SIGNATURE or struct.unpack("<I", start[8:12])[0] != zlib.crc32(tail):
             return None
         packed, header_size, header_crc = struct.unpack("<QQI", tail)
+        f.seek(32 + packed)
+        header = f.read(header_size)
+        if zlib.crc32(header) != header_crc:
+            return None
+        f.seek(32)
+        layout = sevenzip_layout(header)
+        coders = [coder_id for coder_id, _ in layout["coders"]]
+        decryptor = None
+        remaining = None   # şifreliyse: şifre çözülmüş verinin gerçek boyutu (sondaki dolgu atılır)
+        if SEVENZIP_AES_ID in coders:
+            if password is None:
+                return None
+            salt, iv = sevenzip_aes_props(layout["coders"][coders.index(SEVENZIP_AES_ID)][1])
+            decryptor = aes_cipher(sevenzip_key(password, salt), iv).decryptor()
+            remaining = layout["unpack"][1]
+        decompressor = None
+        if coders and coders[0] == b"\x21":
+            decompressor = lzma.LZMADecompressor(format=lzma.FORMAT_RAW,
+                                                 filters=[{"id": lzma.FILTER_LZMA2, "dict_size": SEVENZIP_DICT}])
         left = packed
-        decompressor = lzma.LZMADecompressor(format=lzma.FORMAT_RAW,
-                                             filters=[{"id": lzma.FILTER_LZMA2, "dict_size": SEVENZIP_DICT}])
         while left:
             chunk = f.read(min(CHUNK_SIZE, left))
             if not chunk:
                 return None
             left -= len(chunk)
-            for out in sevenzip_inflate(decompressor, chunk):
+            if decryptor:
+                chunk = decryptor.update(chunk)
+                chunk, remaining = chunk[:remaining], remaining - min(remaining, len(chunk))
+            outs = sevenzip_inflate(decompressor, chunk) if decompressor else [chunk]
+            for out in outs:
                 sha256.update(out)
                 if info is not None:
                     info["copied"] += len(out)   # ilerleme: açılan bayt
-        if packed and not decompressor.eof:
-            return None
-        if zlib.crc32(f.read(header_size)) != header_crc:
+        if decompressor and packed and not decompressor.eof:
             return None
     return sha256.hexdigest()
+
+
+# ---- Yedek şifreleme ----
+# İşte "encrypt" açıksa her dosya şifreli bir 7z olur (AES-256, 7-Zip'in kendi biçimi: 7-Zip ile şifreyle açılabilir).
+# Her yedeğin (tarih klasörünün) kendi rastgele şifresi vardır. Servis şifreyi sunucunun açık anahtarıyla (işle birlikte
+# gelir, "backup_key") kilitler: kilitli şifre hem sunucuya gider hem de tarih klasörüne ".bykup-key-<numara>" dosyası
+# olarak konur. Kilidi sadece sunucu açabilir. Servis şifreyi yedek bitene kadar tutar, sonra unutur: makine ele geçse
+# bile eski yedekler açılamaz. Panelden geri yükleme aynen çalışır (sunucu açar).
+# Arşivin "salt" alanında şifrenin numarası durur: sunucu, dosya başka tarih klasörüne taşınmış olsa da (son N yedek)
+# hangi şifreyle açılacağını buradan bilir.
+SEVENZIP_AES_ID = b"\x06\xf1\x07\x01"
+SEVENZIP_AES_CYCLES = 19   # 7-Zip'in varsayılanı (anahtar türetme: 2^19 SHA-256)
+KEY_FILE_PREFIX = ".bykup-key-"   # tarih klasöründeki kilitli şifre dosyası (sunucuya ulaşılamazsa ya da felakette)
+# Zaten sıkıştırılmış dosyalar şifreli 7z'de tekrar sıkıştırılmaz (sadece şifrelenir: çok daha hızlı, boyut aynı)
+STORED_EXTENSIONS = (".7z", ".zip", ".rar", ".gz", ".tgz", ".bz2", ".xz", ".zst", ".jpg", ".jpeg", ".png", ".gif",
+                     ".webp", ".heic", ".mp3", ".mp4", ".m4a", ".m4v", ".mov", ".avi", ".mkv", ".webm", ".aac",
+                     ".ogg", ".flac", ".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".jar", ".apk", ".cab", ".msi")
+KEYS_PATH = os.path.join(os.path.dirname(STATE_PATH), "keys.json")   # süren yedeklerin şifreleri + gönderilecekler
+run_keys = {}        # "<hedef türü>|<hedef>|<tarih klasörü>" -> {"id", "password", "sealed", "folder", ... "sent"}
+keys_lock = threading.Lock()
+derived_keys = {}    # (şifre, numara) -> AES anahtarı (türetme bir kez yapılır)
+
+
+def sevenzip_key(password, salt):
+    """7-Zip'in anahtar türetmesi: salt + şifre (UTF-16) + sayaç, 2^19 kez SHA-256'ya."""
+    cache = (password, salt)
+    if cache not in derived_keys:
+        sha = hashlib.sha256()
+        block = salt + password.encode("utf-16-le")
+        for counter in range(1 << SEVENZIP_AES_CYCLES):
+            sha.update(block + counter.to_bytes(8, "little"))
+        derived_keys[cache] = sha.digest()
+    return derived_keys[cache]
+
+
+def aes_cipher(key, iv):
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    return Cipher(algorithms.AES(key), modes.CBC(iv))
+
+
+def load_run_keys():
+    try:
+        data = read_json(KEYS_PATH)
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError) as error:
+        log.error("log.keys_unreadable", error=error_info(error))
+        return
+    run_keys.update(data.get("run") or {})
+
+
+def save_run_keys():
+    try:
+        write_json(KEYS_PATH, {"run": run_keys})
+    except OSError as error:
+        log.error("log.keys_unwritable", error=error_info(error))
+
+
+def run_key(job, target, folder):
+    """Bu yedeğin (tarih klasörünün) şifresi; yoksa oluşturulur: kilitlenir, tarih klasörüne kilitli hali konur,
+    sunucuya gönderilir (ulaşılamazsa sonra)."""
+    name = "%s|%s|%s" % (job.get("target_type", "local"), job["target"], folder)
+    with keys_lock:
+        entry = run_keys.get(name)
+        if entry and entry.get("password"):
+            return entry
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import padding
+        pem = job.get("backup_key")
+        if not isinstance(pem, str) or not pem.strip():
+            raise ServiceError("error.encrypt_no_key")
+        public = serialization.load_pem_public_key(pem.encode("ascii"))
+        password = secrets.token_urlsafe(24)
+        sealed = base64.b64encode(public.encrypt(password.encode("utf-8"), padding.OAEP(
+            mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None))).decode("ascii")
+        entry = {"id": secrets.token_hex(8), "password": password, "sealed": sealed, "folder": folder,
+                 "target": job["target"], "target_type": job.get("target_type", "local"), "sent": False}
+        # Kilitli şifre tarih klasörüne de konur (sunucu kaydı kaybolursa ya da sunucuya hiç ulaşılamazsa)
+        temp = os.path.join(tempfile.gettempdir(), "bksvc-key-" + secrets.token_hex(4) + TEMP_SUFFIX)
+        try:
+            with open(lp(temp), "w", encoding="utf-8") as f:
+                json.dump({"v": 1, "id": entry["id"], "sealed": sealed}, f)
+            target.save(temp, folder + "/" + KEY_FILE_PREFIX + entry["id"],
+                        {"copied": 0, "size": os.path.getsize(lp(temp)), "status": "copying"})
+        finally:
+            if os.path.exists(lp(temp)):
+                os.remove(lp(temp))
+        run_keys[name] = entry
+        save_run_keys()
+    send_run_keys()
+    return entry
+
+
+def forget_run_keys(job, folder):
+    """Yedek bitti: şifre unutulur (makine ele geçse bile bu yedek açılamasın); sunucuya gitmediyse kilitli hali kalır."""
+    prefix = "%s|%s|" % (job.get("target_type", "local"), job["target"])
+    with keys_lock:
+        changed = False
+        for name in [n for n in run_keys if n.startswith(prefix) and run_keys[n].get("folder") == folder]:
+            if run_keys[name].get("sent"):
+                del run_keys[name]
+            else:
+                run_keys[name].pop("password", None)
+            changed = True
+        if changed:
+            save_run_keys()
+
+
+def send_run_keys():
+    """Sunucuya gitmemiş kilitli şifreleri gönderir (5 saniyede bir de denenir)."""
+    if machine is None:
+        return
+    with keys_lock:
+        waiting = [(name, dict(entry)) for name, entry in run_keys.items() if not entry.get("sent")]
+    for name, entry in waiting:
+        body = {key: entry[key] for key in ("id", "sealed", "folder", "target", "target_type")}
+        try:
+            api_post("/machine/backup-keys", json.dumps(body, ensure_ascii=False).encode("utf-8"))
+        except OSError:
+            return   # sunucuya ulaşılamadı: sonra tekrar
+        with keys_lock:
+            current = run_keys.get(name)
+            if current is not None and current.get("id") == entry["id"]:
+                if current.get("password"):
+                    current["sent"] = True
+                else:
+                    del run_keys[name]   # yedek bitmiş, şifre zaten unutulmuştu
+                save_run_keys()
+
+
+def sevenzip_layout(header):
+    """Servisin yazdığı tek dosyalık 7z'nin başlığı: {"packed", "coders": [(id, ayar)], "unpack": [boyutlar]}."""
+    def number(pos):
+        first, pos, mask, value = header[pos], pos + 1, 0x80, 0
+        for i in range(8):
+            if not first & mask:
+                return value | ((first & (mask - 1)) << (8 * i)), pos
+            value |= header[pos] << (8 * i)
+            pos, mask = pos + 1, mask >> 1
+        return value, pos
+    layout = {"packed": 0, "coders": [], "unpack": []}
+    if header[0] != 0x01 or header[1] != 0x04:
+        return layout   # boş dosya: veri yok
+    pos = 3   # 0x01 0x04 0x06
+    _, pos = number(pos)
+    _, pos = number(pos)
+    layout["packed"], pos = number(pos + 1)   # 0x09
+    pos += 3   # 0x00, 0x07 0x0b
+    _, pos = number(pos)   # klasör sayısı (1)
+    count, pos = number(pos + 1)   # dış veri yok (0x00), kodlayıcı sayısı
+    for _ in range(count):
+        flag = header[pos]
+        coder_id = header[pos + 1:pos + 1 + (flag & 0x0F)]
+        pos += 1 + (flag & 0x0F)
+        props = b""
+        if flag & 0x20:
+            size, pos = number(pos)
+            props, pos = header[pos:pos + size], pos + size
+        layout["coders"].append((coder_id, props))
+    for _ in range(count - 1):
+        _, pos = number(pos)
+        _, pos = number(pos)
+    pos += 1   # 0x0c
+    for _ in range(count):
+        size, pos = number(pos)
+        layout["unpack"].append(size)
+    return layout
+
+
+def sevenzip_aes_props(props):
+    """7zAES ayarı -> (salt, iv)."""
+    first = props[0]
+    if not first & 0xC0:
+        return b"", b"\0" * 16
+    second = props[1]
+    salt_size = ((first >> 7) & 1) + (second >> 4)
+    iv_size = ((first >> 6) & 1) + (second & 0x0F)
+    salt = props[2:2 + salt_size]
+    iv = props[2 + salt_size:2 + salt_size + iv_size]
+    return salt, iv + b"\0" * (16 - len(iv))
 
 
 def clear_readonly(path):
@@ -1369,7 +1594,7 @@ def backup_rel_path(job, path, folder, zipped):
 # yer sınırın (GB) altına düşünce recycle'daki en eski tarih klasöründen başlayarak dosyalar silinir; yedeklere
 # (zip'ler, tarih klasörleri) hiç dokunulmaz. Kontrol her yedeğin başında ve sonunda yapılır.
 RECYCLE_DIR = "_bykup_recycle"
-FEATURES = ["recycle", "path_check"]   # servisin yapabildikleri (panel ve API, eski servisli makinede bunları kullanmaz)
+FEATURES = ["recycle", "path_check", "encrypt"]   # servisin yapabildikleri (panel ve API, eski servisli makinede bunları kullanmaz)
 
 
 def recycle_limit(job):
@@ -1556,9 +1781,18 @@ def save_file(job, target, path, folder, info, source_info):
             info["status"] = "zipping"
             info["compression"] = "7z" if zipped == "7z" else "zip"   # panel: "Compressing (7z)"
             if zipped == "7z":
-                source_sha256 = sevenzip_one(path, temp_zip, info, source_info.st_mtime_ns)
+                crypt = None
+                compress = True
+                if job.get("encrypt"):
+                    entry = run_key(job, target, folder)
+                    crypt = (entry["password"], bytes.fromhex(entry["id"]))
+                    # Şifreli işte: sıkıştırma "None" ise ya da dosya zaten sıkıştırılmışsa sadece şifrelenir
+                    compress = (job.get("compression", "none") != "none"
+                                and not path.lower().endswith(STORED_EXTENSIONS))
+                    info["compression"] = "7z_encrypt" if compress else "encrypt"   # panel: "Encrypting"
+                source_sha256 = sevenzip_one(path, temp_zip, info, source_info.st_mtime_ns, crypt, compress)
                 info["status"], info["copied"] = "checking_archive", 0   # panel: sıkıştırılmış dosya kontrol ediliyor
-                if source_sha256 != sevenzip_content_hash(temp_zip, info):
+                if source_sha256 != sevenzip_content_hash(temp_zip, info, crypt[0] if crypt else None):
                     raise ServiceError("error.7z_verify_failed", path=path)
             else:
                 source_sha256 = zip_one(path, temp_zip, info)
@@ -1975,6 +2209,7 @@ def run_file(path, job, key, folder, verify_record=None):
                     retries.pop(key, None)   # biten yeniden denemenin kaydını sil
 
         if done:
+            forget_run_keys(job, state["folder"])   # şifreli yedek: şifre artık makinede tutulmaz
             # Katalog: kaynakta ne değişti (normal çalışmada bütün liste, yeniden denemede sadece denenenler)
             listed = state["listed"]
             record_catalog(job, key, state["folder"], listed if listed is not None else state["paths"], listed is not None)
@@ -2168,7 +2403,7 @@ def handle_restores():
                 api_post(base + "/done", b"{}")
                 log.info("log.archive_deleted", target=r["target"], count=len(folders))
             elif r["kind"] == "list":
-                files = target.list()
+                files = [f for f in target.list() if not f["path"].rsplit("/", 1)[-1].startswith(KEY_FILE_PREFIX)]
                 api_post(base + "/list", json.dumps(files, ensure_ascii=False).encode("utf-8"))
                 log.info("log.restore_list_sent", target=r["target"], count=len(files))
             else:
@@ -2696,6 +2931,7 @@ class BackupService(win32serviceutil.ServiceFramework):
         if INSTALLED:
             threading.Thread(target=pipe_server, daemon=True).start()   # tepsi ikonunun istekleri (About, Remove)
         load_state()
+        load_run_keys()   # süren şifreli yedeklerin şifreleri ve sunucuya gitmemiş kilitli şifreler
         load_history()
         pool = ThreadPoolExecutor(WORKERS)
         threading.Thread(target=restore_loop, daemon=True).start()   # geri yükleme istekleri
@@ -2867,6 +3103,7 @@ class BackupService(win32serviceutil.ServiceFramework):
                     last_status_report = time.time()
                     report_status(status)
                     report_logs()
+                    send_run_keys()          # şifreli yedeklerin kilitli şifreleri (gitmeyen kaldıysa)
                     send_catalog()           # yedeklerde kaynakta ne değişti (Geri yükle: "o tarihteki hali")
                     check_forced_removal()   # servis zorla siliniyor mu (sc delete)?
                     report_unclean_stop()    # önceki çalışma düzgün bitmediyse (bildirilmediyse)

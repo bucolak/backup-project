@@ -8,3 +8,26 @@ __pycache__/
 
 # Sunucuda Windows kurulum dosyasının durduğu klasör (elle konur)
 downloads/
+
+# Gizli dosyalar: asla repoya girmesin (sunucuda ve makinelerde oluşur)
+api/backup_key.pem
+api/cloud.key
+api/notification.json
+notification/settings.json
+deploy/pcloud_token.json
+pcloud_token.json
+token*.json
+credentials*.json
+pcloud_credentials.json
+machine.json
+enroll.json
+keys.json
+backup.db
+backup.db.*
+*.db-journal
+queue.json
+channels.json
+*.lock
+cert/
+build/
+output/

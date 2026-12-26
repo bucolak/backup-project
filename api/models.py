@@ -62,6 +62,12 @@ class Account(Base):
     email: Mapped[str | None] = mapped_column(Text)
     email_verified_at: Mapped[str | None] = mapped_column(Text)
     language: Mapped[str | None] = mapped_column(Text)   # panelin ve e-postaların dili (boşsa varsayılan dil)
+    # İki adımlı giriş (doğrulama uygulaması): anahtar cloud.key ile şifreli; doluysa girişte uygulamanın kodu sorulur
+    totp_secret: Mapped[str | None] = mapped_column(Text)
+    totp_pending: Mapped[str | None] = mapped_column(Text)      # kurulurken, ilk kod doğrulanana kadar
+    totp_enabled_at: Mapped[str | None] = mapped_column(Text)
+    totp_last_step: Mapped[int | None] = mapped_column(Integer)  # en son kullanılan kodun zaman dilimi (tekrar kullanılmaz)
+    recovery_codes: Mapped[str | None] = mapped_column(Text)     # tek kullanımlık kurtarma kodlarının hash'leri (JSON)
 
 
 class LoginSession(Base):
@@ -176,6 +182,8 @@ class Job(Base):
     # Sayı: taşınan dosyalar açık haliyle hedefteki _bykup_recycle/<tarih>/ altına taşınır; diskte boş yer bu kadar
     # GB'ın altına düşünce oradaki en eski dosyalar silinir (yedeklere dokunulmaz)
     recycle_free_gb: Mapped[int | None] = mapped_column(Integer)
+    # encrypt: yedekler şifreli 7z (AES-256) olur; her yedeğin şifresi ayrı, kilitli hali backup_keys'te
+    encrypt: Mapped[int | None] = mapped_column(Integer)
 
 
 class CatalogRun(Base):
@@ -369,3 +377,17 @@ class RestoreRequest(Base):
     files: Mapped[list | None] = mapped_column(Json)
     error: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[str | None] = mapped_column(Text)
+
+
+class BackupKey(Base):
+    # Şifreli yedeklerin şifreleri: servis her yedek (tarih klasörü) için rastgele bir şifre üretir, sunucunun açık
+    # anahtarıyla kilitleyip (sealed) buraya gönderir. Kilidi sadece api/backup_key.pem açar (geri yüklemede ve
+    # panelde "şifreyi göster"de). id: arşivlerin salt alanındaki numara (dosya başka klasöre taşınsa da bulunur).
+    __tablename__ = "backup_keys"
+    id: Mapped[str] = mapped_column(Text, primary_key=True)
+    machine_id: Mapped[str] = mapped_column(Text, index=True)
+    target_type: Mapped[str] = mapped_column(Text)
+    target: Mapped[str] = mapped_column(Text)
+    folder: Mapped[str] = mapped_column(Text)
+    sealed: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[str] = mapped_column(Text)

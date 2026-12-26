@@ -673,6 +673,17 @@ form.srow { flex-direction: unset; }
 .pw-form { padding: 0; gap: 12px; max-width: 360px; }
 .sessions-r { flex-direction: row; align-items: center; justify-content: space-between; flex-wrap: wrap; }
 .sessions-r b { font-weight: 500; }
+/* İki adımlı giriş (Ayarlar > Hesap) */
+.totp-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.totp-row .verified { margin-left: 0; }
+.totp-setup ol { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 14px; }
+.totp-setup li { display: flex; flex-direction: column; gap: 8px; }
+.totp-qr { width: 200px; height: 200px; border-radius: 8px; background: #fff; border: 1px solid var(--line); }
+.totp-setup code { word-break: break-all; }
+.totp-confirm { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.totp-confirm input { width: 130px; font-size: 18px; letter-spacing: 4px; text-align: center; }
+.totp-codes { display: flex; flex-direction: column; gap: 8px; padding: 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-2); }
+.totp-codes pre { margin: 0; columns: 2; font-size: 15px; line-height: 1.8; }
 .btn.danger-line { color: var(--danger); border-color: #f1c4c4; }
 .btn.danger-line:hover { background: var(--danger-soft); border-color: var(--danger); }
 
@@ -934,3 +945,5 @@ form.srow { flex-direction: unset; }
 .chc-verify .error, .chc-verify .ok-msg { font-size: 12.5px; padding: 6px 10px; }
 .pick.unverified span { color: var(--muted); border-style: dashed; }
 .pick small { font-size: 11.5px; }
+.rrun-key { margin: 6px 0 0; }
+.rrun-key .link-btn { margin-left: 4px; }

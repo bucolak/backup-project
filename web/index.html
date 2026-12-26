@@ -277,6 +277,17 @@
         </div>
       </fieldset>
       </div>
+      <!-- Şifreleme: açıkken her dosya şifreli 7z olur (AES-256); her yedeğin şifresi ayrı, sunucu açar -->
+      <div class="row">
+      <fieldset class="field" id="encrypt-field">
+        <div class="legend-row"><legend data-t="form.encrypt"></legend><button class="tip" type="button" data-t-aria-label="form.encrypt_about" data-t-tip="form.encrypt_tip">!</button></div>
+        <div class="seg" role="radiogroup" data-t-aria-label="form.encrypt">
+          <label><input type="radio" name="encrypt" value="on" checked><span data-t="form.encrypt_on"></span></label>
+          <label><input type="radio" name="encrypt" value="off"><span data-t="form.encrypt_off"></span></label>
+        </div>
+        <p class="hint" id="encrypt-note"></p>
+      </fieldset>
+      </div>
       <!-- Geri dönüşüm klasörü: sadece Taşı + yerel hedefte görünür. Açıkken taşınan dosyalar silinmez, açık haliyle
            hedefteki _bykup_recycle klasörüne taşınır; diskte boş yer sınırın altına düşünce en eskiler silinir -->
       <section class="recycle-box" id="recycle-box" aria-labelledby="recycle-title" hidden>
@@ -584,6 +595,38 @@
                     <div class="actions"><button class="btn primary" type="submit" id="pw-submit" data-t="settings.pw_submit"></button></div>
                   </form>
                 </details>
+              </div>
+            </div>
+            <div class="srow">
+              <div class="srow-l"><h3 data-t="settings.totp_title"></h3><p class="hint" data-t="settings.totp_hint"></p></div>
+              <div class="srow-r">
+                <div class="totp-row">
+                  <span class="verified" id="totp-on" hidden><svg width="13" height="13" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12.5 4.5 4.5L19 7.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg><span data-t="settings.totp_on"></span></span>
+                  <span class="muted" id="totp-left" hidden></span>
+                  <button class="btn" type="button" id="totp-start" data-t="settings.totp_start"></button>
+                  <button class="btn" type="button" id="totp-new-codes" data-t="settings.totp_new_codes" hidden></button>
+                  <button class="btn danger-line" type="button" id="totp-off" data-t="settings.totp_off" hidden></button>
+                </div>
+                <div class="totp-setup" id="totp-setup" hidden>
+                  <ol>
+                    <li data-t="settings.totp_step1"></li>
+                    <li><span data-t="settings.totp_step2"></span>
+                      <img class="totp-qr" id="totp-qr" alt="" width="200" height="200" hidden>
+                      <span class="hint"><span data-t="settings.totp_manual"></span> <code class="mono" id="totp-secret"></code></span></li>
+                    <li><label for="totp-code" data-t="settings.totp_step3"></label>
+                      <span class="totp-confirm"><input type="text" class="mono" id="totp-code" inputmode="numeric" autocomplete="one-time-code" maxlength="7" spellcheck="false">
+                        <button class="btn primary" type="button" id="totp-enable" data-t="settings.totp_enable"></button>
+                        <button class="btn" type="button" id="totp-cancel" data-t="common.cancel"></button></span></li>
+                  </ol>
+                  <p class="error" id="totp-error" role="alert" hidden></p>
+                </div>
+                <div class="totp-codes" id="totp-codes" hidden>
+                  <b data-t="settings.totp_codes_title"></b>
+                  <p class="hint" data-t="settings.totp_codes_desc"></p>
+                  <pre class="mono" id="totp-codes-list"></pre>
+                  <span class="totp-confirm"><button class="btn" type="button" id="totp-codes-copy" data-t="common.copy"></button>
+                    <button class="btn primary" type="button" id="totp-codes-done" data-t="settings.totp_codes_done"></button></span>
+                </div>
               </div>
             </div>
             <div class="srow">

@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import hmac
 import html
@@ -7,9 +8,11 @@ import logging
 import os
 import re
 import secrets
+import struct
 import tarfile
 import threading
 import time
+import urllib.parse
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -25,7 +28,7 @@ from starlette.background import BackgroundTask
 
 # Veritabanı bağlantısı ve tablolar models.py'de (SQLAlchemy)
 from models import (Account, AuthCode, CatalogRun, ChannelCheck, CloudAccount, EnrollCode, Event, Job, JobArchive, JobChannel, JobHealth, Log,
-                    LoginSession, Machine, NotificationRule, MachineStatus, Problem, RemovalCode, RestoreRequest, Run, Session, TrustedDevice)
+                    LoginSession, Machine, NotificationRule, BackupKey, MachineStatus, Problem, RemovalCode, RestoreRequest, Run, Session, TrustedDevice)
 import cloud   # şirketlerin bulut hesaplarının token'ları (şifreli)
 
 LOG_RETENTION_DAYS = 30   # API'de kaç günlük log tutulacak
@@ -467,6 +470,87 @@ def check_password(username, password):
     return account if hmac.compare_digest(digest, account.hash) else None
 
 
+# ---------------- İki adımlı giriş (doğrulama uygulaması, TOTP) ----------------
+# Hesapta açılırsa tanınmayan tarayıcıdan girişte e-posta kodu yerine telefondaki uygulamanın (Google / Microsoft
+# Authenticator ...) 6 haneli kodu sorulur. E-posta hesabı ele geçirilse bile panele girilemez. Kod 30 saniyede bir
+# değişir (RFC 6238); saat kayması için bir önceki ve bir sonraki kod da geçer, ama bir kod iki kez kullanılamaz.
+# Telefon kaybolursa: açarken verilen 10 tek kullanımlık kurtarma kodundan biri; o da yoksa sunucuda reset_2fa.py.
+TOTP_STEP = 30
+TOTP_DIGITS = 6
+TOTP_ISSUER = "BYKUP"
+RECOVERY_COUNT = 10
+TOTP_MAX_FAILS = 10                 # hesap başına 10 dakikada 10 yanlış kod -> 10 dakika denenemez
+TOTP_FAILS = {}                     # hesap id'si -> yanlış kodların zamanları (hafızada)
+TOTP_BLOCKED = {}                   # hesap id'si -> engelin biteceği zaman
+
+
+def totp_code(secret, step):
+    key = base64.b32decode(secret)
+    digest = hmac.new(key, struct.pack(">Q", step), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    number = struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF
+    return "%0*d" % (TOTP_DIGITS, number % 10 ** TOTP_DIGITS)
+
+
+def totp_match(secret, code, last_step=None):
+    # Kod doğruysa zaman dilimini (step), değilse None döndürür. last_step ve öncesi kabul edilmez (tekrar kullanım).
+    code = "".join(ch for ch in str(code or "") if ch.isdigit())
+    if len(code) != TOTP_DIGITS:
+        return None
+    now = int(time.time()) // TOTP_STEP
+    for step in (now, now - 1, now + 1):
+        if (last_step is None or step > last_step) and hmac.compare_digest(totp_code(secret, step), code):
+            return step
+    return None
+
+
+def recovery_hash(code):
+    return hashlib.sha256(clean_code(code).encode("utf-8")).hexdigest()
+
+
+def new_recovery_codes(account):
+    # 10 yeni kurtarma kodu (XXXX-XXXX); hesapta sadece hash'leri durur, kodların kendisi bir kez gösterilir
+    codes = ["".join(secrets.choice(CODE_ALPHABET) for _ in range(8)) for _ in range(RECOVERY_COUNT)]
+    account.recovery_codes = json.dumps([recovery_hash(code) for code in codes])
+    return [code[:4] + "-" + code[4:] for code in codes]
+
+
+def check_second_factor(account, code):
+    # Uygulamanın kodu ya da kullanılmamış bir kurtarma kodu doğru mu? Doğruysa hesabı günceller (kullanılan kod bir
+    # daha geçmez) ve True döner. Yanlış kodlar hesap başına sayılır: 10 dakikada 10 yanlış -> 10 dakika 429.
+    now = datetime.now()
+    if TOTP_BLOCKED.get(account.id, now) > now:
+        raise blocked(TOTP_BLOCKED[account.id], now)
+    step = totp_match(cloud.unseal(account.totp_secret)["secret"], code, account.totp_last_step)
+    if step is not None:
+        account.totp_last_step = step
+        TOTP_FAILS.pop(account.id, None)
+        return True
+    hashes = json.loads(account.recovery_codes or "[]")
+    digest = recovery_hash(str(code or ""))
+    if digest in hashes:
+        hashes.remove(digest)
+        account.recovery_codes = json.dumps(hashes)
+        TOTP_FAILS.pop(account.id, None)
+        return True
+    fails = [t for t in TOTP_FAILS.get(account.id, []) if now - t < LOGIN_FAIL_WINDOW] + [now]
+    if len(fails) >= TOTP_MAX_FAILS:
+        TOTP_BLOCKED[account.id] = now + LOGIN_BLOCK
+        TOTP_FAILS[account.id] = []
+        raise blocked(TOTP_BLOCKED[account.id], now)
+    TOTP_FAILS[account.id] = fails
+    return False
+
+
+def totp_qr(uri):
+    # Uygulamanın okuyacağı QR kod (SVG, sayfaya data: adresiyle konur). segno yoksa None: panel anahtarı yazıyla gösterir
+    try:
+        import segno
+    except ImportError:
+        return None
+    return segno.make(uri, error="m").svg_data_uri(scale=5, border=2, dark="#16202a")
+
+
 # Deneme sınırları (hafızada; süreleri kısa olduğu için API yeniden başlayınca sıfırlanmaları sorun değil):
 # - giriş: aynı IP'den aynı kullanıcı adına 10 dakikada 5 yanlış -> 10 dakika bekler
 # - şifre değiştirmede mevcut şifre: hesaba göre aynı sınır
@@ -510,6 +594,7 @@ def login(request: Request, response: Response, body: dict = Body()):
     #   "done": giriş yapıldı (tarayıcı hatırlanıyor)
     #   "login_code": tanınmayan tarayıcı, e-postaya kod gitti ("email": gizlenmiş adres)
     #   "verify": e-posta henüz doğrulanmamış, doğrulama kodu gitti
+    #   "totp": iki adımlı giriş açık, tanınmayan tarayıcı: doğrulama uygulamasının kodu (ya da kurtarma kodu) istenir
     username = body.get("username", "")
     key = (request.client.host if request.client else "", username)
     now = datetime.now()
@@ -533,6 +618,10 @@ def login(request: Request, response: Response, body: dict = Body()):
         elif trusted_device(db, request.cookies.get("device"), account.id):
             start_session(db, response, account.id)
             return {"next": "done"}
+        elif account.totp_secret:
+            # İki adımlı giriş açık: e-posta gitmez, uygulamanın kodu sorulur (bilet aynı; kodu e-postada değil telefonda)
+            issue_code(db, request, response, "totp", account.id)
+            return {"next": "totp"}
         else:
             code = issue_code(db, request, response, "login", account.id)
             kind, step = "login", "login_code"
@@ -581,7 +670,13 @@ def signup(request: Request, response: Response, body: dict = Body()):
 def verify_code(request: Request, response: Response, body: dict = Body(), pending: Optional[str] = Cookie(None)):
     # E-posta kodu: Body {"code"} (+ girişte {"remember": true}). Kayıt doğrulamasında ve yeni tarayıcıdan
     # girişte kullanılır. Doğruysa oturum açılır; girişte istenirse tarayıcı 30 gün hatırlanır.
-    purpose, account_id, _ = check_code(pending, ("verify", "login"), body.get("code"))
+    with Session() as db:
+        row = pending_code(db, pending, ("verify", "login", "totp"))
+        totp = row.purpose == "totp"
+    if totp:
+        purpose, account_id = "totp", check_totp_ticket(pending, body.get("code"))
+    else:
+        purpose, account_id, _ = check_code(pending, ("verify", "login"), body.get("code"))
     with Session() as db, db.begin():
         account = db.get(Account, account_id)
         if account is None:
@@ -593,6 +688,24 @@ def verify_code(request: Request, response: Response, body: dict = Body(), pendi
         start_session(db, response, account_id)
     response.delete_cookie("pending", **COOKIE)
     return {"ok": True, "verified": purpose == "verify"}
+
+
+def check_totp_ticket(pending, code):
+    # Girişteki uygulama kodu: bilet başına 5 yanlış (sonra tekrar giriş yapılmalı), hesap başına 10 dakikada 10 yanlış.
+    # Doğruysa bilet silinir ve hesabın id'si döner.
+    with Session() as db, db.begin():
+        row = pending_code(db, pending, ("totp",))
+        if row.attempts >= CODE_MAX_ATTEMPTS:
+            raise HTTPException(400, "code_too_many")
+        account = db.get(Account, row.account_id)
+        if account is None or not account.totp_secret:
+            raise HTTPException(400, "code_expired")
+        if check_second_factor(account, code):
+            db.delete(row)
+            return account.id
+        row.attempts += 1
+        left = CODE_MAX_ATTEMPTS - row.attempts
+    raise wrong("code_wrong", left) if left > 0 else HTTPException(400, "code_too_many")
 
 
 def wait_for_resend(row):
@@ -1217,7 +1330,8 @@ def get_jobs(session: Optional[str] = Cookie(None), x_machine_id: Optional[str] 
             if db.get(Machine, machine_id).removal_requested_at:
                 return []   # kaldırılıyor: servis yedek almaz (işler bildirim kanalları için sunucuda kalır)
             jobs = db.scalars(select(Job).where(Job.machine_id == machine_id).order_by(Job.id)).all()
-            return [job_dict(job) for job in jobs]
+            # Şifreli işlerde sunucunun açık anahtarı da gider: servis her yedeğin şifresini bununla kilitler
+            return [dict(job_dict(job), backup_key=backup_public_pem()) if job.encrypt else job_dict(job) for job in jobs]
         # Panel: kaldırılmakta olan makinelerin işleri gösterilmez
         removing = select(Machine.id).where(Machine.removal_requested_at.is_not(None))
         jobs = db.scalars(select(Job).where(Job.machine_id.in_(own_machines(account_id)), Job.machine_id.not_in(removing))
@@ -1227,6 +1341,122 @@ def get_jobs(session: Optional[str] = Cookie(None), x_machine_id: Optional[str] 
         for link in db.scalars(select(JobChannel).where(JobChannel.job_id.in_([job.id for job in jobs]))):
             channels.setdefault(link.job_id, []).append(link.channel_id)
     return [dict(job_dict(job), channel_ids=channels.get(job.id, [])) for job in jobs]
+
+
+# ---------------- Yedek şifreleme: sunucunun anahtarı ----------------
+# Şifreli işlerde her yedeğin (tarih klasörünün) rastgele şifresi vardır. Servis şifreyi sunucunun açık anahtarıyla
+# kilitleyip gönderir (/machine/backup-keys); kilidi sadece buradaki gizli anahtar (backup_key.pem) açar: geri yüklemede
+# dosyayı açmak ve panelde şifreyi göstermek için. Gizli anahtar ilk gerektiğinde oluşur. KAYBOLURSA ŞİFRELİ YEDEKLER
+# AÇILAMAZ: bir kopyası sunucu dışında güvenli bir yerde (USB bellek ...) saklanmalı. Repoya girmez (.gitignore).
+BACKUP_KEY_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "backup_key.pem")
+KEY_ID_PATTERN = re.compile(r"^[0-9a-f]{16}$")
+_backup_key = None
+_backup_key_lock = threading.Lock()
+_passwords = {}          # yedek şifresinin numarası -> şifre (bir kez çözülür)
+_derived = {}            # (şifre, salt) -> AES anahtarı
+
+
+def backup_private_key():
+    global _backup_key
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    with _backup_key_lock:
+        if _backup_key is None:
+            if not os.path.exists(BACKUP_KEY_PATH):
+                key = rsa.generate_private_key(public_exponent=65537, key_size=3072)
+                pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                        serialization.NoEncryption())
+                descriptor = os.open(BACKUP_KEY_PATH, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)   # sadece sahibi
+                with os.fdopen(descriptor, "wb") as f:
+                    f.write(pem)
+                log.warning("A new backup encryption key was created: %s. Keep a copy of it outside the server.",
+                            BACKUP_KEY_PATH)
+            with open(BACKUP_KEY_PATH, "rb") as f:
+                _backup_key = serialization.load_pem_private_key(f.read(), password=None)
+        return _backup_key
+
+
+def backup_public_pem():
+    from cryptography.hazmat.primitives import serialization
+    return backup_private_key().public_key().public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo).decode("ascii")
+
+
+def open_sealed(sealed):
+    # Servisin kilitlediği şifreyi açar
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import padding
+    return backup_private_key().decrypt(base64.b64decode(sealed), padding.OAEP(
+        mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None)).decode("utf-8")
+
+
+def backup_password(key_id, account_id):
+    # Arşivdeki numaranın şifresi; anahtar bu hesabın bir makinesine ait olmalı (yoksa ValueError)
+    with Session() as db:
+        row = db.scalar(select(BackupKey).where(BackupKey.id == key_id, BackupKey.machine_id.in_(own_machines(account_id))))
+    if row is None:
+        raise ValueError("backup key %s not found" % key_id)
+    if key_id not in _passwords:
+        _passwords[key_id] = open_sealed(row.sealed)
+    return _passwords[key_id]
+
+
+def sevenzip_key(password, salt):
+    # 7-Zip'in anahtar türetmesi (servisle aynı): salt + şifre (UTF-16) + sayaç, 2^19 kez SHA-256
+    cache = (password, salt)
+    if cache not in _derived:
+        sha = hashlib.sha256()
+        block = salt + password.encode("utf-16-le")
+        for counter in range(1 << 19):
+            sha.update(block + counter.to_bytes(8, "little"))
+        _derived[cache] = sha.digest()
+    return _derived[cache]
+
+
+@app.post("/machine/backup-keys")
+def save_backup_key(body: dict = Body(), machine_id: str = Depends(require_machine)):
+    # Servis: şifreli bir yedeğin kilitli şifresi {"id", "sealed", "folder", "target", "target_type"}. Aynı numara tekrar
+    # gelirse (cevap kaybolmuş) bir şey değişmez.
+    key_id, sealed = body.get("id"), body.get("sealed")
+    fields = [body.get(name) for name in ("folder", "target", "target_type")]
+    if (not isinstance(key_id, str) or not KEY_ID_PATTERN.match(key_id) or not isinstance(sealed, str)
+            or not 0 < len(sealed) <= 2000 or not all(isinstance(v, str) and 0 < len(v) <= 1000 for v in fields)):
+        raise HTTPException(400, "backup_key_invalid")
+    with Session() as db, db.begin():
+        row = db.get(BackupKey, key_id)
+        if row is not None:
+            if row.machine_id != machine_id:
+                raise HTTPException(409, "backup_key_conflict")
+            return {"saved": True}
+        db.add(BackupKey(id=key_id, machine_id=machine_id, folder=fields[0], target=fields[1], target_type=fields[2],
+                         sealed=sealed, created_at=utc_text(now_utc())))
+    return {"saved": True}
+
+
+def encrypted_folders(db, machine_id, target_type, target):
+    # Bu hedefte şifreli yedeği olan tarih klasörleri
+    return set(db.scalars(select(BackupKey.folder).where(BackupKey.machine_id == machine_id,
+                                                         BackupKey.target_type == target_type, BackupKey.target == target)))
+
+
+@app.post("/restore/password")
+def show_backup_password(body: dict = Body(), account_id: int = Depends(require_confirmed)):
+    # Panel (Geri yükle): Body {"job_id" ya da "archive_id", "folder"} -> o yedeğin şifre(ler)i: 7-Zip ile elle açmak
+    # için. Şifre onayı ister. Bir yedekte birden fazla şifre olabilir (yeniden denemede yenisi oluşur).
+    with Session() as db:
+        if body.get("archive_id") is not None:
+            owner = own_archive(db, body.get("archive_id"), account_id)
+        else:
+            owner = own_job(db, body.get("job_id"), account_id)
+        rows = db.scalars(select(BackupKey).where(BackupKey.machine_id == owner.machine_id,
+                                                  BackupKey.target_type == owner.target_type,
+                                                  BackupKey.target == owner.target,
+                                                  BackupKey.folder == str(body.get("folder"))).order_by(BackupKey.created_at)).all()
+        if not rows:
+            raise HTTPException(404, "backup_key_not_found")
+        add_event(db, account_id, owner.machine_id, "backup_password", params={"folder": str(body.get("folder"))})
+        db.commit()
+    return {"passwords": [open_sealed(row.sealed) for row in rows]}
 
 
 @app.get("/machine/cloud-token/{kind}")
@@ -1264,7 +1494,8 @@ def job_dict(job):
     # İş -> panele ve servise giden biçim
     return {"id": job.id, "machine_id": job.machine_id, "source": job.source, "target_type": job.target_type,
             "target": job.target, "schedule": job.schedule, "mode": job.mode, "compression": job.compression,
-            "backup_type": job.backup_type, "keep": job.keep, "recycle_free_gb": job.recycle_free_gb}
+            "backup_type": job.backup_type, "keep": job.keep, "recycle_free_gb": job.recycle_free_gb,
+            "encrypt": bool(job.encrypt)}
 
 
 def same_path(a, b):
@@ -1323,6 +1554,8 @@ def check_job_fields(job):
     for name, allowed in JOB_OPTIONS.items():
         if job.get(name, allowed[0]) not in allowed:
             raise HTTPException(400, "job_invalid_option")
+    if not isinstance(job.get("encrypt", False), bool):
+        raise HTTPException(400, "job_invalid_option")
     # Yerel hedef: kaynakla aynı klasör ya da kaynağın içi olamaz (yedekler tekrar tekrar yedeklenir)
     if TARGET_TYPES[job["target_type"]].get("local_path"):
         if same_path(job["source"], job["target"]):
@@ -1427,6 +1660,13 @@ def check_job_body(db, job, account_id, job_id=None):
         status = db.scalar(select(MachineStatus.status).where(MachineStatus.machine_id == job["machine_id"]))
         if not isinstance(status, dict) or "recycle" not in (status.get("features") or []):
             raise HTTPException(400, "job_recycle_unsupported")
+    # Şifreleme: yedekler şifreli 7z olur (sıkıştırma None ya da 7z; Zip şifrelenemez). Yeni servis yapar.
+    if job.get("encrypt"):
+        if job.get("compression", "none") == "zip":
+            raise HTTPException(400, "job_encrypt_zip")
+        status = db.scalar(select(MachineStatus.status).where(MachineStatus.machine_id == job["machine_id"]))
+        if not isinstance(status, dict) or "encrypt" not in (status.get("features") or []):
+            raise HTTPException(400, "job_encrypt_unsupported")
 
 
 def own_job(db, job_id, account_id):
@@ -1449,6 +1689,7 @@ def fill_job(job, body):
     job.backup_type = body.get("backup_type", "full")
     job.keep = body.get("keep")
     job.recycle_free_gb = body.get("recycle_free_gb")
+    job.encrypt = 1 if body.get("encrypt") else None
 
 
 def check_channel_ids(account_id, channel_ids):
@@ -1504,7 +1745,7 @@ def update_job(job_id: int, body: dict = Body(), account_id: int = Depends(requi
         job = own_job(db, job_id, account_id)
         if (body.get("machine_id") != job.machine_id or not same_path(body.get("source"), job.source)
                 or body.get("target_type") != job.target_type or not same_path(body.get("target"), job.target)
-                or body.get("mode", "copy") != (job.mode or "copy")):
+                or body.get("mode", "copy") != (job.mode or "copy") or (job.encrypt and not body.get("encrypt"))):
             check_confirmed(session)
         check_job_body(db, body, account_id, job_id)
         old_machine, old_source, old_target = job.machine_id, job.source, (job.target_type, job.target)
@@ -1854,11 +2095,12 @@ def get_catalog_runs(job_id: int, account_id: int = Depends(require_login)):
     # Panel (Geri yükle): katalogdaki yedekler, en yenisi en üstte -> takvimde yedek olan günler ve o günün yedekleri.
     # files: o yedekte kopyalanan dosya sayısı
     with Session() as db:
-        own_job(db, job_id, account_id)
+        job = own_job(db, job_id, account_id)
         rows = db.execute(select(CatalogRun.id, CatalogRun.folder, CatalogRun.changed, CatalogRun.incomplete)
                           .where(CatalogRun.job_id == job_id).order_by(CatalogRun.id.desc())).all()
-        return [{"id": row.id, "folder": row.folder, "files": len(row.changed or {}), "incomplete": row.incomplete}
-                for row in rows]
+        locked = encrypted_folders(db, job.machine_id, job.target_type, job.target)
+        return [{"id": row.id, "folder": row.folder, "files": len(row.changed or {}), "incomplete": row.incomplete,
+                 "encrypted": row.folder in locked} for row in rows]
 
 
 @app.get("/jobs/{job_id}/catalog/{run_id}")
@@ -1997,8 +2239,9 @@ def get_archive_runs(archive_id: int, account_id: int = Depends(require_login)):
     # Panel (Geri yükle): arşivdeki yedekler, en yenisi en üstte (/jobs/{id}/catalog ile aynı biçim)
     with Session() as db:
         archive = own_archive(db, archive_id, account_id)
+        locked = encrypted_folders(db, archive.machine_id, archive.target_type, archive.target)
         return [{"id": r["id"], "folder": r["folder"], "files": len(r.get("changed") or {}),
-                 "incomplete": r.get("incomplete")} for r in reversed(archive.runs or [])]
+                 "incomplete": r.get("incomplete"), "encrypted": r["folder"] in locked} for r in reversed(archive.runs or [])]
 
 
 @app.get("/archives/{archive_id}/catalog/{run_id}")
@@ -2190,12 +2433,125 @@ def sevenzip_chunks(chunks):
         raise ValueError("7z ended early")
 
 
-def cloud_chunks(response, zipped):
+def sevenzip_layout(header):
+    # Servisin yazdığı tek dosyalık 7z'nin başlığı: {"packed", "coders": [(id, ayar)], "unpack": [boyutlar]} (servisle aynı)
+    def number(pos):
+        first, pos, mask, value = header[pos], pos + 1, 0x80, 0
+        for i in range(8):
+            if not first & mask:
+                return value | ((first & (mask - 1)) << (8 * i)), pos
+            value |= header[pos] << (8 * i)
+            pos, mask = pos + 1, mask >> 1
+        return value, pos
+    layout = {"packed": 0, "coders": [], "unpack": []}
+    if header[0] != 0x01 or header[1] != 0x04:
+        return layout
+    _, pos = number(3)
+    _, pos = number(pos)
+    layout["packed"], pos = number(pos + 1)
+    pos += 3
+    _, pos = number(pos)
+    count, pos = number(pos + 1)
+    for _ in range(count):
+        flag = header[pos]
+        coder_id = header[pos + 1:pos + 1 + (flag & 0x0F)]
+        pos += 1 + (flag & 0x0F)
+        props = b""
+        if flag & 0x20:
+            size, pos = number(pos)
+            props, pos = header[pos:pos + size], pos + size
+        layout["coders"].append((coder_id, props))
+    for _ in range(count - 1):
+        _, pos = number(pos)
+        _, pos = number(pos)
+    pos += 1
+    for _ in range(count):
+        size, pos = number(pos)
+        layout["unpack"].append(size)
+    return layout
+
+
+SEVENZIP_AES_ID = b"\x06\xf1\x07\x01"
+
+
+def sevenzip_file_chunks(path, account_id):
+    """Sunucudaki 7z dosyası (servisin gönderdiği ya da buluttan inen): içindeki dosyanın parçaları. Şifreliyse
+    (servisin şifreli yedeği) arşivdeki numaranın şifresiyle çözülür; şifre bu hesabın bir makinesine ait olmalı."""
+    import lzma
+    import struct
+    import zlib
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    with open(path, "rb") as f:
+        start = f.read(32)
+        tail = start[12:32]
+        if start[:6] != SEVENZIP_SIGNATURE or struct.unpack("<I", start[8:12])[0] != zlib.crc32(tail):
+            raise ValueError("unsupported 7z")
+        packed, header_size, header_crc = struct.unpack("<QQI", tail)
+        f.seek(32 + packed)
+        header = f.read(header_size)
+        if zlib.crc32(header) != header_crc:
+            raise ValueError("7z header damaged")
+        layout = sevenzip_layout(header)
+        coders = [coder_id for coder_id, _ in layout["coders"]]
+        f.seek(0)
+        if SEVENZIP_AES_ID not in coders:
+            yield from sevenzip_chunks(iter(lambda: f.read(1024 * 1024), b""))
+            return
+        props = layout["coders"][coders.index(SEVENZIP_AES_ID)][1]
+        salt_size = ((props[0] >> 7) & 1) + (props[1] >> 4)
+        iv_size = ((props[0] >> 6) & 1) + (props[1] & 0x0F)
+        salt, iv = props[2:2 + salt_size], props[2 + salt_size:2 + salt_size + iv_size]
+        key = sevenzip_key(backup_password(salt.hex(), account_id), salt)
+        decryptor = Cipher(algorithms.AES(key), modes.CBC(iv + b"\0" * (16 - len(iv)))).decryptor()
+        remaining = layout["unpack"][1]   # şifre çözülmüş verinin gerçek boyutu (sondaki dolgu atılır)
+        decompressor = None
+        if coders[0] == b"\x21":
+            decompressor = lzma.LZMADecompressor(format=lzma.FORMAT_RAW,
+                                                 filters=[{"id": lzma.FILTER_LZMA2, "dict_size": SEVENZIP_DICT}])
+        f.seek(32)
+        left = packed
+        while left:
+            chunk = f.read(min(1024 * 1024, left))
+            if not chunk:
+                raise ValueError("7z ended early")
+            left -= len(chunk)
+            chunk = decryptor.update(chunk)
+            chunk, remaining = chunk[:remaining], remaining - min(remaining, len(chunk))
+            if decompressor is None:
+                if chunk:
+                    yield chunk
+                continue
+            out = decompressor.decompress(chunk, max_length=1024 * 1024)
+            while True:
+                if out:
+                    yield out
+                if decompressor.eof or decompressor.needs_input:
+                    break
+                out = decompressor.decompress(b"", max_length=1024 * 1024)
+        if decompressor is not None and packed and not decompressor.eof:
+            raise ValueError("7z ended early (wrong key?)")
+
+
+def cloud_chunks(response, zipped, account_id=None, spool=False):
     """Buluttan gelen dosyanın parçaları. zipped: servisin tek dosyalık zip'i ya da 7z'si (sıkıştırılmış işler):
     okurken açılır, dosyanın kendisi verilir (baştan sona okunur, bekletmeden)."""
     try:
         if not zipped:
             yield from response.iter_content(1024 * 1024)
+            return
+        if zipped == "7z" and spool:
+            # Şifreli olabilir: şifre çözmek için arşivin sonundaki bilgi gerekir. Dosya önce sunucuya iner (geçici),
+            # sonra açılır; bittiğinde silinir
+            os.makedirs(RESTORE_DIR, exist_ok=True)
+            temp = os.path.join(RESTORE_DIR, "cloud-" + secrets.token_hex(8))
+            try:
+                with open(temp, "wb") as f:
+                    for chunk in response.iter_content(1024 * 1024):
+                        f.write(chunk)
+                yield from sevenzip_file_chunks(temp, account_id)
+            finally:
+                if os.path.exists(temp):
+                    os.remove(temp)
             return
         if zipped == "7z":
             yield from sevenzip_chunks(response.iter_content(1024 * 1024))
@@ -2313,6 +2669,10 @@ def restore_direct_download(ticket: str, lang: Optional[str] = None, account_id:
                     for kind in {i["kind"] for i in items}}
         for item in items:
             add_event(db, account_id, item["machine_id"], "restore", params={"path": item["copy"]})
+            # Bu hedefte şifreli yedek varsa 7z'ler önce sunucuya inip açılır (şifre çözmek için arşivin sonu gerekir)
+            item["spool"] = item["zipped"] == "7z" and db.scalar(select(BackupKey.id).where(
+                BackupKey.machine_id == item["machine_id"], BackupKey.target_type == item["kind"],
+                BackupKey.target == item["target"]).limit(1)) is not None
     # nginx beklemeden geçirsin (X-Accel-Buffering): dosya sunucuda birikmeden tarayıcıya gider
     headers = {"X-Accel-Buffering": "no", "Cache-Control": "no-store"}
     if len(items) == 1:
@@ -2326,11 +2686,12 @@ def restore_direct_download(ticket: str, lang: Optional[str] = None, account_id:
         if length and not item["zipped"] and "Content-Encoding" not in response.headers:
             headers["Content-Length"] = length   # tarayıcı ilerlemeyi ve kalan süreyi gösterebilsin
         headers["Content-Disposition"] = attachment(item["path"].split("/")[-1])
-        return StreamingResponse(cloud_chunks(response, item["zipped"]), media_type="application/octet-stream",
-                                 headers=headers)
+        return StreamingResponse(cloud_chunks(response, item["zipped"], account_id, item["spool"]),
+                                 media_type="application/octet-stream", headers=headers)
     title = texts(lang).get("restore.direct_errors_file", "")
     headers["Content-Disposition"] = attachment("restore-" + datetime.now().strftime("%Y-%m-%d_%H-%M") + ".zip")
-    opener = lambda item: cloud_chunks(cloud.open_file(accounts[item["kind"]], item["target"], item["copy"]), item["zipped"])
+    opener = lambda item: cloud_chunks(cloud.open_file(accounts[item["kind"]], item["target"], item["copy"]), item["zipped"],
+                                       account_id, item["spool"])
     return StreamingResponse(zip_stream(items, opener, title), media_type="application/zip", headers=headers)
 
 
@@ -2342,14 +2703,10 @@ def restore_direct_download(ticket: str, lang: Optional[str] = None, account_id:
 RESTORE_FILE_KEEP = 24 * 3600   # indirilmeyen geçici dosyalar 1 gün sonra silinir (sayfadan çıkılmış olabilir)
 
 
-def local_chunks(path, zipped):
-    # Servisin gönderdiği geçici dosyanın parçaları; sıkıştırılmış kopyaysa (zip / 7z) içindeki dosya
+def local_chunks(path, zipped, account_id=None):
+    # Servisin gönderdiği geçici dosyanın parçaları; sıkıştırılmış kopyaysa (zip / 7z) içindeki dosya (şifreliyse çözülür)
     if zipped == "7z":
-        def raw():
-            with open(path, "rb") as f:
-                while chunk := f.read(1024 * 1024):
-                    yield chunk
-        yield from sevenzip_chunks(raw())
+        yield from sevenzip_file_chunks(path, account_id)
         return
     if zipped:
         from zipfile import ZipFile
@@ -2435,13 +2792,13 @@ def restore_bundle_download(ticket: str, lang: Optional[str] = None, account_id:
             headers["Content-Length"] = str(os.path.getsize(item["local"]))
 
         def single():
-            yield from local_chunks(item["local"], item["zipped"])
+            yield from local_chunks(item["local"], item["zipped"], account_id)
             finished()
         headers["Content-Disposition"] = attachment(item["path"].split("/")[-1])
         return StreamingResponse(single(), media_type="application/octet-stream", headers=headers)
     title = texts(lang).get("restore.direct_errors_file", "")
     headers["Content-Disposition"] = attachment("restore-" + datetime.now().strftime("%Y-%m-%d_%H-%M") + ".zip")
-    return StreamingResponse(zip_stream(items, lambda item: local_chunks(item["local"], item["zipped"]), title,
+    return StreamingResponse(zip_stream(items, lambda item: local_chunks(item["local"], item["zipped"], account_id), title,
                                         failed, finished), media_type="application/zip", headers=headers)
 
 
@@ -3376,7 +3733,8 @@ def get_account(account_id: int = Depends(require_login)):
         return {"username": account.username, "company": account.company, "email": account.email,
                 "email_verified": bool(account.email_verified_at), "created_at": account.created_at,
                 "sessions": sessions, "trusted_devices": devices, "language": account_language(db, account_id),
-                "commit": code_commit()}
+                "commit": code_commit(), "totp": bool(account.totp_secret),
+                "recovery_left": len(json.loads(account.recovery_codes or "[]")) if account.totp_secret else None}
 
 
 @app.put("/account/language")
@@ -3399,6 +3757,67 @@ def confirm_password(body: dict = Body(), session: Optional[str] = Cookie(None))
     with Session() as db, db.begin():
         db.get(LoginSession, token_hash(session)).confirmed_at = utc_text(now_utc())
     return {"confirmed": True}
+
+
+@app.post("/account/totp/setup")
+def totp_setup(account_id: int = Depends(require_confirmed)):
+    # Panel: iki adımlı girişi kurmaya başla -> yeni anahtar (henüz açılmadı; ilk kod doğrulanınca açılır)
+    secret = base64.b32encode(secrets.token_bytes(20)).decode("ascii")
+    with Session() as db, db.begin():
+        account = db.get(Account, account_id)
+        account.totp_pending = cloud.seal({"secret": secret})
+        label = urllib.parse.quote("%s:%s" % (TOTP_ISSUER, account.username))
+    uri = "otpauth://totp/%s?secret=%s&issuer=%s&digits=%d&period=%d" % (label, secret, TOTP_ISSUER, TOTP_DIGITS, TOTP_STEP)
+    return {"secret": " ".join(secret[i:i + 4] for i in range(0, len(secret), 4)), "uri": uri, "qr": totp_qr(uri)}
+
+
+@app.post("/account/totp/enable")
+def totp_enable(request: Request, body: dict = Body(), account_id: int = Depends(require_confirmed),
+                session: Optional[str] = Cookie(None)):
+    # Panel: Body {"code"} -> uygulamanın ilk kodu doğruysa iki adımlı giriş açılır; kurtarma kodları bir kez döner.
+    # Hatırlanan tarayıcılar unutulur ve diğer oturumlar kapanır: her yerde bir sonraki girişte kod sorulsun.
+    with Session() as db, db.begin():
+        account = db.get(Account, account_id)
+        if not account.totp_pending:
+            raise HTTPException(400, "totp_not_started")
+        secret = cloud.unseal(account.totp_pending)["secret"]
+        step = totp_match(secret, body.get("code"))
+        if step is None:
+            raise HTTPException(400, "totp_wrong")
+        account.totp_secret, account.totp_pending = account.totp_pending, None
+        account.totp_enabled_at, account.totp_last_step = utc_text(now_utc()), step
+        codes = new_recovery_codes(account)
+        db.execute(delete(TrustedDevice).where(TrustedDevice.account_id == account_id))
+        db.execute(delete(LoginSession).where(LoginSession.account_id == account_id,
+                                              LoginSession.token_hash != token_hash(session)))
+    return {"enabled": True, "recovery_codes": codes}
+
+
+@app.post("/account/totp/disable")
+def totp_disable(body: dict = Body(), account_id: int = Depends(require_confirmed)):
+    # Panel: Body {"code"} (uygulamanın kodu ya da bir kurtarma kodu) -> iki adımlı giriş kapanır (e-posta koduna döner)
+    with Session() as db, db.begin():
+        account = db.get(Account, account_id)
+        if not account.totp_secret:
+            return {"enabled": False}
+        if not check_second_factor(account, body.get("code")):
+            raise HTTPException(400, "totp_wrong")
+        account.totp_secret = account.totp_pending = account.totp_enabled_at = account.recovery_codes = None
+        account.totp_last_step = None
+        db.execute(delete(TrustedDevice).where(TrustedDevice.account_id == account_id))
+    return {"enabled": False}
+
+
+@app.post("/account/totp/recovery-codes")
+def totp_new_recovery_codes(body: dict = Body(), account_id: int = Depends(require_confirmed)):
+    # Panel: Body {"code"} (uygulamanın kodu) -> eski kurtarma kodları geçersiz olur, 10 yenisi bir kez döner
+    with Session() as db, db.begin():
+        account = db.get(Account, account_id)
+        if not account.totp_secret:
+            raise HTTPException(400, "totp_not_enabled")
+        if not check_second_factor(account, body.get("code")):
+            raise HTTPException(400, "totp_wrong")
+        return {"recovery_codes": new_recovery_codes(account)}
 
 
 def check_current_password(account_id, password, wrong_code):

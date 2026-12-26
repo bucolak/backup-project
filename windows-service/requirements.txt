@@ -8,3 +8,4 @@ nuitka
 ordered-set
 pystray
 pillow
+cryptography
