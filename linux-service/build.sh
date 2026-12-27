@@ -39,7 +39,7 @@ docker run --rm -v "$ROOT/linux-service:/src:ro" -v "$WORK:/out" "$IMAGE" bash -
     python -m nuitka --standalone --assume-yes-for-downloads --low-memory --jobs=1 \
         --nofollow-import-to=pyasn1_modules \
         --output-dir=/tmp/nuitka --output-filename=superbackup-service \
-        --include-package=targets \
+        --include-package=targets --include-module=local_watch \
         service.py
     tar -czf /out/superbackup-linux.tar.gz -C /tmp/nuitka/service.dist .
 '

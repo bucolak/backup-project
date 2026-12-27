@@ -1749,7 +1749,7 @@ def backup_rel_path(job, path, folder, zipped):
 # yer sınırın (GB) altına düşünce recycle'daki en eski tarih klasöründen başlayarak dosyalar silinir; yedeklere
 # (zip'ler, tarih klasörleri) hiç dokunulmaz. Kontrol her yedeğin başında ve sonunda yapılır.
 RECYCLE_DIR = "_bykup_recycle"
-FEATURES = ["recycle", "path_check", "encrypt"]   # servisin yapabildikleri (panel ve API, eski servisli makinede bunları kullanmaz)
+FEATURES = ["recycle", "path_check", "encrypt", "local_watch"]   # servisin yapabildikleri (panel ve API, eski servisli makinede bunları kullanmaz)
 
 
 def recycle_limit(job):
@@ -2176,6 +2176,8 @@ def apply_retention(plan):
             target = get_target(job)
             for src, dst in moves:
                 target.move(src, dst)
+            if local_watcher:
+                local_watcher.expect(job["target"], [oldest])   # servisin kendi silmesi: silinme sayılmaz
             target.remove_folder(oldest)
         except Exception:
             log.exception("log.retention_failed", folder=oldest, source=job["source"], target=job["target"])
@@ -2409,6 +2411,20 @@ def measure_speed(info):
     return {k: v for k, v in info.items() if not k.startswith("_")}
 
 
+# ---- Yerel hedeflerde silinme izleme (local_watch.py) ----
+local_watcher = None
+
+
+def start_local_watch():
+    """Hedefi yerel ya da ağdaki klasör olan işlerin yedekleri panelin dışından silinirse sunucuya bildirilir"""
+    global local_watcher
+    import local_watch
+    local_watcher = local_watch.LocalWatch(SimpleNamespace(
+        jobs=lambda: list(jobs), lp=lp, FOLDER_PATTERN=FOLDER_PATTERN, TEMP_SUFFIX=TEMP_SUFFIX, DATA_DIR=os.path.dirname(STATE_PATH),
+        api_call=lambda path, body: api_call(path, body), log=log, stopping=stopping))
+    local_watcher.start()
+
+
 def build_status():
     """Servisin anlık durumunu hazırlar: status.json'a da API'ye de bu gider."""
     with running_lock:
@@ -2454,7 +2470,8 @@ def build_status():
             "features": FEATURES,   # servisin yapabildiği diğer şeyler (geri dönüşüm klasörü)
             "config_errors": list(config_errors),
             "jobs": job_list,
-            "active": [measure_speed(info) for info in active.values()]
+            "active": [measure_speed(info) for info in active.values()],
+            "watch": local_watcher.status() if local_watcher else {}   # yerel hedeflerin silinme izlemesi
         }
     return data
 
@@ -2547,6 +2564,8 @@ def handle_restores():
             if r["kind"] == "delete":
                 # Silinen işin eski yedekleri: sadece servisin kendi tarih klasörleri silinir (yoksa atlanır)
                 folders = [f for f in r.get("files") or [] if isinstance(f, str) and FOLDER_PATTERN.match(f)]
+                if local_watcher:
+                    local_watcher.expect(r["target"], folders)   # servisin kendi silmesi: silinme sayılmaz
                 for folder in folders:
                     target.remove_folder(folder)
                 api_post(base + "/done", b"{}")
@@ -2722,6 +2741,7 @@ def run():
     load_history()
     pool = ThreadPoolExecutor(WORKERS)
     threading.Thread(target=restore_loop, daemon=True).start()   # geri yükleme istekleri
+    start_local_watch()   # yerel hedeflerde silinme izleme
 
     try:
         while True:
@@ -2779,6 +2799,8 @@ def run():
                             del access_problems[key]
 
                     if action in ("run", "resume"):
+                        if local_watcher and job.get("target_type") == "local":
+                            local_watcher.check_now(job["target"])   # ağ klasöründe yedekten önce tam karşılaştırma
                         if action == "run":
                             # Normal çalışma bekleyen yeniden denemenin ve yarım kalan çalışmanın yerini alır
                             with running_lock:
@@ -2938,4 +2960,4 @@ if __name__ == "__main__":
         sys.exit(0)
     signal.signal(signal.SIGTERM, handle_stop)
     signal.signal(signal.SIGINT, handle_stop)
-    run()
+    run()

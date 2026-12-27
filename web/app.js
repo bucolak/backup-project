@@ -3251,7 +3251,7 @@ function deletionRow(p) {
           <div class="del-live"><span class="n${ongoing ? " live" : ""}${grew ? " grew" : ""}">${esc(String(count))}</span>${esc(t("problem.backups_deleted.files"))}${last
             ? ` · <span data-since="${esc(last)}" data-text="problem.backups_deleted.last">${esc(t("problem.backups_deleted.last", { ago: agoText(new Date(last)) }))}</span>` : ""}</div>
           <span>${esc(p.machine_name)} · ${esc(p.job)}</span></div>
-        <small>${watchBadge(p.params.type) || esc(durationText(apiNow() - new Date(p.opened_at)))}</small>
+        <small>${watchBadge(p) || esc(durationText(apiNow() - new Date(p.opened_at)))}</small>
         <span class="acts">
           <button class="edit ack" type="button" data-machine="${esc(p.machine_id)}" data-job="${p.job_id}">${esc(t("problem.backups_deleted.ack"))}</button>
           ${p.job_id ? `<button class="edit go" type="button" data-job="${p.job_id}">${esc(t("overview.go_to_job"))}</button>` : ""}
@@ -3259,12 +3259,22 @@ function deletionRow(p) {
       </div>`;
 }
 // Satırdaki izleme etiketi: o bulut canlı izleniyor mu?
-function watchBadge(kind) {
+function watchBadge(p) {
+  const kind = p.params.type;
+  const badge = (cls, text, tip) => `<em class="watch${cls}" title="${esc(tip)}"><i class="dot"></i>${esc(t(text))}</em>`;
+  const checked = (at) => at ? " · " + t("overview.watch_checked", { ago: agoText(new Date(at)) }) : "";
+  if (p.watch) {
+    // Yerel hedef: makinedeki servis izler (live: anlık, periodic: ağ klasörü, düzenli kontrol)
+    const w = p.watch;
+    if (w.mode === "live") return badge("", "overview.watch_live", t("overview.watch_local_tip") + checked(w.checked_at));
+    if (w.mode === "periodic") return badge(" periodic", "overview.watch_periodic", t("overview.watch_periodic_tip") + checked(w.checked_at));
+    if (w.mode === "unreachable") return badge(" warn", "overview.watch_unreachable", t("overview.watch_local_tip"));
+    return badge(" warn", "overview.watch_down", t("overview.watch_local_tip"));
+  }
   const w = ((overview && overview.watch) || []).find((x) => x.kind === kind);
   if (!w) return "";
   const down = w.status !== "ok" || !w.checked_at || secondsSince(w.checked_at) > WATCH_STALE;
-  const tip = t("target." + kind + ".label") + (w.checked_at ? " · " + t("overview.watch_checked", { ago: agoText(new Date(w.checked_at)) }) : "");
-  return `<em class="watch${down ? " warn" : ""}" title="${esc(tip)}"><i class="dot"></i>${esc(t(down ? "overview.watch_down" : "overview.watch_live"))}</em>`;
+  return badge(down ? " warn" : "", down ? "overview.watch_down" : "overview.watch_live", t("target." + kind + ".label") + checked(w.checked_at));
 }
 // "X sn önce" yazıları her saniye güncellenir (sayfa yeniden çizilmeden)
 function tickSince() {

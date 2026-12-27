@@ -8,6 +8,7 @@ kodunu API ile paylaşır. Her şirketin her bulut hesabı (pCloud, Drive) için
   Drive 30 saniyede bir sorulur. 6 saatte bir de tam liste alınıp karşılaştırılır (kaçan olay kalmasın).
 - Silinen bir yedek dosyası GRACE saniye beklenir: aynı adla yenisi gelirse üstüne yazılmıştır, silme sayılmaz.
 - Sistemin kendi silmeleri (saklama kuralı, panelden silme: expected_deletions) sayılmaz.
+- Servisler de yerel hedeflerdeki silmeleri bildirir (/machine/deletions); aynı sayma ve sorun kodu kullanılır.
 - Sayılan silmeler deleted_copies'e yazılır; işin "backups_deleted" sorunu açılır (tek bildirim) ya da açıksa sayısı
   güncellenir (bildirim yok). Panel sayıyı canlı gösterir. Dosyalar geri gelirse (çöp kutusundan) sorun kapanır.
 
@@ -46,6 +47,67 @@ def now_text():
 def backup_path(rel):
     # Servisin yazdığı bir yedek dosyası mı: ilk klasör tarih klasörü (2026-12-07_02-00-00)
     return "/" in rel and api.BACKUP_FOLDER.match(rel.split("/", 1)[0]) is not None
+
+
+# ---- sayma ve sorun (bulut izleyicisi ve servislerin yerel bildirimi (/machine/deletions) ortak kullanır) ----
+def record_deleted(db, account_id, kind, machine_id, job_id, source, target, rels):
+    """Silinen yedek dosyaları: yedek olmayanlar, sistemin kendi silmeleri ve zaten bilinenler ayıklanır, kalanlar
+    deleted_copies'e yazılır ve işin sorunu açılır / sayısı güncellenir. Eklenen yolları döndürür."""
+    rels = [rel for rel in dict.fromkeys(rels) if isinstance(rel, str) and backup_path(rel)]
+    since = (datetime.now() - timedelta(hours=EXPECTED_HOURS)).isoformat(timespec="seconds")
+    expected = set(db.scalars(select(ExpectedDeletion.folder).where(
+        ExpectedDeletion.machine_id == machine_id, ExpectedDeletion.target_type == kind,
+        ExpectedDeletion.target == target, ExpectedDeletion.created_at >= since)))
+    rels = [rel for rel in rels if rel.split("/", 1)[0] not in expected]
+    known = set(db.scalars(select(DeletedCopy.path).where(
+        DeletedCopy.machine_id == machine_id, DeletedCopy.target_type == kind, DeletedCopy.target == target)))
+    rels = [rel for rel in rels if rel not in known]
+    if not rels:
+        return []
+    for rel in rels:
+        db.add(DeletedCopy(machine_id=machine_id, job_id=job_id, target_type=kind, target=target, path=rel,
+                           deleted_at=now_text()))
+    db.flush()
+    update_problem(db, account_id, kind, machine_id, job_id, source, target, last=rels[-1])
+    log.warning("%d backup file(s) deleted outside the panel: %s %s", len(rels), kind, target)
+    return rels
+
+
+def record_restored(db, account_id, kind, machine_id, job_id, source, target, rels):
+    """Silinen dosyalar geri geldi: listeden çıkar, sorunu güncelle (hepsi geldiyse kapanır)"""
+    rels = [rel for rel in rels if isinstance(rel, str)]
+    if not rels:
+        return
+    result = db.execute(delete(DeletedCopy).where(
+        DeletedCopy.machine_id == machine_id, DeletedCopy.target_type == kind, DeletedCopy.target == target,
+        DeletedCopy.path.in_(rels)))
+    if result.rowcount:
+        update_problem(db, account_id, kind, machine_id, job_id, source, target)
+
+
+def update_problem(db, account_id, kind, machine_id, job_id, source, target, last=None):
+    # Sorunun sayısı deleted_copies'ten; açık değilse açılır (tek bildirim), açıksa sadece güncellenir.
+    # Hiç silinen kalmadıysa (hepsi geri geldi) kapanır ("geri geldi" bildirimi).
+    count = db.scalar(select(func.count()).select_from(DeletedCopy).where(
+        DeletedCopy.machine_id == machine_id, DeletedCopy.job_id == job_id))
+    problem = db.get(Problem, (machine_id, KIND, job_id))
+    machine = db.get(Machine, machine_id)
+    job_text = source + " -> " + target
+    rows = [("mail.row.source", source, True), ("mail.row.target", {"target": target, "type": kind}, True)]
+    if count == 0:
+        if problem is not None:
+            api.close_problem(db, account_id, machine_id, machine.name, KIND, job_id, job_text, rows)
+        return
+    params = dict((problem.params or {}) if problem is not None else {}, count=count, target=target, type=kind,
+                  job=job_text)
+    if last is not None:
+        params.update(last_at=now_text(), last_path=last)
+    if problem is None:
+        api.open_problem(db, account_id, machine_id, machine.name, KIND, job_id, job_text,
+                         rows + [("mail.row.deleted", str(count), False)], params)
+    else:
+        problem.params = params
+
 
 
 class Watch(threading.Thread):
@@ -201,73 +263,25 @@ class Watch(threading.Thread):
         return None
 
     def count(self, paths):
-        """Silinen yedek dosyaları: sistemin kendi silmeleri ve yedek olmayan dosyalar ayıklanır, kalanlar sorunun
-        sayısına eklenir"""
+        """Silinen yedek dosyaları: hedefin sahibine (iş ya da arşiv) göre sayılır"""
         by_target = {}
         for target, rel in paths:
-            if backup_path(rel):
-                by_target.setdefault(target, []).append(rel)
-        since = (datetime.now() - timedelta(hours=EXPECTED_HOURS)).isoformat(timespec="seconds")
+            by_target.setdefault(target, []).append(rel)
         for target, rels in by_target.items():
             with Session() as db, db.begin():
                 owner = self.owner(db, target)
                 if owner is None:
                     continue
-                machine_id, job_id, source = owner
-                expected = set(db.scalars(select(ExpectedDeletion.folder).where(
-                    ExpectedDeletion.machine_id == machine_id, ExpectedDeletion.target_type == self.kind,
-                    ExpectedDeletion.target == target, ExpectedDeletion.created_at >= since)))
-                rels = [rel for rel in rels if rel.split("/", 1)[0] not in expected]
-                known = set(db.scalars(select(DeletedCopy.path).where(
-                    DeletedCopy.machine_id == machine_id, DeletedCopy.target_type == self.kind,
-                    DeletedCopy.target == target)))
-                rels = [rel for rel in rels if rel not in known]
-                if not rels:
-                    continue
-                for rel in rels:
-                    db.add(DeletedCopy(machine_id=machine_id, job_id=job_id, target_type=self.kind, target=target,
-                                       path=rel, deleted_at=now_text()))
-                    self.deleted.add((target, rel))
-                db.flush()
-                self.update_problem(db, machine_id, job_id, source, target, last=rels[-1])
-                log.warning("%d backup file(s) deleted outside the panel: %s %s", len(rels), self.kind, target)
-
-    def update_problem(self, db, machine_id, job_id, source, target, last=None):
-        # Sorunun sayısı deleted_copies'ten; açık değilse açılır (tek bildirim), açıksa sadece güncellenir.
-        # Hiç silinen kalmadıysa (hepsi geri geldi) kapanır ("geri geldi" bildirimi).
-        count = db.scalar(select(func.count()).select_from(DeletedCopy).where(
-            DeletedCopy.machine_id == machine_id, DeletedCopy.job_id == job_id))
-        problem = db.get(Problem, (machine_id, KIND, job_id))
-        machine = db.get(Machine, machine_id)
-        job_text = source + " -> " + target
-        rows = [("mail.row.source", source, True), ("mail.row.target", {"target": target, "type": self.kind}, True)]
-        if count == 0:
-            if problem is not None:
-                api.close_problem(db, self.account_id, machine_id, machine.name, KIND, job_id, job_text, rows)
-            return
-        params = dict((problem.params or {}) if problem is not None else {}, count=count, target=target,
-                      type=self.kind, job=job_text)
-        if last is not None:
-            params.update(last_at=now_text(), last_path=last)
-        if problem is None:
-            api.open_problem(db, self.account_id, machine_id, machine.name, KIND, job_id, job_text,
-                             rows + [("mail.row.deleted", str(count), False)], params)
-        else:
-            problem.params = params
+                added = record_deleted(db, self.account_id, self.kind, *owner, target, rels)
+                self.deleted.update((target, rel) for rel in added)
 
     def restored(self, target, rel):
         # Silinen dosya geri geldi (çöp kutusundan): listeden çıkar, sorunu güncelle
         self.deleted.discard((target, rel))
         with Session() as db, db.begin():
             owner = self.owner(db, target)
-            if owner is None:
-                return
-            machine_id, job_id, source = owner
-            result = db.execute(delete(DeletedCopy).where(
-                DeletedCopy.machine_id == machine_id, DeletedCopy.target_type == self.kind,
-                DeletedCopy.target == target, DeletedCopy.path == rel))
-            if result.rowcount:
-                self.update_problem(db, machine_id, job_id, source, target)
+            if owner is not None:
+                record_restored(db, self.account_id, self.kind, *owner, target, [rel])
 
     # ---- döngü ----
     def step(self):

@@ -2082,6 +2082,32 @@ def retention_check(body: dict = Body(), machine_id: str = Depends(require_machi
         return {"retention": retention_plan(db, job)}
 
 
+@app.post("/machine/deletions")
+def local_deletions(body: dict = Body(), machine_id: str = Depends(require_machine)):
+    # Servis: yerel (ya da ağdaki) hedefteki yedekler panelin dışından silindi ya da geri geldi.
+    # Body: {job_id, target, deleted: [yol], restored: [yol]}; yol: "2026-12-07_02-00-00/alt/a.txt.zip".
+    # Sayma ve sorun bulut izleyicisiyle aynı kodla (watcher.py): tek bildirim, panelde canlı sayı, "Bilerek sildim".
+    import watcher
+    deleted, restored = body.get("deleted") or [], body.get("restored") or []
+    if not isinstance(deleted, list) or not isinstance(restored, list) or len(deleted) > 5000 or len(restored) > 5000:
+        raise HTTPException(400, "invalid_body")
+
+    def clean(items):
+        return [i for i in items if isinstance(i, str) and 0 < len(i) <= 2000 and ".." not in i.split("/")]
+
+    with Session() as db, db.begin():
+        job = db.get(Job, body.get("job_id")) if isinstance(body.get("job_id"), int) else None
+        machine = db.get(Machine, machine_id)
+        if (job is None or job.machine_id != machine_id or job.target_type != "local" or job.target != body.get("target")
+                or machine.account_id is None):
+            raise HTTPException(404, "job_not_found")
+        watcher.record_restored(db, machine.account_id, "local", machine_id, job.id, job.source, job.target,
+                                clean(restored))
+        watcher.record_deleted(db, machine.account_id, "local", machine_id, job.id, job.source, job.target,
+                               clean(deleted))
+    return {"saved": True}
+
+
 @app.post("/machine/retention/done")
 def retention_done(body: dict = Body(), machine_id: str = Depends(require_machine)):
     # Servis: en eski yedeğin klasörü silindi, gereken dosyalar bir sonrakine taşındı. Body: {job_id, source, target,
@@ -3729,6 +3755,23 @@ def acknowledge_deletions(body: dict = Body(), account_id: int = Depends(require
     return {"acknowledged": len(rows)}
 
 
+LOCAL_WATCH_STALE = 180   # servis bu kadar saniyedir durum göndermediyse yerel izleme "durdu" sayılır
+
+
+def local_watch_state(db, machine_id, target, now):
+    """Yerel hedefin izleme durumu: live (anlık), periodic (ağ klasörü: 6 saatte bir ve her yedekten önce),
+    unreachable (hedefe ulaşılamıyor), down (servis haber vermiyor ya da izleme yapamayan eski sürüm)"""
+    row = db.get(MachineStatus, machine_id)
+    state = ((row.status or {}).get("watch") or {}).get(target) if row is not None else None
+    try:
+        fresh = row is not None and (now - datetime.fromisoformat(row.updated_at)).total_seconds() < LOCAL_WATCH_STALE
+    except (TypeError, ValueError):
+        fresh = False
+    if not fresh or not isinstance(state, dict) or state.get("mode") not in ("live", "periodic", "unreachable"):
+        return {"mode": "down", "checked_at": None}
+    return {"mode": state["mode"], "checked_at": state.get("checked_at")}
+
+
 @app.get("/overview")
 def overview(account_id: int = Depends(require_login)):
     # Panel: açık sorunlar, son 14 günün çalışmaları ve olayları (olaylar en yeni önce, en fazla OVERVIEW_EVENTS tane).
@@ -3753,13 +3796,21 @@ def overview(account_id: int = Depends(require_login)):
                  if w.kind in watched]
         missing = sorted(set(cloud.cloud_kinds()) & watched - {w["kind"] for w in watch})
         watch += [{"kind": kind, "status": None, "checked_at": None, "error": None} for kind in missing]
+        # Yerel hedeflerde silinme: servis izler, durumunu 5 saniyede bir gönderir (status.watch)
+        local = {}
+        for p, _, job in problems:
+            if p.kind == "backups_deleted" and (p.params or {}).get("type") == "local":
+                local[(p.machine_id, p.job_id)] = local_watch_state(db, p.machine_id, (p.params or {}).get("target"),
+                                                                    now)
     return {
         "watch": watch,
         "now": now.isoformat(timespec="seconds"),
         # job: işin şu anki "kaynak -> hedef" yazısı (makinenin kendisiyle ilgili sorunda boş)
         "problems": [{"machine_id": p.machine_id, "machine_name": name, "kind": p.kind, "job_id": p.job_id,
                       "job": job.source + " -> " + job.target if job else "", "opened_at": p.opened_at,
-                      "params": p.params or {}} for p, name, job in problems],
+                      "params": p.params or {}, **({"watch": local[(p.machine_id, p.job_id)]}
+                                                   if (p.machine_id, p.job_id) in local else {})}
+                     for p, name, job in problems],
         "runs": [{"machine_id": r.machine_id, "job_id": r.job_id, "started": r.started, "finished": r.finished,
                   "files": r.files, "failed": r.failed} for r in runs],
         "events": [{"machine_id": e.machine_id, "machine_name": name, "time": e.time, "kind": e.kind, "job": e.job,

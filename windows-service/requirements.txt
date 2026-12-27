@@ -9,3 +9,4 @@ ordered-set
 pystray
 pillow
 cryptography
+watchdog

@@ -16,7 +16,7 @@ rem Gereken: Visual Studio Build Tools ("Desktop development with C++"). Nuitka 
 python -m nuitka --standalone --assume-yes-for-downloads ^
   --output-dir=build\nuitka --output-filename=superbackup-service.exe ^
   --windows-icon-from-ico=build\superbackup.ico ^
-  --include-package=targets --include-module=win32timezone ^
+  --include-package=targets --include-module=win32timezone --include-module=local_watch ^
   --company-name=SuperBackup --product-name="SuperBackup Service" ^
   --file-version=1.1.0 --product-version=1.1.0 --file-description="SuperBackup Service" ^
   "%~dp0..\service\service.py" || goto :error

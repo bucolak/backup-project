@@ -772,6 +772,8 @@ form.srow { flex-direction: unset; }
 .prob .watch .dot { background: var(--good); width: 6px; height: 6px; }
 .prob .watch.warn { background: var(--warn-soft); color: var(--warn); }
 .prob .watch.warn .dot { background: var(--warn-c); }
+.prob .watch.periodic { background: var(--line, #e5e7eb); color: var(--muted); }
+.prob .watch.periodic .dot { background: var(--muted); }
 .prob.deleted > .dot { margin-top: 6px; }
 .prob.deleted > .dot { background: var(--danger); }
 .del-live { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; margin: 3px 0 1px; color: var(--muted); font-size: 13px; }
