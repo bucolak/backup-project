@@ -391,3 +391,44 @@ class BackupKey(Base):
     folder: Mapped[str] = mapped_column(Text)
     sealed: Mapped[str] = mapped_column(Text)
     created_at: Mapped[str] = mapped_column(Text)
+
+
+class WatchState(Base):
+    # Silinme izleyicisi (watcher.py): her şirketin her bulut hesabı için. cursor: bulutun değişiklik akışında kalınan
+    # yer (pCloud diffid, Drive sayfa işareti); status: ok / error; checked_at: buluta en son ne zaman bakıldı
+    # (panelde "canlı izleniyor · son kontrol"); full_at: en son tam karşılaştırma
+    __tablename__ = "watch_states"
+    account_id: Mapped[int] = mapped_column(Integer, ForeignKey("accounts.id", ondelete="CASCADE"), primary_key=True)
+    kind: Mapped[str] = mapped_column(Text, primary_key=True)
+    cursor: Mapped[str | None] = mapped_column(Text)
+    status: Mapped[str | None] = mapped_column(Text)
+    error: Mapped[str | None] = mapped_column(Text)
+    checked_at: Mapped[str | None] = mapped_column(Text)
+    full_at: Mapped[str | None] = mapped_column(Text)
+
+
+class ExpectedDeletion(Base):
+    # Sistemin kendi yapacağı silmeler: saklama kuralının en eski yedeği, panelden silinen iş ya da arşiv yedekleri.
+    # İzleyici bu tarih klasörlerindeki silmeleri alarm saymaz (24 saat geçerli).
+    __tablename__ = "expected_deletions"
+    __table_args__ = {"sqlite_autoincrement": True}
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    machine_id: Mapped[str] = mapped_column(Text)
+    target_type: Mapped[str] = mapped_column(Text)
+    target: Mapped[str] = mapped_column(Text)
+    folder: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[str] = mapped_column(Text)
+
+
+class DeletedCopy(Base):
+    # Panelin dışından silinen yedek dosyaları (path: hedefin içindeki yol, tarih klasörüyle). "Bilerek sildim"
+    # denince katalogdan da çıkar; dosya geri gelirse (çöp kutusundan) kalkar. job_id: işin numarası (arşivse 0).
+    __tablename__ = "deleted_copies"
+    __table_args__ = {"sqlite_autoincrement": True}
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    machine_id: Mapped[str] = mapped_column(Text, index=True)
+    job_id: Mapped[int] = mapped_column(Integer)
+    target_type: Mapped[str] = mapped_column(Text)
+    target: Mapped[str] = mapped_column(Text)
+    path: Mapped[str] = mapped_column(Text)
+    deleted_at: Mapped[str] = mapped_column(Text)

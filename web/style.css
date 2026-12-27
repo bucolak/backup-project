@@ -142,6 +142,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
 @keyframes shake { 0%, 100% { transform: translateX(0); } 20% { transform: translateX(-6px); } 40% { transform: translateX(6px); }
   60% { transform: translateX(-4px); } 80% { transform: translateX(4px); } }
 @media (prefers-reduced-motion: reduce) {
+  .del-live .n.live, .del-live .n.grew { animation: none; }
   .busy::after { animation: none; border-right-color: currentColor; }
   .shake { animation: flash .6s ease-out; }
 }
@@ -765,6 +766,27 @@ form.srow { flex-direction: unset; }
 .prob > .ic, .prob > div { grid-row: span 2; }
 .prob .go { grid-column: 3; justify-self: end; margin-top: 6px; }
 .prob + .prob { border-top: 1px solid var(--line); }
+/* Silinme izleme: kutunun başlığında "canlı izleniyor", silinen yedek satırında canlı sayaç */
+.prob .watch { display: inline-flex; align-items: center; gap: 5px; padding: 1px 8px; border-radius: 999px;
+  background: var(--good-soft); color: var(--good-fg); font-size: 11.5px; font-weight: 500; font-style: normal; cursor: default; }
+.prob .watch .dot { background: var(--good); width: 6px; height: 6px; }
+.prob .watch.warn { background: var(--warn-soft); color: var(--warn); }
+.prob .watch.warn .dot { background: var(--warn-c); }
+.prob.deleted > .dot { margin-top: 6px; }
+.prob.deleted > .dot { background: var(--danger); }
+.del-live { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; margin: 3px 0 1px; color: var(--muted); font-size: 13px; }
+.del-live > span { display: inline; }
+.del-live .n { font-size: 16px; font-weight: 700; color: var(--bad-fg); }
+/* Silme sürerken sayının üstünden ışık dalgası geçer; sayı artınca yeni sayı aşağıdan kayarak gelir */
+.del-live .n.live { background: linear-gradient(100deg, var(--bad-fg) 35%, #f87171 50%, var(--bad-fg) 65%) 0 0 / 250% 100%;
+  -webkit-background-clip: text; background-clip: text; color: transparent; animation: shimmer 1.8s linear infinite; }
+.del-live .n.grew { display: inline-block; animation: count-up .35s ease-out, shimmer 1.8s linear infinite; }
+@keyframes shimmer { from { background-position: 100% 0; } to { background-position: -150% 0; } }
+@keyframes count-up { from { transform: translateY(60%); opacity: 0; } to { transform: none; opacity: 1; } }
+.prob .acts { grid-column: 3; justify-self: end; display: flex; gap: 6px; margin-top: 6px; }
+.dot.pulse { background: var(--danger); animation: pulse 1.2s ease-in-out infinite; }
+@keyframes pulse { 50% { opacity: .25; } }
+@media (prefers-reduced-motion: reduce) { .dot.pulse { animation: none; } }
 .prob .ic { margin-top: 2px; }
 .prob b { display: block; font-weight: 600; }
 .prob span { display: block; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }

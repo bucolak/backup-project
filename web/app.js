@@ -3226,6 +3226,68 @@ setInterval(() => {
   if (!$("settings-view").hidden && !$("pane-machines").hidden) { loadEnroll(); loadMachines(); }
 }, 10000);
 
+// ---- Silinme izleme ----
+// Bulut hedeflerindeki yedekler panelin dışından silinirse "backups_deleted" sorunu açılır (tek bildirim). Satırdaki
+// sayı canlı artar; son 2 dakikada silinme olduysa kırmızı nokta yanıp söner ("silme devam ediyor"). Kutunun
+// başlığında izleyicinin durumu: "Canlı izleniyor · son kontrol 4 sn önce" (izleyici 3 dakikadır haber vermediyse uyarı).
+const DELETE_ONGOING = 120;   // saniye
+const WATCH_STALE = 180;
+const secondsSince = (time) => Math.max(0, Math.round((apiNow() - new Date(time)) / 1000));
+function deletionOngoing(p) { return p.params.last_at && secondsSince(p.params.last_at) < DELETE_ONGOING; }
+// Sayı arttığında yeni sayı aşağıdan kayarak gelir (bir önceki sayı burada tutulur)
+const lastDeletedCount = {};
+function deletionRow(p) {
+  const ongoing = deletionOngoing(p);
+  const key = p.machine_id + "/" + p.job_id;
+  const count = Number(p.params.count || 0);
+  const grew = key in lastDeletedCount && count > lastDeletedCount[key];
+  lastDeletedCount[key] = count;
+  const last = p.params.last_at;
+  const tip = p.params.last_path ? t("problem.backups_deleted.last_path", { path: p.params.last_path }) : "";
+  return `
+      <div class="prob deleted" title="${esc(tip)}">
+        <i class="dot ${ongoing ? "pulse" : "bad"}"></i>
+        <div><b>${esc(t("problem.backups_deleted.title"))}</b>
+          <div class="del-live"><span class="n${ongoing ? " live" : ""}${grew ? " grew" : ""}">${esc(String(count))}</span>${esc(t("problem.backups_deleted.files"))}${last
+            ? ` · <span data-since="${esc(last)}" data-text="problem.backups_deleted.last">${esc(t("problem.backups_deleted.last", { ago: agoText(new Date(last)) }))}</span>` : ""}</div>
+          <span>${esc(p.machine_name)} · ${esc(p.job)}</span></div>
+        <small>${watchBadge(p.params.type) || esc(durationText(apiNow() - new Date(p.opened_at)))}</small>
+        <span class="acts">
+          <button class="edit ack" type="button" data-machine="${esc(p.machine_id)}" data-job="${p.job_id}">${esc(t("problem.backups_deleted.ack"))}</button>
+          ${p.job_id ? `<button class="edit go" type="button" data-job="${p.job_id}">${esc(t("overview.go_to_job"))}</button>` : ""}
+        </span>
+      </div>`;
+}
+// Satırdaki izleme etiketi: o bulut canlı izleniyor mu?
+function watchBadge(kind) {
+  const w = ((overview && overview.watch) || []).find((x) => x.kind === kind);
+  if (!w) return "";
+  const down = w.status !== "ok" || !w.checked_at || secondsSince(w.checked_at) > WATCH_STALE;
+  const tip = t("target." + kind + ".label") + (w.checked_at ? " · " + t("overview.watch_checked", { ago: agoText(new Date(w.checked_at)) }) : "");
+  return `<em class="watch${down ? " warn" : ""}" title="${esc(tip)}"><i class="dot"></i>${esc(t(down ? "overview.watch_down" : "overview.watch_live"))}</em>`;
+}
+// "X sn önce" yazıları her saniye güncellenir (sayfa yeniden çizilmeden)
+function tickSince() {
+  document.querySelectorAll("[data-since]").forEach((el) => {
+    el.textContent = t(el.dataset.text, { ago: agoText(new Date(el.dataset.since)) });
+  });
+}
+setInterval(tickSince, 1000);
+// Silme sürerken genel bakış 3 saniyede bir yenilenir (normalde 10)
+setInterval(() => {
+  if (loggedIn && overview && overview.problems.some((p) => p.kind === "backups_deleted" && deletionOngoing(p))) loadOverview();
+}, 3000);
+function acknowledgeDeletions(button) {
+  askConfirm({ title: t("problem.backups_deleted.ack_title"), text: t("problem.backups_deleted.ack_text"),
+    ok: t("problem.backups_deleted.ack"), danger: false })
+    .then((ok) => {
+      if (!ok) return;
+      fetch(API_URL + "/problems/backups-deleted/ack", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ machine_id: button.dataset.machine, job_id: Number(button.dataset.job) }) })
+        .then((response) => { if (response.ok) loadOverview(); }).catch(() => {});
+    });
+}
+
 // Sayıdan sonra gelen iyelik eki ("3'ü", "5'i", "2'si"). Ekler dil dosyasındaki "number.suffix" bilgisinden;
 // dilde böyle bir ek yoksa (bilgi yoksa) sayı olduğu gibi döner.
 function possessive(n) {
@@ -3364,8 +3426,9 @@ function renderOverview() {
 
   // Sorunlar (hata veren işler ve sessiz hatalar: çalışmayan, uzun süredir başarılı olmayan işler, ulaşılamayan makineler)
   $("ov-prob-note").textContent = problems ? t("overview.problems_note") : "";
+  
   $("ov-problems").innerHTML = problems
-    ? overview.problems.map((p) => `
+    ? overview.problems.map((p) => p.kind === "backups_deleted" ? deletionRow(p) : `
       <div class="prob">
         ${icon(WARN_PROBLEMS.includes(p.kind) ? "warn" : "bad", WARN_PROBLEMS.includes(p.kind) ? "warn" : "bad")}
         <div><b>${esc(p.machine_name)} · ${esc(t("problem." + p.kind + ".title"))}</b>
@@ -3533,6 +3596,8 @@ $("ov-summary").addEventListener("click", (e) => {
 $("ov-all-machines").addEventListener("click", () => { currentSettings = "machines"; showTab("settings"); });
 $("ov-add-machine").addEventListener("click", () => { currentSettings = "machines"; showTab("settings"); });
 $("ov-problems").addEventListener("click", (e) => {
+  const ack = e.target.closest(".ack");
+  if (ack) { acknowledgeDeletions(ack); return; }
   const btn = e.target.closest(".go");
   if (btn) goToJob(Number(btn.dataset.job));
 });

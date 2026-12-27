@@ -76,3 +76,80 @@ def open_file(access, target, rel):
     except requests.RequestException as error:
         raise CloudError("cloud.unreachable", error=str(error))
     return response
+
+
+# ---------------- Silinme izleme (watcher.py) ----------------
+# Olaylar ortak biçimde döner: {"type": "delete", "id"} ya da {"type": "upsert", "id", "name", "parent", "folder"}.
+# drive.file izniyle sadece uygulamanın oluşturduğu dosyalar görünür: yedeklerin hepsi bunlar.
+DRIVE_CHANGES = "https://www.googleapis.com/drive/v3/changes"
+
+
+def _get(access, url, params):
+    try:
+        response = requests.get(url, params=params, headers={"Authorization": "Bearer " + access["access_token"]},
+                                timeout=(TIMEOUT, 120))
+    except requests.RequestException as error:
+        raise CloudError("cloud.unreachable", error=str(error))
+    if response.status_code == 401:
+        raise CloudError("cloud.token_invalid", error=response.text[:200])
+    if response.status_code != 200:
+        raise CloudError("cloud.unreachable", error=response.text[:200])
+    return response.json()
+
+
+def watch_list(access, target):
+    """Hedefin altındaki her şey: {kimlik: (hedefin içindeki yol, klasör mü)}. Hedef klasörü yoksa boş."""
+    parent = "root"
+    for name in [p for p in target.replace("\\", "/").split("/") if p]:
+        escaped = name.replace("\\", "\\\\").replace("'", "\\'")
+        found = _get(access, DRIVE_FILES, {"q": f"name = '{escaped}' and '{parent}' in parents and trashed = false"
+                                                f" and mimeType = '{FOLDER_MIME}'", "fields": "files(id)"}).get("files")
+        if not found:
+            return {}
+        parent = found[0]["id"]
+    items = {parent: ("", True)}
+    folders = [(parent, "")]
+    while folders:
+        folder_id, rel = folders.pop()
+        token = None
+        while True:
+            params = {"q": f"'{folder_id}' in parents and trashed = false", "pageSize": 1000,
+                      "fields": "nextPageToken, files(id, name, mimeType)"}
+            if token:
+                params["pageToken"] = token
+            page = _get(access, DRIVE_FILES, params)
+            for f in page.get("files", []):
+                child = (rel + "/" if rel else "") + f["name"]
+                folder = f.get("mimeType") == FOLDER_MIME
+                items[f["id"]] = (child, folder)
+                if folder:
+                    folders.append((f["id"], child))
+            token = page.get("nextPageToken")
+            if not token:
+                break
+    return items
+
+
+def watch_cursor(access):
+    return _get(access, DRIVE_CHANGES + "/startPageToken", {})["startPageToken"]
+
+
+def watch_changes(access, cursor, wait=30):
+    """cursor'dan sonraki değişiklikler ve yeni cursor. Drive bekletmez: izleyici 30 saniyede bir sorar."""
+    events = []
+    token = cursor
+    while True:
+        page = _get(access, DRIVE_CHANGES, {"pageToken": token, "includeRemoved": "true", "pageSize": 1000,
+                                            "fields": "nextPageToken, newStartPageToken, "
+                                                      "changes(removed, fileId, file(name, parents, trashed, mimeType))"})
+        for change in page.get("changes", []):
+            f = change.get("file") or {}
+            if change.get("removed") or f.get("trashed"):
+                events.append({"type": "delete", "id": change["fileId"]})
+            else:
+                events.append({"type": "upsert", "id": change["fileId"], "name": f.get("name"),
+                               "folder": f.get("mimeType") == FOLDER_MIME, "parent": (f.get("parents") or [None])[0]})
+        if page.get("nextPageToken"):
+            token = page["nextPageToken"]
+            continue
+        return events, page.get("newStartPageToken", token)

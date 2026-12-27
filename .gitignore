@@ -11,6 +11,7 @@ downloads/
 
 # Gizli dosyalar: asla repoya girmesin (sunucuda ve makinelerde oluşur)
 api/backup_key.pem
+api/watch_state/
 api/cloud.key
 api/notification.json
 notification/settings.json

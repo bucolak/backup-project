@@ -28,7 +28,7 @@ from starlette.background import BackgroundTask
 
 # Veritabanı bağlantısı ve tablolar models.py'de (SQLAlchemy)
 from models import (Account, AuthCode, CatalogRun, ChannelCheck, CloudAccount, EnrollCode, Event, Job, JobArchive, JobChannel, JobHealth, Log,
-                    LoginSession, Machine, NotificationRule, BackupKey, MachineStatus, Problem, RemovalCode, RestoreRequest, Run, Session, TrustedDevice)
+                    LoginSession, Machine, NotificationRule, BackupKey, WatchState, ExpectedDeletion, DeletedCopy, MachineStatus, Problem, RemovalCode, RestoreRequest, Run, Session, TrustedDevice)
 import cloud   # şirketlerin bulut hesaplarının token'ları (şifreli)
 
 LOG_RETENTION_DAYS = 30   # API'de kaç günlük log tutulacak
@@ -1973,10 +1973,24 @@ def retention_plan(db, job):
     if count <= job.keep or len(runs) < 2:
         return None
     oldest, following = runs
+    expect_deletion(db, job.machine_id, job.target_type, job.target, [oldest.folder])
     move = [[copy_path(oldest.folder, path, zipped), copy_path(following.folder, path, zipped)]
             for path, (folder, zipped, _, _) in sorted(catalog_state(db, job.id, following.id).items())
             if folder == oldest.folder]
     return {"job_id": job.id, "oldest": oldest.folder, "next": following.folder, "move": move}
+
+
+def expect_deletion(db, machine_id, target_type, target, folders):
+    # Silinme izleyicisine: bu tarih klasörlerini sistem kendisi silecek (saklama kuralı, panelden silme), alarm verme.
+    # 24 saat geçerli; aynı klasör bir günde ikinci kez yazılmaz.
+    since = (datetime.now() - timedelta(hours=24)).isoformat(timespec="seconds")
+    known = set(db.scalars(select(ExpectedDeletion.folder).where(
+        ExpectedDeletion.machine_id == machine_id, ExpectedDeletion.target_type == target_type,
+        ExpectedDeletion.target == target, ExpectedDeletion.created_at >= since)))
+    for folder in folders:
+        if folder not in known:
+            db.add(ExpectedDeletion(machine_id=machine_id, target_type=target_type, target=target, folder=folder,
+                                    created_at=datetime.now().isoformat(timespec="seconds")))
 
 
 def catalog_entry(value):
@@ -2061,7 +2075,7 @@ def report_incomplete(db, job, folder, incomplete):
 def retention_check(body: dict = Body(), machine_id: str = Depends(require_machine)):
     # Servis: yedek bitti ama kaynakta değişiklik yoktu (katalog gönderilmedi). "Son N yedek" ayarı düşürüldüyse
     # fazlalar yine silinsin diye plan sorulur. Body: {job_id, source, target}
-    with Session() as db:
+    with Session() as db, db.begin():   # plan, silinecek klasörü izleyiciye bildirir (yazar)
         job = db.get(Job, body.get("job_id")) if isinstance(body.get("job_id"), int) else None
         if job is None or job.machine_id != machine_id or (job.source, job.target) != (body.get("source"), body.get("target")):
             return {"retention": None}
@@ -2177,6 +2191,7 @@ def request_archive_delete(db, archive):
                              target_type=archive.target_type, kind="delete", status="pending",
                              files=sorted({run["folder"] for run in archive.runs or []}),
                              created_at=datetime.now().isoformat(timespec="seconds"))
+    expect_deletion(db, archive.machine_id, archive.target_type, archive.target, request.files)
     db.add(request)
     db.flush()
     archive.delete_request_id = request.id
@@ -3668,6 +3683,52 @@ def offline_loop():
 OVERVIEW_EVENTS = 100   # genel bakıştaki olay listesinin üst sınırı (son 14 gün)
 
 
+@app.post("/problems/backups-deleted/ack")
+def acknowledge_deletions(body: dict = Body(), account_id: int = Depends(require_confirmed)):
+    # Panel (Genel bakış > Sorunlar): "Bilerek sildim". Body {"machine_id", "job_id"}. Silinen yedekler katalogdan
+    # çıkar (Geri yükle'de görünmez), sorun bildirimsiz kapanır, olay akışına yazılır. Şifre onayı ister: açık kalmış
+    # bir tarayıcıdan biri uyarıyı kapatamasın.
+    machine_id, job_id = body.get("machine_id"), body.get("job_id")
+    if not isinstance(machine_id, str) or not isinstance(job_id, int):
+        raise HTTPException(400, "invalid")
+    with Session() as db, db.begin():
+        machine = db.get(Machine, machine_id)
+        if machine is None or machine.account_id != account_id:
+            raise HTTPException(404, "machine_not_found")
+        rows = db.scalars(select(DeletedCopy).where(DeletedCopy.machine_id == machine_id,
+                                                    DeletedCopy.job_id == job_id)).all()
+        gone = {(row.target_type, row.target, row.path) for row in rows}
+        if job_id:
+            job = db.get(Job, job_id)
+            owners = [(job.target_type, job.target, db.scalars(select(CatalogRun).where(CatalogRun.job_id == job_id)).all())] \
+                if job is not None and job.machine_id == machine_id else []
+        else:
+            owners = []
+        for target_type, target, runs in owners:
+            for run in runs:
+                changed = {path: entry for path, entry in (run.changed or {}).items()
+                           if (target_type, target, copy_path(entry[0], path, entry[1])) not in gone}
+                if len(changed) != len(run.changed or {}):
+                    run.changed = changed
+        for archive in db.scalars(select(JobArchive).where(JobArchive.machine_id == machine_id,
+                                                           JobArchive.account_id == account_id)) if not job_id else []:
+            runs = []
+            for run in archive.runs or []:
+                run = dict(run)
+                run["changed"] = {path: entry for path, entry in (run.get("changed") or {}).items()
+                                  if (archive.target_type, archive.target, copy_path(entry[0], path, entry[1])) not in gone}
+                runs.append(run)
+            archive.runs = runs
+        db.execute(delete(DeletedCopy).where(DeletedCopy.machine_id == machine_id, DeletedCopy.job_id == job_id))
+        problem = db.get(Problem, (machine_id, "backups_deleted", job_id))
+        job_text = ""
+        if problem is not None:
+            job_text = (problem.params or {}).get("job", "")
+            db.delete(problem)
+        add_event(db, account_id, machine_id, "deletions_acknowledged", job_text, {"count": len(rows)})
+    return {"acknowledged": len(rows)}
+
+
 @app.get("/overview")
 def overview(account_id: int = Depends(require_login)):
     # Panel: açık sorunlar, son 14 günün çalışmaları ve olayları (olaylar en yeni önce, en fazla OVERVIEW_EVENTS tane).
@@ -3685,7 +3746,15 @@ def overview(account_id: int = Depends(require_login)):
             select(Event, Machine.name).outerjoin(Machine, Machine.id == Event.machine_id)
             .where(Event.account_id == account_id, Event.time >= since)
             .order_by(Event.time.desc(), Event.id.desc()).limit(OVERVIEW_EVENTS)).all()
+        # Silinme izleyicisi: şirketin bulut hesaplarından bulut işi (ya da arşivi) olanlar
+        watched = set(db.scalars(select(Job.target_type).where(Job.machine_id.in_(own_machines(account_id)))))
+        watch = [{"kind": w.kind, "status": w.status, "checked_at": w.checked_at, "error": w.error}
+                 for w in db.scalars(select(WatchState).where(WatchState.account_id == account_id))
+                 if w.kind in watched]
+        missing = sorted(set(cloud.cloud_kinds()) & watched - {w["kind"] for w in watch})
+        watch += [{"kind": kind, "status": None, "checked_at": None, "error": None} for kind in missing]
     return {
+        "watch": watch,
         "now": now.isoformat(timespec="seconds"),
         # job: işin şu anki "kaynak -> hedef" yazısı (makinenin kendisiyle ilgili sorunda boş)
         "problems": [{"machine_id": p.machine_id, "machine_name": name, "kind": p.kind, "job_id": p.job_id,

@@ -1,0 +1,20 @@
+[Unit]
+Description=BYKUP deletion watcher (cloud targets)
+After=network.target backup-api.service
+
+[Service]
+User=backupapp
+Group=backupapp
+WorkingDirectory=/opt/backup-project/api
+ExecStart=/opt/backup-project/venv/bin/python -u watcher.py
+Restart=always
+RestartSec=10
+# API gibi kısıtlı: yazdığı dosyalar sadece backupapp'in; /tmp'si kendine özel; sistem klasörlerine ve /home'a yazamaz
+UMask=0077
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
