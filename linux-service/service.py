@@ -175,7 +175,7 @@ API_URL = read_json(SERVER_PATH)["api_url"]
 API_CHECK_SECONDS = 30                    # API'ye kaç saniyede bir sorulacak
 STATUS_REPORT_SECONDS = 5                 # durum (sonuçlar ve ilerleme) ve yeni loglar API'ye kaç saniyede bir gönderilecek
 # Sunucudan anlık haber (WebSocket "zil"): bağlıyken işler ve geri yüklemeler zil çalınca hemen alınır, ayrıca kaçan
-# bir haber için SAFETY_CHECK_SECONDS'ta bir sorulur. Bağlı değilken eskisi gibi API_CHECK_SECONDS / STATUS_REPORT_SECONDS.
+# bir haber için SAFETY_CHECK_SECONDS'ta bir tek istekle (/machine/sync) sorulur. Bağlı değilken eskisi gibi API_CHECK_SECONDS / STATUS_REPORT_SECONDS.
 SAFETY_CHECK_SECONDS = 300
 WS_PING_SECONDS = 30                      # bağlantı açıkken kaç saniyede bir "ping" gönderilecek (sunucu "pong" der)
 WS_DEAD_SECONDS = 90                      # sunucudan bu kadar saniye hiçbir şey gelmezse bağlantı ölü sayılır
@@ -507,19 +507,24 @@ def register_machine():
     log.info("log.enrolled", name=answer["name"])
 
 
-def sync_from_api():
+def sync_from_api(sync=False):
     """API'deki işleri alır; config.json'dakilerden farklıysa config.json'ı günceller.
-    config.json değişince reload_config() yeni işleri kendisi okur."""
+    config.json değişince reload_config() yeni işleri kendisi okur.
+    sync=True: WebSocket bağlıyken 5 dakikalık sigorta. İşler, bekleyen geri yüklemeler ve klasör kontrolleri tek
+    istekte gelir (/machine/sync); bekleyen varsa geri yükleme thread'i uyandırılır (o kendi isteğiyle alır)."""
     global api_error
     if machine is None:
         return   # henüz kimlik yok (API'ye kaydolunamadı): register_machine() tekrar deneyecek
 
     # Sadece bu makinenin işlerini iste: API makineyi kimlik başlıklarından tanır
-    request = urllib.request.Request(API_URL + "/jobs", headers=machine_headers())
+    request = urllib.request.Request(API_URL + ("/machine/sync" if sync else "/jobs"), headers=machine_headers())
     try:
         with urllib.request.urlopen(request, timeout=5, context=API_SSL) as response:
             api_jobs = json.loads(response.read().decode("utf-8"))
     except (OSError, ValueError) as error:
+        if sync and isinstance(error, urllib.error.HTTPError) and error.code == 404:
+            restore_waiting.set()   # eski API: /machine/sync yok, eskisi gibi ayrı ayrı sorulur
+            return sync_from_api()
         if not api_error:
             log.error("log.api_unreachable", error=error_info(error))
             api_error = True
@@ -535,6 +540,13 @@ def sync_from_api():
         config = {}
     if not isinstance(config, dict):
         config = {}
+
+    if sync:
+        if not isinstance(api_jobs, dict) or not isinstance(api_jobs.get("jobs"), list):
+            return   # beklenmeyen cevap: işlere dokunulmaz
+        if api_jobs.get("restores") or api_jobs.get("path_checks"):
+            restore_waiting.set()   # kaçan zil: bekleyen geri yükleme / klasör kontrolü var
+        api_jobs = api_jobs["jobs"]
 
     if config.get("jobs") == api_jobs:
         return   # değişiklik yok
@@ -2758,14 +2770,14 @@ def handle_path_checks():
 
 def restore_loop():
     """Ayrı thread: geri yükleme isteklerine ve kaynak klasör kontrollerine bakar (yedeklemeyi bekletmesin diye).
-    Zil çalınca hemen; zil yokken WebSocket bağlıysa SAFETY_CHECK_SECONDS'ta, değilse STATUS_REPORT_SECONDS'ta bir."""
+    Zil çalınca hemen. WebSocket bağlıyken kendisi sormaz: 5 dakikalık sigortayı ana döngünün /machine/sync isteği
+    yapar (bekleyen varsa bu thread'i uyandırır). Bağlı değilken STATUS_REPORT_SECONDS'ta bir sorar."""
     last_check = 0
     while not stopping.is_set():
         restore_waiting.wait(1)
         if stopping.is_set():
             break
-        every = SAFETY_CHECK_SECONDS if ws_connected.is_set() else STATUS_REPORT_SECONDS
-        if restore_waiting.is_set() or time.time() - last_check >= every:
+        if restore_waiting.is_set() or (not ws_connected.is_set() and time.time() - last_check >= STATUS_REPORT_SECONDS):
             restore_waiting.clear()
             last_check = time.time()
             handle_restores()
@@ -2963,11 +2975,12 @@ def run():
             # Zil çaldıysa hemen; yoksa WebSocket bağlıyken SAFETY_CHECK_SECONDS'ta, değilken API_CHECK_SECONDS'ta bir
             every = SAFETY_CHECK_SECONDS if ws_connected.is_set() else API_CHECK_SECONDS
             if jobs_changed.is_set() or time.time() - last_api_check >= every:
+                bell = jobs_changed.is_set()
                 jobs_changed.clear()
                 last_api_check = time.time()
                 if machine is None:
                     register_machine()   # ilk açılışta kurulum koduyla API'ye kaydol (kimlik yoksa)
-                sync_from_api()
+                sync_from_api(sync=ws_connected.is_set() and not bell)   # zil yoksa sigorta: tek istekte hepsi
 
             reload_config()
             now = datetime.now()

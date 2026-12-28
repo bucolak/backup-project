@@ -18,10 +18,10 @@ import urllib.parse
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Optional
+from typing import List, Optional
 
 import requests
-from fastapi import Body, Cookie, Depends, FastAPI, Header, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi import Body, Cookie, Depends, FastAPI, Header, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import Text, cast, delete, event, func, or_, select, update
@@ -819,6 +819,7 @@ def reset_password(response: Response, body: dict = Body(), pending: Optional[st
             setattr(account, name, value)
         db.execute(delete(LoginSession).where(LoginSession.account_id == account_id))
         db.execute(delete(TrustedDevice).where(TrustedDevice.account_id == account_id))
+    panel_recheck(account_id)   # açık paneller hemen kapanır
     response.delete_cookie("pending", **COOKIE)
     return {"changed": True}
 
@@ -827,7 +828,10 @@ def reset_password(response: Response, body: dict = Body(), pending: Optional[st
 def logout(response: Response, session: Optional[str] = Cookie(None)):
     if session:
         with Session() as db, db.begin():
+            row = db.get(LoginSession, token_hash(session))
+            account_id = row.account_id if row is not None else None
             db.execute(delete(LoginSession).where(LoginSession.token_hash == token_hash(session)))
+        panel_recheck(account_id)   # bu oturumun açık SSE bağlantıları hemen kapanır
     response.delete_cookie("session", **COOKIE)
     return {"ok": True}
 
@@ -838,6 +842,7 @@ def logout_all(response: Response, account_id: int = Depends(require_login)):
     with Session() as db, db.begin():
         db.execute(delete(LoginSession).where(LoginSession.account_id == account_id))
         db.execute(delete(TrustedDevice).where(TrustedDevice.account_id == account_id))
+    panel_recheck(account_id)
     response.delete_cookie("session", **COOKIE)
     response.delete_cookie("device", **COOKIE)
     return {"ok": True}
@@ -1140,9 +1145,11 @@ async def machine_ws(websocket: WebSocket):
 #   path_check: bir kaynak klasör kontrolünün sonucu geldi (/path-checks/<id>)
 #   version: panelin dosyaları değişti (sunucu güncellendi): "yeni sürüm var" şeridi. Bağlanınca da bir kez gider.
 # Sekme görünmezken panel bağlantıyı kapatır. Bağlantı açıkken PANEL_KEEPALIVE'da bir boş satır gider (nginx sessiz
-# bağlantıyı kesmesin) ve oturum yeniden kontrol edilir: çıkış yapılınca ya da oturum kapanınca akış biter.
+# bağlantıyı kesmesin). Oturum kontrolü: hesabın oturumları kapatılınca (çıkış, bütün cihazlardan çıkış, şifre
+# değişti) hemen (panel_recheck); süresi dolan oturum için ayrıca PANEL_SESSION_CHECK'te bir. Oturum geçersizse akış biter.
 # Ayrı çalışan izleyicinin (watcher.py) zilleri /internal/ring ile gelir (aşağıda).
 PANEL_KEEPALIVE = 25
+PANEL_SESSION_CHECK = 300
 PANEL_KINDS = ("status", "overview", "logs", "machines", "restore", "path_check")
 panel_listeners = {}   # hesap id -> {dinleyici id: {"queue", "waiting"}} (sadece event loop'un thread'i dokunur)
 
@@ -1212,6 +1219,12 @@ def panel_put(account_id, kind, machine_id=None):
             listener["queue"].put_nowait(item)
 
 
+def panel_recheck(account_id):
+    # Hesabın oturumları kapatıldı: hesabın açık SSE bağlantıları oturumlarını hemen yeniden kontrol eder
+    if account_id is not None and ws_loop is not None and not RING_REMOTE:
+        ws_loop.call_soon_threadsafe(panel_put, account_id, "recheck")
+
+
 def panel_put_all(kind):
     # Bütün hesapların bütün açık panellerine (sürüm değişti)
     for account_id in list(panel_listeners):
@@ -1244,6 +1257,7 @@ async def panel_events(session: Optional[str] = Cookie(None)):
         listener = {"queue": asyncio.Queue(), "waiting": set()}
         listeners = panel_listeners.setdefault(account_id, {})
         listeners[id(listener)] = listener
+        checked = time.monotonic()
         try:
             yield "retry: 5000\n\n"   # koparsa tarayıcı 5 saniye sonra yeniden bağlanır
             yield "event: version\ndata: " + json.dumps({"version": current_panel_version()}) + "\n\n"
@@ -1251,11 +1265,18 @@ async def panel_events(session: Optional[str] = Cookie(None)):
                 try:
                     kind = await asyncio.wait_for(listener["queue"].get(), PANEL_KEEPALIVE)
                 except asyncio.TimeoutError:
-                    try:
-                        await run_in_threadpool(require_login, session)
-                    except HTTPException:
-                        return   # oturum kapandı: akış biter
-                    yield ": keepalive\n\n"
+                    kind = None
+                if kind is None or kind[0] == "recheck":
+                    if kind is not None or time.monotonic() - checked >= PANEL_SESSION_CHECK:
+                        if kind is not None:
+                            listener["waiting"].discard(kind)
+                        checked = time.monotonic()
+                        try:
+                            await run_in_threadpool(require_login, session)
+                        except HTTPException:
+                            return   # oturum kapandı: akış biter
+                    if kind is None:
+                        yield ": keepalive\n\n"
                     continue
                 listener["waiting"].discard(kind)
                 kind, machine_id = kind
@@ -1600,13 +1621,9 @@ def get_jobs(session: Optional[str] = Cookie(None), x_machine_id: Optional[str] 
     else:
         account_id = require_login(session)
         machine_id = None
+    if machine_id is not None:
+        return machine_jobs(machine_id)
     with Session() as db:
-        if machine_id is not None:
-            if db.get(Machine, machine_id).removal_requested_at:
-                return []   # kaldırılıyor: servis yedek almaz (işler bildirim kanalları için sunucuda kalır)
-            jobs = db.scalars(select(Job).where(Job.machine_id == machine_id).order_by(Job.id)).all()
-            # Şifreli işlerde sunucunun açık anahtarı da gider: servis her yedeğin şifresini bununla kilitler
-            return [dict(job_dict(job), backup_key=backup_public_pem()) if job.encrypt else job_dict(job) for job in jobs]
         # Panel: kaldırılmakta olan makinelerin işleri gösterilmez
         removing = select(Machine.id).where(Machine.removal_requested_at.is_not(None))
         jobs = db.scalars(select(Job).where(Job.machine_id.in_(own_machines(account_id)), Job.machine_id.not_in(removing))
@@ -1616,6 +1633,16 @@ def get_jobs(session: Optional[str] = Cookie(None), x_machine_id: Optional[str] 
         for link in db.scalars(select(JobChannel).where(JobChannel.job_id.in_([job.id for job in jobs]))):
             channels.setdefault(link.job_id, []).append(link.channel_id)
     return [dict(job_dict(job), channel_ids=channels.get(job.id, [])) for job in jobs]
+
+
+def machine_jobs(machine_id):
+    # Servisin işleri (GET /jobs ve /machine/sync)
+    with Session() as db:
+        if db.get(Machine, machine_id).removal_requested_at:
+            return []   # kaldırılıyor: servis yedek almaz (işler bildirim kanalları için sunucuda kalır)
+        jobs = db.scalars(select(Job).where(Job.machine_id == machine_id).order_by(Job.id)).all()
+        # Şifreli işlerde sunucunun açık anahtarı da gider: servis her yedeğin şifresini bununla kilitler
+        return [dict(job_dict(job), backup_key=backup_public_pem()) if job.encrypt else job_dict(job) for job in jobs]
 
 
 # ---------------- Yedek şifreleme: sunucunun anahtarı ----------------
@@ -2240,7 +2267,7 @@ def store_status(status, machine_id):
 
 
 @app.get("/status")
-def get_status(machine_id: Optional[str] = None, account_id: int = Depends(require_login)):
+def get_status(machine_id: Optional[List[str]] = Query(None), account_id: int = Depends(require_login)):
     # Panel: bu hesabın makinelerinin son durumu
     # stopped: biri servisi makinede durdurdu ("servis durduruldu" sorunu açık)
     # shutdown_at: bilgisayar normal kapatıldı (boşsa kapatılmadı ya da tekrar açıldı)
@@ -2249,7 +2276,7 @@ def get_status(machine_id: Optional[str] = None, account_id: int = Depends(requi
         query = (select(MachineStatus, Machine.shutdown_at).join(Machine, Machine.id == MachineStatus.machine_id)
                  .where(Machine.account_id == account_id).order_by(MachineStatus.machine_id))
         if machine_id:
-            query = query.where(Machine.id == machine_id)   # zil tek makine için: sadece o (hesabın değilse boş)
+            query = query.where(Machine.id.in_(machine_id))   # zil bu makineler için: sadece onlar (hesabın değilse boş)
         rows = db.execute(query).all()
         stopped = set(db.scalars(select(Problem.machine_id).where(Problem.kind == "stopped",
                                                                    Problem.machine_id.in_([row.machine_id for row, _ in rows]))))
@@ -3559,6 +3586,14 @@ def restore_pending(machine_id: str = Depends(require_machine)):
                  "files": r.files if r.kind == "delete" else None} for r in rows]
 
 
+@app.get("/machine/sync")
+def machine_sync(machine_id: str = Depends(require_machine)):
+    # Servisin 5 dakikalık sigortası (WebSocket bağlıyken zil kaçtıysa diye): işler, bekleyen geri yükleme istekleri ve
+    # klasör kontrolleri tek istekte (önceden üç ayrı istekti)
+    return {"jobs": machine_jobs(machine_id), "restores": restore_pending(machine_id),
+            "path_checks": path_checks_pending(machine_id)}
+
+
 @app.post("/restore/requests/{request_id}/list")
 def restore_list_done(request_id: int, files: list = Body(), machine_id: str = Depends(require_machine)):
     # Servis: istenen dosya listesini gönderdi
@@ -4516,6 +4551,7 @@ def totp_enable(request: Request, body: dict = Body(), account_id: int = Depends
         db.execute(delete(TrustedDevice).where(TrustedDevice.account_id == account_id))
         db.execute(delete(LoginSession).where(LoginSession.account_id == account_id,
                                               LoginSession.token_hash != token_hash(session)))
+    panel_recheck(account_id)   # diğer oturumların panelleri hemen kapanır
     return {"enabled": True, "recovery_codes": codes}
 
 
@@ -4584,6 +4620,7 @@ def change_password(body: dict = Body(), session: Optional[str] = Cookie(None)):
         # Bu hesabın diğer oturumları kapanır (bu oturum açık kalır)
         db.execute(delete(LoginSession).where(LoginSession.account_id == account_id,
                                               LoginSession.token_hash != token_hash(session)))
+    panel_recheck(account_id)   # diğer oturumların panelleri hemen kapanır
     return {"changed": True}
 
 

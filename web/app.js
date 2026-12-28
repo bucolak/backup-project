@@ -304,15 +304,17 @@ function loadStatus() {
     .catch(() => {});   // durum alınamazsa liste eskisi gibi görünür; hata kutusu işler içindir
 }
 // Tek bir makinenin durumu (zil o makine için çaldı: yedek sürerken 5 saniyede bir; bütün makineler sorulmaz)
-function loadMachineStatus(id) {
-  return fetch(API_URL + "/status?machine_id=" + encodeURIComponent(id))
+function loadMachineStatus(ids) {
+  // Sadece bu makinelerin durumu (zil): /status?machine_id=a&machine_id=b
+  return fetch(API_URL + "/status?" + ids.map((id) => "machine_id=" + encodeURIComponent(id)).join("&"))
     .then((response) => {
       if (!response.ok) throw new Error(t("error.http", { status: response.status }));
       return response.json();
     })
     .then((data) => {
-      if (data.length) statuses[id] = data[0];
-      else delete statuses[id];
+      const got = {};
+      data.forEach((row) => { got[row.machine_id] = row; });
+      ids.forEach((id) => { if (got[id]) statuses[id] = got[id]; else delete statuses[id]; });
       statusesChanged();
     })
     .catch(() => {});
@@ -3275,14 +3277,36 @@ function refreshStatus() {
     if (statusAgain) { statusAgain = false; refreshStatus(); }
   });
 }
-const machineBusy = {}, machineAgain = {};
+// Zilleri topla: yedek sürerken her makine 5 sn'de bir ilerleme zili çaldırır. Panel her zilde hemen sormaz,
+// BELL_GAP_MS içinde gelen zilleri birleştirip tek istek atar: değişen makineler birlikte sorulur, çok fazlaysa hepsi.
+const BELL_GAP_MS = 2000;      // durum zilleri en fazla bu kadar sürede bir sorulur
+const OVERVIEW_GAP_MS = 5000;  // genel bakış (son 14 gün) en fazla bu kadar sürede bir sorulur
+const MANY_MACHINES = 50;      // bundan fazla makine değiştiyse tek tek değil, hepsi sorulur
+const changedMachines = new Set();
+let machineTimer = null, lastMachineLoad = 0, machineBusy = false;
 function refreshMachineStatus(id) {
-  if (machineBusy[id]) { machineAgain[id] = true; return; }
-  machineBusy[id] = true;
-  loadMachineStatus(id).finally(() => {
-    machineBusy[id] = false;
-    if (machineAgain[id]) { machineAgain[id] = false; refreshMachineStatus(id); }
+  changedMachines.add(id);
+  if (machineTimer || machineBusy) return;   // zaten sırada: o istekte o da sorulur
+  machineTimer = setTimeout(flushMachines, Math.max(0, lastMachineLoad + BELL_GAP_MS - Date.now()));
+}
+function flushMachines() {
+  machineTimer = null;
+  const ids = [...changedMachines];
+  changedMachines.clear();
+  if (!ids.length) return;
+  lastMachineLoad = Date.now();
+  if (ids.length > MANY_MACHINES) { refreshStatus(); return; }
+  machineBusy = true;
+  loadMachineStatus(ids).finally(() => {
+    machineBusy = false;
+    if (changedMachines.size) refreshMachineStatus([...changedMachines][0]);   // beklerken gelenler
   });
+}
+let overviewTimer = null;
+function overviewBell() {
+  if (overviewTimer) return;
+  overviewTimer = setTimeout(() => { overviewTimer = null; refreshOverview(); },
+                             Math.max(0, lastOverviewLoad + OVERVIEW_GAP_MS - Date.now()));
 }
 function refreshOverview() {
   lastOverviewLoad = Date.now();
@@ -3311,7 +3335,7 @@ function openEvents() {
     if (id) refreshMachineStatus(id);   // tek makine değişti: sadece o sorulur
     else refreshStatus();
   });
-  events.addEventListener("overview", refreshOverview);
+  events.addEventListener("overview", overviewBell);   // en fazla OVERVIEW_GAP_MS'de bir
   events.addEventListener("logs", () => { if (!$("logs-view").hidden) loadNewLogs(); });   // sadece yeni satırlar
   events.addEventListener("machines", machinesChanged);
   events.addEventListener("restore", () => ringBell("restore"));
