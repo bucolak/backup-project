@@ -22,9 +22,9 @@ from typing import Optional
 
 import requests
 from fastapi import Body, Cookie, Depends, FastAPI, Header, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import Text, cast, delete, func, or_, select, update
+from sqlalchemy import Text, cast, delete, event, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
@@ -1102,6 +1102,81 @@ async def machine_ws(websocket: WebSocket):
             del ws_connections[machine_id]
 
 
+# --- Panele anlık haber: SSE (Server-Sent Events) ---
+# Panel /events adresini açık tutar (tek yönlü: sunucudan tarayıcıya). Hesabın bir makinesinin durumu değişince
+# "status", genel bakışta bir şey değişince (sorun açıldı/kapandı, yeni olay) "overview" gider; panel o zaman sorar
+# (zil: veri yine /status ve /overview'dan gelir). Sekme görünmezken panel bağlantıyı kapatır. Bağlantı açıkken
+# PANEL_KEEPALIVE'da bir boş satır gider (nginx sessiz bağlantıyı kesmesin) ve oturum yeniden kontrol edilir: çıkış
+# yapılınca ya da oturum kapanınca akış biter. Not: ayrı çalışan izleyicinin (watcher.py) açtığı sorunlar zil çalmaz,
+# panel onları 60 saniyelik sigorta sorgusunda görür.
+PANEL_KEEPALIVE = 25
+panel_listeners = {}   # hesap id -> {dinleyici id: {"queue", "waiting"}} (sadece event loop'un thread'i dokunur)
+
+
+def notify_panel(account_id, kind):
+    """Zil: hesabın açık panellerine "kind" haberini gönder (status / overview). Her thread'den çağrılabilir."""
+    if ws_loop is None or account_id is None:
+        return
+    ws_loop.call_soon_threadsafe(panel_put, account_id, kind)
+
+
+def panel_put(account_id, kind):
+    for listener in panel_listeners.get(account_id, {}).values():
+        if kind not in listener["waiting"]:   # aynı haber zaten bekliyorsa bir kez yeter
+            listener["waiting"].add(kind)
+            listener["queue"].put_nowait(kind)
+
+
+@event.listens_for(Session, "after_commit")
+def panel_after_commit(db):
+    # İşlem içinde işaretlenen haberler (db.info["panel"]) kayıt bitince gönderilir: panel hemen sorar, veri hazır olmalı
+    for account_id, kind in db.info.pop("panel", set()):
+        notify_panel(account_id, kind)
+
+
+@event.listens_for(Session, "after_rollback")
+def panel_after_rollback(db):
+    db.info.pop("panel", None)   # kayıt geri alındı: haber gitmez
+
+
+def panel_mark(db, account_id, kind):
+    # Bu işlem kaydedilince (commit) hesabın panellerine "kind" haberi gider
+    if account_id is not None:
+        db.info.setdefault("panel", set()).add((account_id, kind))
+
+
+@app.get("/events")
+async def panel_events(session: Optional[str] = Cookie(None)):
+    account_id = await run_in_threadpool(require_login, session)   # giriş yoksa 401 (tarayıcı yeniden denemez)
+
+    async def stream():
+        listener = {"queue": asyncio.Queue(), "waiting": set()}
+        listeners = panel_listeners.setdefault(account_id, {})
+        listeners[id(listener)] = listener
+        try:
+            yield "retry: 5000\n\n"   # koparsa tarayıcı 5 saniye sonra yeniden bağlanır
+            while True:
+                try:
+                    kind = await asyncio.wait_for(listener["queue"].get(), PANEL_KEEPALIVE)
+                except asyncio.TimeoutError:
+                    try:
+                        await run_in_threadpool(require_login, session)
+                    except HTTPException:
+                        return   # oturum kapandı: akış biter
+                    yield ": keepalive\n\n"
+                    continue
+                listener["waiting"].discard(kind)
+                yield "event: " + kind + "\ndata: {}\n\n"
+        finally:
+            listeners.pop(id(listener), None)
+            if not listeners and panel_listeners.get(account_id) is listeners:
+                del panel_listeners[account_id]
+
+    # X-Accel-Buffering: nginx bu cevabı biriktirmeden hemen iletsin
+    return StreamingResponse(stream(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
 def add_event_log(db, machine_id, account_id, code, params):
     # Panelde yapılan makine işlemleri (eklendi / çıkarıldı) o makinenin loglarına yazılır (kod + değerler)
     db.add(Log(machine_id=machine_id, account_id=account_id, time=datetime.now().isoformat(timespec="milliseconds"),
@@ -1906,6 +1981,11 @@ live_status = {}   # makine id -> {"status", "updated_at", "key" (kalıcı kısm
 live_lock = threading.Lock()
 
 
+def without_time(status):
+    # Durum, gönderim zamanı (updated) olmadan: aynıysa panelin göreceği bir şey değişmemiş demektir
+    return {k: v for k, v in status.items() if k != "updated"} if isinstance(status, dict) else status
+
+
 def status_key(status):
     # Durumun kalıcı kısmının özeti: iki durumun özeti aynıysa veritabanına yeniden yazmaya gerek yok
     jobs = [{k: v for k, v in job.items() if k not in ("pending", "total")} if isinstance(job, dict) else job
@@ -1969,6 +2049,8 @@ def save_status(status: dict = Body(), machine_id: str = Depends(require_machine
         if quick:
             with live_lock:
                 live_status[machine_id] = dict(previous, status=status, updated_at=now_text)
+            if without_time(status) != without_time(previous["status"]):
+                notify_panel(machine.account_id, "status")   # ilerleme değişti: paneller yeniden sorsun
             return {"saved": True, "remove": False}
     with Session() as db, db.begin():
         db.merge(MachineStatus(machine_id=machine_id, updated_at=now_text,
@@ -1988,8 +2070,10 @@ def save_status(status: dict = Body(), machine_id: str = Depends(require_machine
                     close_problem(db, machine.account_id, machine_id, machine.name, "missed", missed.job_id,
                                   job.source + " -> " + job.target if job else "", [], send=False)
             check_status(db, machine_id, status)   # sorun açıldı / düzeldi mi? (bildirim)
+        account_id = machine.account_id
     with live_lock:   # veritabanına yazıldı: bellekteki kayıt da güncellenir
         live_status[machine_id] = {"status": status, "updated_at": now_text, "key": key, "written": time.monotonic()}
+    notify_panel(account_id, "status")
     return {"saved": True, "remove": remove}
 
 
@@ -3601,6 +3685,7 @@ def notify(db, account_id, machine_id, machine_name, kind, details=(), job_id=0,
 
 def add_event(db, account_id, machine_id, kind, job=None, params=None, time=None):
     # Genel bakıştaki olay akışına bir satır: cümle değil olayın türü ve değerleri (panel dil dosyasından yazar)
+    panel_mark(db, account_id, "overview")
     db.add(Event(account_id=account_id, machine_id=machine_id, time=time or datetime.now().isoformat(timespec="seconds"),
                  kind=kind, job=job, params=params or {}))
 

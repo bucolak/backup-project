@@ -289,9 +289,9 @@ function saveJob(method, url, job) {
     .finally(load);
 }
 
-// Makinelerin durumunu API'den al (birkaç saniyede bir)
+// Makinelerin durumunu API'den al (zil gelince; canlı haber yoksa birkaç saniyede bir)
 function loadStatus() {
-  fetch(API_URL + "/status")
+  return fetch(API_URL + "/status")
     .then((response) => {
       if (!response.ok) throw new Error(t("error.http", { status: response.status }));
       return response.json();
@@ -2754,6 +2754,7 @@ const attemptsLeft = (response) => response.headers.get("X-Attempts-Left");
 const AUTH_VIEWS = ["login-view", "signup-view", "code-view", "forgot-view", "reset-view"];
 function showAuth(id, focus) {
   loggedIn = false;
+  closeEvents();
   $("app").hidden = true;
   AUTH_VIEWS.forEach((view) => { $(view).hidden = view !== id; });
   document.querySelectorAll(".login .error").forEach((el) => { el.hidden = true; });
@@ -2976,7 +2977,8 @@ function showApp(firstSettings) {
   loadChannels();
   loadRules();
   load();
-  loadStatus();
+  refreshStatus();
+  openEvents();   // canlı haber
   if (firstSettings) {
     currentSettings = firstSettings;
     showTab("settings");
@@ -3140,7 +3142,61 @@ $("logout-btn").addEventListener("click", () => {
   fetch(API_URL + "/logout", { method: "POST" }).finally(() => location.reload());
 });
 
-setInterval(() => { if (loggedIn) loadStatus(); }, 3000);   // durum 3 saniyede bir yenilenir
+// ---- Canlı haber (SSE) ----
+// Panel /events adresini açık tutar: sunucu bir makinenin durumu değişince "status", genel bakışta bir şey değişince
+// (sorun açıldı/kapandı, yeni olay) "overview" der; panel o zaman sorar (zil: veri yine /status ve /overview'dan gelir).
+// Sekme görünmezken (başka sekmeye geçildi, tarayıcı küçültüldü) bağlantı kapanır ve hiç sorulmaz; sekmeye dönülünce
+// yeniden açılır ve bir kez sorulur. Bağlantı yoksa (kurulamadı ya da koptu) eskisi gibi düzenli sorulur: durum 3 sn'de,
+// genel bakış 10 sn'de bir. Bağlıyken de kaçan bir haber için SAFETY_MS'de bir sorulur (ONLINE_SECONDS'tan kısa olmalı:
+// boştaki makine durum göndermez, "son görülme" bu sorguyla tazelenir).
+const SAFETY_MS = 60000;
+let events = null;            // açık EventSource (yoksa null)
+let eventsTried = 0;          // en son ne zaman bağlanmaya çalışıldı
+let lastStatusLoad = 0, lastOverviewLoad = 0;
+let statusBusy = false, statusAgain = false, overviewBusy = false, overviewAgain = false;
+const eventsLive = () => events !== null && events.readyState === EventSource.OPEN;
+
+// Aynı anda tek istek: sürerken yeni zil gelirse bitince bir kez daha sorulur
+function refreshStatus() {
+  lastStatusLoad = Date.now();
+  if (statusBusy) { statusAgain = true; return; }
+  statusBusy = true;
+  loadStatus().finally(() => {
+    statusBusy = false;
+    if (statusAgain) { statusAgain = false; refreshStatus(); }
+  });
+}
+function refreshOverview() {
+  lastOverviewLoad = Date.now();
+  if (overviewBusy) { overviewAgain = true; return; }
+  overviewBusy = true;
+  loadOverview().finally(() => {
+    overviewBusy = false;
+    if (overviewAgain) { overviewAgain = false; refreshOverview(); }
+  });
+}
+function openEvents() {
+  if (events || !loggedIn || document.hidden) return;
+  eventsTried = Date.now();
+  events = new EventSource(API_URL + "/events");
+  events.addEventListener("open", () => { refreshStatus(); refreshOverview(); });   // bağlanınca: arada kaçanlar
+  events.addEventListener("status", refreshStatus);
+  events.addEventListener("overview", refreshOverview);
+  // Tarayıcı kopan bağlantıya kendisi yeniden bağlanır; vazgeçtiyse (CLOSED: giriş yok, adres yok) bırakılır,
+  // bir süre sonra yeniden denenir
+  events.addEventListener("error", () => { if (events && events.readyState === EventSource.CLOSED) events = null; });
+}
+function closeEvents() {
+  if (events) { events.close(); events = null; }
+}
+document.addEventListener("visibilitychange", () => { if (document.hidden) closeEvents(); else openEvents(); });
+setInterval(() => {
+  if (!loggedIn || document.hidden) return;
+  if (!events && Date.now() - eventsTried >= SAFETY_MS) openEvents();
+  const live = eventsLive();
+  if (Date.now() - lastStatusLoad >= (live ? SAFETY_MS : 3000)) refreshStatus();
+  if (Date.now() - lastOverviewLoad >= (live ? SAFETY_MS : 10000)) refreshOverview();
+}, 1000);
 
 // Açılışta: önce giriş yapılmış mı ve hangi dil (hesabın dili; giriş yoksa varsayılan dil) sorulur,
 // o dilin yazıları alınıp yerleştirilir; sonra giriş yapılmışsa panel, yapılmamışsa giriş ekranı
@@ -3205,7 +3261,7 @@ const monthName = (i) => t("months")[i];      // 0 = ocak
 const weekdayName = (i) => t("weekdays")[i];  // 0 = pazar (Date.getDay sırası)
 
 function loadOverview() {
-  apiJson("/overview")
+  return apiJson("/overview")
     .then((data) => {
       overview = data;
       clockOffset = new Date(data.now) - Date.now();
@@ -3218,11 +3274,10 @@ function loadOverview() {
       $("ov-error").hidden = false;
     });
 }
-// Açık sorun sayısı her sekmede (üst sekmedeki rozet) görünsün diye genel bakış hep yenilenir
+// Genel bakış (açık sorun sayısı her sekmedeki rozette görünür) canlı haberle yenilenir (yukarıda: refreshOverview).
+// Makineler sayfası açıkken: bekleyen kodlar ve yeni eklenen makineler 10 saniyede bir
 setInterval(() => {
   if (!loggedIn) return;
-  loadOverview();
-  // Makineler sayfası açıkken: bekleyen kodlar ve yeni eklenen makineler
   if (!$("settings-view").hidden && !$("pane-machines").hidden) { loadEnroll(); loadMachines(); }
 }, 10000);
 
