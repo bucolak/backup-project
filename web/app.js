@@ -3231,9 +3231,11 @@ $("logout-btn").addEventListener("click", () => {
 // ve "path_check" (bekleyen geri yükleme / klasör kontrolü hemen sorar: waitBell).
 // Sekme görünmezken (başka sekmeye geçildi, tarayıcı küçültüldü) bağlantı kapanır ve hiç sorulmaz; sekmeye dönülünce
 // yeniden açılır ve bir kez sorulur. Bağlantı yoksa (kurulamadı ya da koptu) eskisi gibi düzenli sorulur: durum 3 sn'de,
-// genel bakış 10 sn'de bir. Bağlıyken de kaçan bir haber için SAFETY_MS'de bir sorulur (ONLINE_SECONDS'tan kısa olmalı:
-// boştaki makine durum göndermez, "son görülme" bu sorguyla tazelenir).
-const SAFETY_MS = 60000;
+// genel bakış 10 sn'de bir. Bağlıyken de kaçan bir haber için SAFETY_MS'de bir sorulur. Çevrimiçi kararını API verir
+// (makine bağlanınca / kopunca zil gelir), panel "son görülme"den kendisi hesaplamaz.
+// Sürüm de zille gelir ("version": bağlanınca bir kez ve sunucudaki panel değişince).
+const SAFETY_MS = 300000;
+const RETRY_MS = 60000;       // bağlantı kurulamadıysa bu kadar sonra yeniden denenir
 let events = null;            // açık EventSource (yoksa null)
 let eventsTried = 0;          // en son ne zaman bağlanmaya çalışıldı
 let lastStatusLoad = 0, lastOverviewLoad = 0;
@@ -3298,8 +3300,10 @@ function openEvents() {
   events.addEventListener("open", () => {   // bağlanınca: arada kaçanlar
     refreshStatus();
     refreshOverview();
-    checkPanelVersion();
     if (!$("logs-view").hidden) loadLogs();
+  });
+  events.addEventListener("version", (e) => {
+    try { gotPanelVersion(JSON.parse(e.data).version); } catch (err) { /* bozuk haber: sigorta */ }
   });
   events.addEventListener("status", (e) => {
     let id = null;
@@ -3322,7 +3326,7 @@ function closeEvents() {
 document.addEventListener("visibilitychange", () => { if (document.hidden) closeEvents(); else openEvents(); });
 setInterval(() => {
   if (!loggedIn || document.hidden) return;
-  if (!events && Date.now() - eventsTried >= SAFETY_MS) openEvents();
+  if (!events && Date.now() - eventsTried >= RETRY_MS) openEvents();
   const live = eventsLive();
   if (Date.now() - lastStatusLoad >= (live ? SAFETY_MS : 3000)) refreshStatus();
   if (Date.now() - lastOverviewLoad >= (live ? SAFETY_MS : 10000)) refreshOverview();
@@ -3351,21 +3355,22 @@ function start() {
 }
 start();
 
-// Sunucudaki panel güncellenince açık sekmede şerit çıkar: "Panelin yeni sürümü var. [Yenile]". Açılışta sürüm
-// alınır, dakikada bir ve sekmeye dönülünce tekrar sorulur.
+// Sunucudaki panel güncellenince açık sekmede şerit çıkar: "Panelin yeni sürümü var. [Yenile]". Sürüm SSE ile gelir
+// (bağlanınca ve değişince); bağlantı yoksa eskisi gibi dakikada bir ve sekmeye dönülünce sorulur.
 let panelVersion = null;
+function gotPanelVersion(version) {
+  if (!version) return;
+  if (panelVersion === null) panelVersion = version;
+  else if (version !== panelVersion) $("update-bar").hidden = false;
+}
 function checkPanelVersion() {
+  if (eventsLive()) return;
   fetch(API_URL + "/panel-version", { cache: "no-store" })
     .then((response) => response.json())
-    .then((data) => {
-      if (!data.version) return;
-      if (panelVersion === null) panelVersion = data.version;
-      else if (data.version !== panelVersion) $("update-bar").hidden = false;
-    })
+    .then((data) => gotPanelVersion(data.version))
     .catch(() => {});
 }
-checkPanelVersion();
-setInterval(() => { if (!document.hidden) checkPanelVersion(); }, 60000);   // gizli sekmede sorulmaz
+setInterval(() => { if (!document.hidden) checkPanelVersion(); }, 60000);   // gizli sekmede ve SSE bağlıyken sorulmaz
 document.addEventListener("visibilitychange", () => { if (!document.hidden) checkPanelVersion(); });
 $("update-reload").addEventListener("click", () => location.reload());
 
@@ -3382,7 +3387,6 @@ function enterApp(firstSettings) {
 // (açık sorunlar, son 14 günün çalışmaları, son olaylar). Saatler API'nin saatine göre hesaplanır.
 let overview = null;
 let clockOffset = 0;     // API saati - tarayıcı saati (ms)
-const ONLINE_SECONDS = 120;   // son haber bundan yeniyse makine çevrimiçi sayılır (servis 5 sn'de bir haber verir)
 const pad = (n) => String(n).padStart(2, "0");
 const dayKey = (d) => d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate());
 const apiNow = () => new Date(Date.now() + clockOffset);
@@ -3553,7 +3557,7 @@ function machineState(id) {
   const seen = row ? new Date(row.updated_at) : null;
   // Servis makinede durdurulduysa makine her yerde "Servis durduruldu" görünür (son haber yeni olsa bile çevrimiçi değil)
   const stopped = Boolean(row && row.stopped);
-  const online = !stopped && seen && (apiNow() - seen) / 1000 < ONLINE_SECONDS;
+  const online = !stopped && Boolean(row && row.online);   // API söyler (WebSocket bağlı ya da yeni HTTP haberi)
   const offlineProblem = overview && overview.problems.some((p) => p.machine_id === id && p.kind === "offline");
   const running = row && online && row.status.jobs.some((j) => j.state === "running");
   // Bilgisayar normal kapatıldı (servis kapanırken haber verdi): "offline" yerine "shut down"

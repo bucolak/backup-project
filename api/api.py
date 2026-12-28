@@ -173,10 +173,9 @@ CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline';
        "frame-ancestors 'none'")
 
 
-@app.get("/panel-version")
-def panel_version(response: Response):
-    # Panelin sürümü: web klasöründeki dosyaların adı, boyutu ve değişme zamanından. Açık sekmeler arada sorar;
-    # değişmişse (sunucu güncellendi) "Yeni sürüm var, Yenile" şeridi çıkar. Pull yeterli, yeniden başlatma gerekmez.
+def compute_panel_version():
+    # Panelin sürümü: web klasöründeki dosyaların adı, boyutu ve değişme zamanından. Değişmişse (sunucu güncellendi)
+    # açık panellerde "Yeni sürüm var, Yenile" şeridi çıkar. Pull yeterli, yeniden başlatma gerekmez.
     parts = []
     for folder, _, names in sorted(os.walk(WEB_DIR)):
         for name in sorted(names):
@@ -185,8 +184,34 @@ def panel_version(response: Response):
             except OSError:
                 continue
             parts.append("%s:%d:%d" % (os.path.relpath(os.path.join(folder, name), WEB_DIR), info.st_size, info.st_mtime_ns))
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
+
+
+# Sekmeler sürümü sormaz: API dakikada bir kendisi bakar (offline_loop), değişince panellere "version" zili çalar.
+# SSE'ye bağlanamayan panel eskisi gibi /panel-version'ı sorar (cevap bu önbellekten).
+_panel_version = None
+
+
+def current_panel_version():
+    global _panel_version
+    if _panel_version is None:
+        _panel_version = compute_panel_version()
+    return _panel_version
+
+
+def check_panel_version():
+    global _panel_version
+    version = compute_panel_version()
+    if _panel_version is not None and version != _panel_version and ws_loop is not None:
+        _panel_version = version
+        ws_loop.call_soon_threadsafe(panel_put_all, "version")
+    _panel_version = version
+
+
+@app.get("/panel-version")
+def panel_version(response: Response):
     response.headers["Cache-Control"] = "no-store"
-    return {"version": hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]}
+    return {"version": current_panel_version()}
 
 
 @app.get("/")
@@ -1047,7 +1072,7 @@ async def ws_save_status(websocket, status, machine_id):
     # WebSocket'ten gelen durum POST /status gibi işlenir (veritabanı thread'lerde çalışır). Makine kaldırılıyorsa
     # servise "remove" zili gider: servis durumu normal istekle gönderir, cevaptaki "remove" ile kendini kaldırır.
     try:
-        answer = await run_in_threadpool(save_status, status, machine_id)
+        answer = await run_in_threadpool(store_status, status, machine_id)
     except Exception:
         log.exception("Saving the status sent over WebSocket failed for machine %s", machine_id)
         return
@@ -1074,6 +1099,7 @@ async def machine_ws(websocket: WebSocket):
             await old.close(code=4000)   # 4000: aynı makineden yeni bağlantı geldi
         except Exception:
             pass
+    await run_in_threadpool(online_check, machine_id)   # bağlandı: çevrimdışı görünüyorsa paneller hemen görsün
     try:
         while True:
             text = await asyncio.wait_for(websocket.receive_text(), WS_IDLE_LIMIT)
@@ -1100,6 +1126,7 @@ async def machine_ws(websocket: WebSocket):
     finally:
         if ws_connections.get(machine_id) is websocket:
             del ws_connections[machine_id]
+            await run_in_threadpool(online_check, machine_id)   # koptu: paneller hemen "çevrimdışı" görsün
 
 
 # --- Panele anlık haber: SSE (Server-Sent Events) ---
@@ -1111,6 +1138,7 @@ async def machine_ws(websocket: WebSocket):
 #   machines: makine eklendi, kaldırılıyor, kaldırıldı (/machines, /enroll-codes)
 #   restore: bir geri yükleme / silme isteği bitti (/restore/requests/<id>)
 #   path_check: bir kaynak klasör kontrolünün sonucu geldi (/path-checks/<id>)
+#   version: panelin dosyaları değişti (sunucu güncellendi): "yeni sürüm var" şeridi. Bağlanınca da bir kez gider.
 # Sekme görünmezken panel bağlantıyı kapatır. Bağlantı açıkken PANEL_KEEPALIVE'da bir boş satır gider (nginx sessiz
 # bağlantıyı kesmesin) ve oturum yeniden kontrol edilir: çıkış yapılınca ya da oturum kapanınca akış biter.
 # Ayrı çalışan izleyicinin (watcher.py) zilleri /internal/ring ile gelir (aşağıda).
@@ -1148,7 +1176,7 @@ def remote_ring(account_id, kind):
         session.post(INTERNAL_URL + "/internal/ring", json={"account_id": account_id, "kind": kind},
                      headers={"X-Internal-Key": internal_key()}, timeout=3)
     except requests.RequestException:
-        pass   # API o an kapalı: panel 60 saniyelik sigortada görür
+        pass   # API o an kapalı: panel 5 dakikalık sigortada görür
 
 
 def notify_panel(account_id, kind, machine_id=None):
@@ -1184,6 +1212,12 @@ def panel_put(account_id, kind, machine_id=None):
             listener["queue"].put_nowait(item)
 
 
+def panel_put_all(kind):
+    # Bütün hesapların bütün açık panellerine (sürüm değişti)
+    for account_id in list(panel_listeners):
+        panel_put(account_id, kind)
+
+
 @event.listens_for(Session, "after_commit")
 def panel_after_commit(db):
     # İşlem içinde işaretlenen haberler (db.info["panel"]) kayıt bitince gönderilir: panel hemen sorar, veri hazır olmalı
@@ -1212,6 +1246,7 @@ async def panel_events(session: Optional[str] = Cookie(None)):
         listeners[id(listener)] = listener
         try:
             yield "retry: 5000\n\n"   # koparsa tarayıcı 5 saniye sonra yeniden bağlanır
+            yield "event: version\ndata: " + json.dumps({"version": current_panel_version()}) + "\n\n"
             while True:
                 try:
                     kind = await asyncio.wait_for(listener["queue"].get(), PANEL_KEEPALIVE)
@@ -1224,6 +1259,9 @@ async def panel_events(session: Optional[str] = Cookie(None)):
                     continue
                 listener["waiting"].discard(kind)
                 kind, machine_id = kind
+                if kind == "version":
+                    yield "event: version\ndata: " + json.dumps({"version": current_panel_version()}) + "\n\n"
+                    continue
                 yield "event: " + kind + "\ndata: " + json.dumps({"machine_id": machine_id} if machine_id else {}) + "\n\n"
         finally:
             listeners.pop(id(listener), None)
@@ -2057,6 +2095,38 @@ live_status = {}   # makine id -> {"status", "updated_at", "key" (kalıcı kısm
 live_lock = threading.Lock()
 
 
+# Çevrimiçi kararını API verir (panel kendisi hesaplamaz, yoksa boştaki makine için sık sık sorması gerekirdi):
+# WebSocket'i açıksa çevrimiçi; bağlı değilse (eski servis, proxy) son HTTP durumu ONLINE_SECONDS'tan yeniyse.
+# Değişince (bağlandı, koptu, HTTP haberi kesildi) panellere o makinenin "status" zili çalar.
+ONLINE_SECONDS = 120
+http_seen = {}      # makine id -> son HTTP durumunun zamanı (monotonic)
+online_known = {}   # makine id -> panellere en son bildirilen çevrimiçi hâli
+
+
+def is_online(machine_id):
+    seen = http_seen.get(machine_id)
+    return machine_id in ws_connections or (seen is not None and time.monotonic() - seen < ONLINE_SECONDS)
+
+
+def online_check(machine_id):
+    # Makinenin çevrimiçi hâli değiştiyse hesabın panellerine o makinenin "status" zili
+    online = is_online(machine_id)
+    with live_lock:
+        changed = online_known.get(machine_id) != online
+        online_known[machine_id] = online
+    if changed:
+        with Session() as db:
+            machine = db.get(Machine, machine_id)
+            account_id = machine.account_id if machine is not None else None
+        notify_panel(account_id, "status", machine_id)
+
+
+def check_online():
+    # Dakikada bir (offline_loop): HTTP haberi kesilen makineler
+    for machine_id in set(http_seen) | set(online_known):
+        online_check(machine_id)
+
+
 def without_time(status):
     # Durum, gönderim zamanı (updated) olmadan: aynıysa panelin göreceği bir şey değişmemiş demektir
     return {k: v for k, v in status.items() if k != "updated"} if isinstance(status, dict) else status
@@ -2077,8 +2147,16 @@ def load_live_status():
     with Session() as db:
         rows = db.scalars(select(MachineStatus)).all()
     now = time.monotonic()
+    wall = datetime.now()
     with live_lock:
         for row in rows:
+            try:   # API yeniden başladı: son haberi yeni olan makine hemen çevrimdışı görünmesin
+                age = (wall - datetime.fromisoformat(row.updated_at)).total_seconds()
+                if 0 <= age < ONLINE_SECONDS:
+                    http_seen[row.machine_id] = now - age
+                    online_known[row.machine_id] = True
+            except (TypeError, ValueError):
+                pass
             if isinstance(row.status, dict):
                 live_status[row.machine_id] = {"status": row.status, "updated_at": row.updated_at,
                                                "key": status_key(row.status),
@@ -2108,7 +2186,15 @@ def current_status(db, machine_id):
 
 @app.post("/status")
 def save_status(status: dict = Body(), machine_id: str = Depends(require_machine)):
-    # Servis durumunu gönderir; makinenin eski durumunun yerine yazılır.
+    # Servis durumunu HTTP ile gönderir (WebSocket'e bağlı değil ya da "remove" zili geldi)
+    http_seen[machine_id] = time.monotonic()
+    answer = store_status(status, machine_id)
+    online_check(machine_id)
+    return answer
+
+
+def store_status(status, machine_id):
+    # Durum (HTTP ya da WebSocket'ten); makinenin eski durumunun yerine yazılır.
     # Cevaptaki "remove": makine panelden kaldırıldı, servis kendini makineden kaldırmalı.
     now_text = datetime.now().isoformat(timespec="seconds")
     key = status_key(status)
@@ -2172,7 +2258,8 @@ def get_status(machine_id: Optional[str] = None, account_id: int = Depends(requi
         return [{"machine_id": row.machine_id,
                  "updated_at": fresh[row.machine_id]["updated_at"] if fresh[row.machine_id] else row.updated_at,
                  "status": fresh[row.machine_id]["status"] if fresh[row.machine_id] else row.status,
-                 "stopped": row.machine_id in stopped, "shutdown_at": shutdown_at} for row, shutdown_at in rows]
+                 "stopped": row.machine_id in stopped, "shutdown_at": shutdown_at,
+                 "online": is_online(row.machine_id)} for row, shutdown_at in rows]
 
 
 @app.post("/logs")
@@ -4197,6 +4284,11 @@ def offline_loop():
             check_offline()
         except Exception:
             log.exception("The unreachable-machine check failed")
+        try:
+            check_online()
+            check_panel_version()
+        except Exception:
+            log.exception("The online / panel version check failed")
         try:
             check_removals()
         except Exception:
