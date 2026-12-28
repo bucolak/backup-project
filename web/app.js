@@ -299,12 +299,29 @@ function loadStatus() {
     .then((data) => {
       statuses = {};
       data.forEach((row) => { statuses[row.machine_id] = row; });
-      if (!form.hidden) { updateEncryptField(); updateDatedField(); }   // servis şifreleme / tarihsiz yedek yapabiliyor mu
-      render();
-      if (!$("pane-machines").hidden && !$("settings-view").hidden) renderMachines();
-      if (!$("overview-view").hidden) renderOverview();
+      statusesChanged();
     })
     .catch(() => {});   // durum alınamazsa liste eskisi gibi görünür; hata kutusu işler içindir
+}
+// Tek bir makinenin durumu (zil o makine için çaldı: yedek sürerken 5 saniyede bir; bütün makineler sorulmaz)
+function loadMachineStatus(id) {
+  return fetch(API_URL + "/status?machine_id=" + encodeURIComponent(id))
+    .then((response) => {
+      if (!response.ok) throw new Error(t("error.http", { status: response.status }));
+      return response.json();
+    })
+    .then((data) => {
+      if (data.length) statuses[id] = data[0];
+      else delete statuses[id];
+      statusesChanged();
+    })
+    .catch(() => {});
+}
+function statusesChanged() {
+  if (!form.hidden) { updateEncryptField(); updateDatedField(); }   // servis şifreleme / tarihsiz yedek yapabiliyor mu
+  render();
+  if (!$("pane-machines").hidden && !$("settings-view").hidden) renderMachines();
+  if (!$("overview-view").hidden) renderOverview();
 }
 
 // Hedef türlerini API'den al (api/targets.json); sonra formdaki listeyi kur
@@ -333,9 +350,11 @@ function timeText(iso) {
 
 // ---- Loglar sekmesi ----
 let logsRequest = 0;   // sadece en son isteğin cevabı gösterilir (eski, filtresiz cevap sonradan gelip üzerine yazmasın)
-function loadLogs() {
-  logsChecked = Date.now();   // sigorta sayacı (aşağıda): az önce soruldu
-  const request = ++logsRequest;
+// Gösterilen loglar: yeni satır zili gelince (canlı haber) sadece son gösterilenden sonrakiler sorulup başa eklenir.
+// Filtre değiştiyse, çok satır geldiyse ya da yeni satırlar saat sırasına uymuyorsa (makinelerin saati farklı olabilir)
+// liste baştan yüklenir.
+let logRows = null, logRowsKey = "";
+function logParams() {
   const params = new URLSearchParams();
   if ($("log-client").value) params.set("machine_id", $("log-client").value);
   if ($("log-level").value) params.set("level", $("log-level").value);
@@ -346,6 +365,12 @@ function loadLogs() {
     params.set("since", dayKey(d));
   }
   if ($("log-search").value.trim()) params.set("q", $("log-search").value.trim());
+  return params;
+}
+function loadLogs() {
+  logsChecked = Date.now();   // sigorta sayacı (aşağıda): az önce soruldu
+  const request = ++logsRequest;
+  const params = logParams();
   fetch(API_URL + "/logs?" + params)
     .then((response) => {
       if (!response.ok) throw new Error(t("error.http", { status: response.status }));
@@ -353,8 +378,38 @@ function loadLogs() {
     })
     .then((rows) => {
       if (request !== logsRequest) return;
-      $("log-error").hidden = true;
-      $("logs").innerHTML = rows.length ? rows.map((r) => `
+      logRows = rows;
+      logRowsKey = params.toString();
+      renderLogs();
+    })
+    .catch((error) => {
+      $("log-error").textContent = t("logs.load_failed", { error: error.message });
+      $("log-error").hidden = false;
+    });
+}
+function loadNewLogs() {
+  const params = logParams();
+  const top = logRows && logRows.length ? Math.max(...logRows.map((r) => r.id || 0)) : 0;
+  if (!logRows || params.toString() !== logRowsKey || !top) { loadLogs(); return; }
+  const request = ++logsRequest;
+  params.set("after_id", top);
+  fetch(API_URL + "/logs?" + params)
+    .then((response) => {
+      if (!response.ok) throw new Error(t("error.http", { status: response.status }));
+      return response.json();
+    })
+    .then((rows) => {
+      if (request !== logsRequest || !rows.length) return;
+      if (rows.length >= 500 || (logRows.length && rows[rows.length - 1].time < logRows[0].time)) { loadLogs(); return; }
+      logRows = rows.concat(logRows).slice(0, 500);
+      renderLogs();
+    })
+    .catch(() => loadLogs());
+}
+function renderLogs() {
+  const rows = logRows || [];
+  $("log-error").hidden = true;
+  $("logs").innerHTML = rows.length ? rows.map((r) => `
         <div class="log">
           <time>${esc(timeText(r.time))}</time>
           <span class="client">${esc(r.machine_name || r.machine_id)}</span>
@@ -362,11 +417,6 @@ function loadLogs() {
           <div class="msg">${esc(r.code ? t(r.code, r.params) : r.message)}${r.error ? `<details><summary>${esc(t("logs.error_detail"))}</summary><pre>${esc(r.error)}</pre></details>` : ""}</div>
         </div>`).join("")
         : `<div class="empty">${esc(t("logs.empty"))}</div>`;
-    })
-    .catch((error) => {
-      $("log-error").textContent = t("logs.load_failed", { error: error.message });
-      $("log-error").hidden = false;
-    });
 }
 
 // Seçeneklerin değeri makine id'si, görünen yazısı makine adı; ada göre sıralı
@@ -3223,6 +3273,15 @@ function refreshStatus() {
     if (statusAgain) { statusAgain = false; refreshStatus(); }
   });
 }
+const machineBusy = {}, machineAgain = {};
+function refreshMachineStatus(id) {
+  if (machineBusy[id]) { machineAgain[id] = true; return; }
+  machineBusy[id] = true;
+  loadMachineStatus(id).finally(() => {
+    machineBusy[id] = false;
+    if (machineAgain[id]) { machineAgain[id] = false; refreshMachineStatus(id); }
+  });
+}
 function refreshOverview() {
   lastOverviewLoad = Date.now();
   if (overviewBusy) { overviewAgain = true; return; }
@@ -3242,9 +3301,14 @@ function openEvents() {
     checkPanelVersion();
     if (!$("logs-view").hidden) loadLogs();
   });
-  events.addEventListener("status", refreshStatus);
+  events.addEventListener("status", (e) => {
+    let id = null;
+    try { id = JSON.parse(e.data).machine_id; } catch (err) { id = null; }
+    if (id) refreshMachineStatus(id);   // tek makine değişti: sadece o sorulur
+    else refreshStatus();
+  });
   events.addEventListener("overview", refreshOverview);
-  events.addEventListener("logs", () => { if (!$("logs-view").hidden) loadLogs(); });
+  events.addEventListener("logs", () => { if (!$("logs-view").hidden) loadNewLogs(); });   // sadece yeni satırlar
   events.addEventListener("machines", machinesChanged);
   events.addEventListener("restore", () => ringBell("restore"));
   events.addEventListener("path_check", () => ringBell("path_check"));

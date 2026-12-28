@@ -1151,8 +1151,9 @@ def remote_ring(account_id, kind):
         pass   # API o an kapalı: panel 60 saniyelik sigortada görür
 
 
-def notify_panel(account_id, kind):
-    """Zil: hesabın açık panellerine "kind" haberini gönder. Her thread'den çağrılabilir."""
+def notify_panel(account_id, kind, machine_id=None):
+    """Zil: hesabın açık panellerine "kind" haberini gönder. Her thread'den çağrılabilir. machine_id: haber tek bir
+    makineyle ilgiliyse (status): panel sadece o makineyi sorar."""
     if account_id is None:
         return
     if RING_REMOTE:
@@ -1160,7 +1161,7 @@ def notify_panel(account_id, kind):
         return
     if ws_loop is None:
         return
-    ws_loop.call_soon_threadsafe(panel_put, account_id, kind)
+    ws_loop.call_soon_threadsafe(panel_put, account_id, kind, machine_id)
 
 
 @app.post("/internal/ring")
@@ -1175,11 +1176,12 @@ def internal_ring(request: Request, body: dict = Body(), x_internal_key: Optiona
     return {"rung": True}
 
 
-def panel_put(account_id, kind):
+def panel_put(account_id, kind, machine_id=None):
+    item = (kind, machine_id)
     for listener in panel_listeners.get(account_id, {}).values():
-        if kind not in listener["waiting"]:   # aynı haber zaten bekliyorsa bir kez yeter
-            listener["waiting"].add(kind)
-            listener["queue"].put_nowait(kind)
+        if item not in listener["waiting"]:   # aynı haber zaten bekliyorsa bir kez yeter
+            listener["waiting"].add(item)
+            listener["queue"].put_nowait(item)
 
 
 @event.listens_for(Session, "after_commit")
@@ -1221,7 +1223,8 @@ async def panel_events(session: Optional[str] = Cookie(None)):
                     yield ": keepalive\n\n"
                     continue
                 listener["waiting"].discard(kind)
-                yield "event: " + kind + "\ndata: {}\n\n"
+                kind, machine_id = kind
+                yield "event: " + kind + "\ndata: " + json.dumps({"machine_id": machine_id} if machine_id else {}) + "\n\n"
         finally:
             listeners.pop(id(listener), None)
             if not listeners and panel_listeners.get(account_id) is listeners:
@@ -2123,7 +2126,7 @@ def save_status(status: dict = Body(), machine_id: str = Depends(require_machine
             with live_lock:
                 live_status[machine_id] = dict(previous, status=status, updated_at=now_text)
             if without_time(status) != without_time(previous["status"]):
-                notify_panel(machine.account_id, "status")   # ilerleme değişti: paneller yeniden sorsun
+                notify_panel(machine.account_id, "status", machine_id)   # ilerleme değişti: paneller o makineyi sorsun
             return {"saved": True, "remove": False}
     with Session() as db, db.begin():
         db.merge(MachineStatus(machine_id=machine_id, updated_at=now_text,
@@ -2146,21 +2149,24 @@ def save_status(status: dict = Body(), machine_id: str = Depends(require_machine
         account_id = machine.account_id
     with live_lock:   # veritabanına yazıldı: bellekteki kayıt da güncellenir
         live_status[machine_id] = {"status": status, "updated_at": now_text, "key": key, "written": time.monotonic()}
-    notify_panel(account_id, "status")
+    notify_panel(account_id, "status", machine_id)
     return {"saved": True, "remove": remove}
 
 
 @app.get("/status")
-def get_status(account_id: int = Depends(require_login)):
+def get_status(machine_id: Optional[str] = None, account_id: int = Depends(require_login)):
     # Panel: bu hesabın makinelerinin son durumu
     # stopped: biri servisi makinede durdurdu ("servis durduruldu" sorunu açık)
     # shutdown_at: bilgisayar normal kapatıldı (boşsa kapatılmadı ya da tekrar açıldı)
     # status içinde servisin gönderdikleri: system (işletim sistemi), version (servisin sürümü), işler...
     with Session() as db:
-        rows = db.execute(select(MachineStatus, Machine.shutdown_at).join(Machine, Machine.id == MachineStatus.machine_id)
-                          .where(Machine.account_id == account_id).order_by(MachineStatus.machine_id)).all()
+        query = (select(MachineStatus, Machine.shutdown_at).join(Machine, Machine.id == MachineStatus.machine_id)
+                 .where(Machine.account_id == account_id).order_by(MachineStatus.machine_id))
+        if machine_id:
+            query = query.where(Machine.id == machine_id)   # zil tek makine için: sadece o (hesabın değilse boş)
+        rows = db.execute(query).all()
         stopped = set(db.scalars(select(Problem.machine_id).where(Problem.kind == "stopped",
-                                                                   Problem.machine_id.in_(own_machines(account_id)))))
+                                                                   Problem.machine_id.in_([row.machine_id for row, _ in rows]))))
         with live_lock:
             fresh = {row.machine_id: live_status.get(row.machine_id) for row, _ in rows}
         return [{"machine_id": row.machine_id,
@@ -2193,7 +2199,8 @@ LOGS_LIMIT = 500   # Loglar sayfasında bir seferde en fazla bu kadar satır
 
 @app.get("/logs")
 def get_logs(machine_id: Optional[str] = None, level: Optional[str] = None, since: Optional[str] = None,
-             q: Optional[str] = None, limit: int = LOGS_LIMIT, account_id: int = Depends(require_login)):
+             q: Optional[str] = None, limit: int = LOGS_LIMIT, after_id: Optional[int] = None,
+             account_id: int = Depends(require_login)):
     # Panel: bu hesabın en yeni log satırları; makineye, seviyeye, başlangıç zamanına (since, "YYYY-AA-GG...")
     # ve aramaya (q: satırın değerlerinde ya da eski biçimdeki mesajında geçen yazı) göre filtrelenebilir.
     # Makinenin adı da gelir: hesaptan çıkarılmış makinenin eski logları da adıyla görünsün.
@@ -2205,6 +2212,8 @@ def get_logs(machine_id: Optional[str] = None, level: Optional[str] = None, sinc
         query = query.where(Log.level == level)
     if since:
         query = query.where(Log.time >= since)
+    if after_id is not None:
+        query = query.where(Log.id > after_id)   # panel açıkken: sadece gösterilenlerden sonra gelenler
     if q:
         # Değerler (dosya yolları, makine adları...) params'ta JSON olarak duruyor; JSON'da \ iki kez yazılır
         query = query.where(or_(cast(Log.params, Text).like("%" + q.replace("\\", "\\\\") + "%"),
@@ -2213,7 +2222,7 @@ def get_logs(machine_id: Optional[str] = None, level: Optional[str] = None, sinc
     query = query.order_by(Log.time.desc(), Log.id.desc()).limit(limit)
     with Session() as db:
         rows = db.execute(query).all()
-    return [{"machine_id": entry.machine_id, "machine_name": name, "time": entry.time, "level": entry.level,
+    return [{"id": entry.id, "machine_id": entry.machine_id, "machine_name": name, "time": entry.time, "level": entry.level,
              "message": entry.message, "error": entry.error, "code": entry.code, "params": entry.params or {}}
             for entry, name in rows]
 
