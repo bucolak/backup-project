@@ -6,6 +6,7 @@ import io
 import json
 import logging
 import os
+import random
 import re
 import secrets
 import struct
@@ -136,7 +137,9 @@ with open(TARGETS_PATH, encoding="utf-8") as f:
 
 @asynccontextmanager
 async def lifespan(app):
-    # API başlayınca: ulaşılamayan makineleri dakikada bir kontrol eden arka plan görevi
+    # API başlayınca: makinelerin son durumu belleğe yüklenir, ulaşılamayan makineleri dakikada bir kontrol eden
+    # arka plan görevi başlar
+    load_live_status()
     threading.Thread(target=offline_loop, daemon=True).start()
     yield
 
@@ -1295,13 +1298,13 @@ def check_removals():
                                                  Machine.removal_requested_at <= limit)).all()
         for machine in stuck:
             machine.removal_warned_at = now.isoformat(timespec="seconds")
-            status = db.get(MachineStatus, machine.id)
+            _, seen = current_status(db, machine.id)
             requested = datetime.fromisoformat(machine.removal_requested_at)
             details = [("mail.row.requested", {"date": requested}, False)]
             params = {"requested": machine.removal_requested_at}
-            if status is not None:
-                details.append(("mail.row.last_seen", {"date": datetime.fromisoformat(status.updated_at)}, False))
-                params["last_seen"] = status.updated_at
+            if seen is not None:
+                details.append(("mail.row.last_seen", {"date": datetime.fromisoformat(seen)}, False))
+                params["last_seen"] = seen
             open_problem(db, machine.account_id, machine.id, machine.name, "removal_stuck", 0, "", details, params)
 
 
@@ -1782,12 +1785,74 @@ def delete_job(job_id: int, backups: str = "keep", account_id: int = Depends(req
     return {"deleted": True}
 
 
+# Makinelerin son durumu bellekte (RAM) de durur. Boştaki makine 5 saniyede bir aynı durumu gönderir: her seferinde
+# veritabanına yazmak ve sorun kontrolü yapmak gereksiz yük (yük testinde en pahalı istek buydu). Bu yüzden:
+# - her durum bellekteki kaydın yerine geçer (panel, çevrimdışı kontrolü ve klasör kontrolü en yeni hâli buradan okur);
+# - veritabanına yazma ve sorun kontrolü sadece durumun kalıcı kısmı değişince ya da LIVE_WRITE_EVERY saniyede bir yapılır.
+# Kalıcı kısım: işlerin hâli, sonuçları, hataları, özellikler... Yedeğin ilerlemesi (pending, total, active) ve
+# gönderim zamanı (updated) sayılmaz: bunlar her seferinde değişir ama bellekte zaten en yenisi var.
+# API yeniden başlarsa bellek boşalır: makinelerin ilk durumu yine veritabanına yazılır, hiçbir şey kaybolmaz.
+# Not: bellek tek işçiye (worker) göre; birden fazla işçi olursa bu kayıt ortak bir yere (Redis gibi) taşınmalı.
+LIVE_WRITE_EVERY = 300
+live_status = {}   # makine id -> {"status", "updated_at", "key" (kalıcı kısmın özeti), "written" (son yazma, monotonic)}
+live_lock = threading.Lock()
+
+
+def status_key(status):
+    # Durumun kalıcı kısmının özeti: iki durumun özeti aynıysa veritabanına yeniden yazmaya gerek yok
+    jobs = [{k: v for k, v in job.items() if k not in ("pending", "total")} if isinstance(job, dict) else job
+            for job in status.get("jobs") or []]
+    rest = {k: v for k, v in status.items() if k not in ("updated", "active", "jobs")}
+    return hashlib.sha256(json.dumps([rest, jobs], sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+
+def load_live_status():
+    # API başlarken veritabanındaki son durumlar belleğe yüklenir. Yüklenmeseydi yeniden başlatmadan sonraki ilk
+    # saniyelerde bütün makinelerin durumu aynı anda veritabanına yazılmaya çalışırdı (yük testinde API tıkandı).
+    # Son yazma zamanları rastgele dağıtılır: 5 dakikalık yazmalar da hepsi aynı anda gelmesin.
+    with Session() as db:
+        rows = db.scalars(select(MachineStatus)).all()
+    now = time.monotonic()
+    with live_lock:
+        for row in rows:
+            if isinstance(row.status, dict):
+                live_status[row.machine_id] = {"status": row.status, "updated_at": row.updated_at,
+                                               "key": status_key(row.status),
+                                               "written": now - random.uniform(0, LIVE_WRITE_EVERY)}
+
+
+def current_status(db, machine_id):
+    # Makinenin en yeni durumu ve zamanı: bellekte varsa oradan, yoksa veritabanından. (None, None): hiç durum yok
+    with live_lock:
+        entry = live_status.get(machine_id)
+    if entry is not None:
+        return entry["status"], entry["updated_at"]
+    row = db.get(MachineStatus, machine_id)
+    return (row.status, row.updated_at) if row is not None else (None, None)
+
+
 @app.post("/status")
 def save_status(status: dict = Body(), machine_id: str = Depends(require_machine)):
     # Servis durumunu gönderir; makinenin eski durumunun yerine yazılır.
     # Cevaptaki "remove": makine panelden kaldırıldı, servis kendini makineden kaldırmalı.
+    now_text = datetime.now().isoformat(timespec="seconds")
+    key = status_key(status)
+    with live_lock:
+        previous = live_status.get(machine_id)
+    if previous is not None and previous["key"] == key and time.monotonic() - previous["written"] < LIVE_WRITE_EVERY:
+        # Kalıcı kısım aynı: sadece okuma. Makine kapatılmış, durdurulmuş, ulaşılamıyor sayılmış ya da kaldırılıyorsa
+        # yine tam yola gidilir (bunlar kapanmalı / servise "kendini kaldır" denmeli).
+        with Session() as db:
+            machine = db.get(Machine, machine_id)
+            quick = (machine.shutdown_at is None and machine.removal_requested_at is None
+                     and db.get(Problem, (machine_id, "stopped", 0)) is None
+                     and db.get(Problem, (machine_id, "offline", 0)) is None)
+        if quick:
+            with live_lock:
+                live_status[machine_id] = dict(previous, status=status, updated_at=now_text)
+            return {"saved": True, "remove": False}
     with Session() as db, db.begin():
-        db.merge(MachineStatus(machine_id=machine_id, updated_at=datetime.now().isoformat(timespec="seconds"),
+        db.merge(MachineStatus(machine_id=machine_id, updated_at=now_text,
                                status=status))   # merge: satır varsa güncelle, yoksa ekle
         machine = db.get(Machine, machine_id)
         machine.shutdown_at = None   # bilgisayar yeniden açıldı
@@ -1804,6 +1869,8 @@ def save_status(status: dict = Body(), machine_id: str = Depends(require_machine
                     close_problem(db, machine.account_id, machine_id, machine.name, "missed", missed.job_id,
                                   job.source + " -> " + job.target if job else "", [], send=False)
             check_status(db, machine_id, status)   # sorun açıldı / düzeldi mi? (bildirim)
+    with live_lock:   # veritabanına yazıldı: bellekteki kayıt da güncellenir
+        live_status[machine_id] = {"status": status, "updated_at": now_text, "key": key, "written": time.monotonic()}
     return {"saved": True, "remove": remove}
 
 
@@ -1818,7 +1885,11 @@ def get_status(account_id: int = Depends(require_login)):
                           .where(Machine.account_id == account_id).order_by(MachineStatus.machine_id)).all()
         stopped = set(db.scalars(select(Problem.machine_id).where(Problem.kind == "stopped",
                                                                    Problem.machine_id.in_(own_machines(account_id)))))
-        return [{"machine_id": row.machine_id, "updated_at": row.updated_at, "status": row.status,
+        with live_lock:
+            fresh = {row.machine_id: live_status.get(row.machine_id) for row, _ in rows}
+        return [{"machine_id": row.machine_id,
+                 "updated_at": fresh[row.machine_id]["updated_at"] if fresh[row.machine_id] else row.updated_at,
+                 "status": fresh[row.machine_id]["status"] if fresh[row.machine_id] else row.status,
                  "stopped": row.machine_id in stopped, "shutdown_at": shutdown_at} for row, shutdown_at in rows]
 
 
@@ -2890,9 +2961,9 @@ def path_check_start(machine_id: str, body: dict = Body(), account_id: int = Dep
         raise HTTPException(400, "path_invalid")
     with Session() as db:
         own_machine(db, machine_id, account_id)
-        row = db.get(MachineStatus, machine_id)
-    status = row.status if row and isinstance(row.status, dict) else {}
-    seen = datetime.fromisoformat(row.updated_at) if row and row.updated_at else None
+        status, seen = current_status(db, machine_id)
+    status = status if isinstance(status, dict) else {}
+    seen = datetime.fromisoformat(seen) if seen else None
     if seen is not None and seen.tzinfo is None:
         seen = seen.replace(tzinfo=timezone.utc)
     if seen is None or (now_utc() - seen).total_seconds() > PATH_CHECK_ONLINE:
@@ -3618,8 +3689,9 @@ def check_machine_offline(db, machine, status, now):
     if stopped is not None:
         check_missed(db, machine, status, stopped, now)   # "ulaşılamıyor" açılmaz; kaçan yedekler işaretlenir
         return
-    last_seen = datetime.fromisoformat(status.updated_at)
-    last_runs = {job.get("id"): job.get("last_run") for job in (status.status or {}).get("jobs", [])}
+    live, seen = current_status(db, machine.id)   # bellekteki en yeni durum (veritabanındaki birkaç dakika eski olabilir)
+    last_seen = datetime.fromisoformat(seen or status.updated_at)
+    last_runs = {job.get("id"): job.get("last_run") for job in (live or status.status or {}).get("jobs", [])}
     missed = []
     for job in db.scalars(select(Job).where(Job.machine_id == machine.id)).all():
         last_run = last_runs.get(job.id)
@@ -3658,6 +3730,8 @@ def purge_machine(db, machine):
             os.remove(path)
     db.execute(delete(RestoreRequest).where(RestoreRequest.machine_id == machine.id))
     db.execute(delete(MachineStatus).where(MachineStatus.machine_id == machine.id))
+    with live_lock:
+        live_status.pop(machine.id, None)
     if machine.removed_how == "forgotten":
         machine.removed_account_id = None
     else:
@@ -3761,10 +3835,10 @@ LOCAL_WATCH_STALE = 180   # servis bu kadar saniyedir durum göndermediyse yerel
 def local_watch_state(db, machine_id, target, now):
     """Yerel hedefin izleme durumu: live (anlık), periodic (ağ klasörü: 6 saatte bir ve her yedekten önce),
     unreachable (hedefe ulaşılamıyor), down (servis haber vermiyor ya da izleme yapamayan eski sürüm)"""
-    row = db.get(MachineStatus, machine_id)
-    state = ((row.status or {}).get("watch") or {}).get(target) if row is not None else None
+    status, seen = current_status(db, machine_id)
+    state = ((status or {}).get("watch") or {}).get(target)
     try:
-        fresh = row is not None and (now - datetime.fromisoformat(row.updated_at)).total_seconds() < LOCAL_WATCH_STALE
+        fresh = seen is not None and (now - datetime.fromisoformat(seen)).total_seconds() < LOCAL_WATCH_STALE
     except (TypeError, ValueError):
         fresh = False
     if not fresh or not isinstance(state, dict) or state.get("mode") not in ("live", "periodic", "unreachable"):
