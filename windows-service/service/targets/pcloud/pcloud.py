@@ -132,18 +132,37 @@ class Target:
             parent = storage.get_or_create_folder(name, parent)
         return parent
 
-    def move(self, src, dst):
+    def move(self, src, dst, missing_ok=False):
         from .pcloud_storage import PCloudError
         names = dst.split("/")
         try:
             self.storage().call("renamefile", {"path": self.remote(src), "tofolderid": self.folder_id(self.parts[1:] + names[:-1]),
                                                "toname": names[-1]})
         except PCloudError as error:
+            if self.has(dst):
+                return   # dst var: önceki denemede taşınmış
+            if missing_ok and not self.has(src):
+                return   # taşınacak dosya yok (korunacak bir şey yok)
+            raise error from None
+
+    def has(self, rel):
+        from .pcloud_storage import PCloudError
+        try:
+            self.storage().call("stat", {"path": self.remote(rel)})
+            return True
+        except PCloudError:
+            return False
+
+    def remove_file(self, rel):
+        from .pcloud_storage import PCloudError
+        try:
+            self.storage().call("deletefile", {"path": self.remote(rel)})
+        except PCloudError:
             try:
-                self.storage().call("stat", {"path": self.remote(dst)})
+                self.storage().call("stat", {"path": self.remote(rel)})
             except PCloudError:
-                raise error from None
-            # dst var: önceki denemede taşınmış
+                return   # dosya zaten yok
+            raise
 
     def remove_folder(self, name):
         from .pcloud_storage import PCloudError

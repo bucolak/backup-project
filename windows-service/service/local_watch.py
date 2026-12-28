@@ -65,6 +65,7 @@ class Target:
         self.job_id = job_id
         self.path = path                    # dizinin diskteki dosyası
         self.index = set()                  # hedefteki yedek dosyaları ("2026-12-07_02-00-00/alt/a.txt.zip")
+        self.flat = False                   # tarihsiz iş: hedefteki her dosya yedek ("alt/a.txt", "alt/a~<tarih>.txt")
         self.deleted = set()                # silindiği bilinen (geri gelmemiş) dosyalar
         self.unsent_deleted = set()         # sunucuya bildirilecek silinenler
         self.unsent_restored = set()        # sunucuya bildirilecek geri gelenler
@@ -87,7 +88,7 @@ class LocalWatch:
         self.svc = svc
         self.events = queue.Queue()
         self.targets = {}                   # anahtar (normcase) -> Target
-        self.expected = {}                  # (anahtar, tarih klasörü) -> zaman
+        self.expected = {}                  # (anahtar, tarih klasörü ya da tam yol) -> zaman
         self.lock = threading.Lock()
         self.observer = None
         self.folder = os.path.join(svc.DATA_DIR, "watch")
@@ -98,7 +99,8 @@ class LocalWatch:
         return os.path.normcase(os.path.abspath(root))
 
     def expect(self, root, folders):
-        """Servis kendi siliyor (saklama kuralı, panelden silme): bu klasörlerdeki silmeler sayılmaz"""
+        """Servis kendi siliyor ya da adını değiştiriyor (saklama kuralı, panelden silme, tarihsiz işte eski sürüm):
+        bu tarih klasörlerindeki (tarihsiz işte adında bu tarih olan) ya da tam bu yoldaki silmeler sayılmaz"""
         with self.lock:
             for folder in folders:
                 self.expected[(self.key(root), folder)] = time.time()
@@ -130,33 +132,48 @@ class LocalWatch:
             return "" if rel == "." else None
         return rel.replace(os.sep, "/")
 
-    def is_backup(self, rel):
-        # Servisin yazdığı bir yedek dosyası mı: tarih klasörünün içinde, geçici dosya değil
-        return ("/" in rel and self.svc.FOLDER_PATTERN.match(rel.split("/", 1)[0]) is not None
-                and not rel.endswith(self.svc.TEMP_SUFFIX))
+    def is_backup(self, target, rel):
+        # Servisin yazdığı bir yedek dosyası mı: tarih klasörünün içinde, geçici dosya değil. Tarihsiz işte hedefteki
+        # her dosya (geri dönüşüm klasörü ve geçici dosyalar hariç)
+        if not rel or rel.endswith(self.svc.TEMP_SUFFIX):
+            return False
+        if target.flat:
+            return rel.split("/", 1)[0] != self.svc.RECYCLE_DIR
+        return "/" in rel and self.svc.FOLDER_PATTERN.match(rel.split("/", 1)[0]) is not None
 
     def own(self, target, rel):
-        # Servisin kendi silmesi mi (beklenen klasörde)
-        at = self.expected.get((self.key(target.root), rel.split("/", 1)[0]))
-        return at is not None and time.time() - at < EXPECT_SECONDS
+        # Servisin kendi silmesi mi: beklenen tarih klasöründe, adında beklenen tarih var (tarihsiz işte eski sürüm)
+        # ya da tam bu yol bekleniyor
+        root = self.key(target.root)
+        keys = [rel.split("/", 1)[0], rel]
+        version = self.svc.VERSION_RE.search(rel.rsplit("/", 1)[-1])
+        if version:
+            keys.append(version.group(0)[1:20])   # "~2026-12-27_02-00-00." -> tarih
+        for item in keys:
+            at = self.expected.get((root, item))
+            if at is not None and time.time() - at < EXPECT_SECONDS:
+                return True
+        return False
 
-    def scan(self, folder, base):
+    def scan(self, folder, base, target):
         """folder'ın altındaki yedek dosyaları (base'e göre yol)"""
         lp = self.svc.lp
         found = set()
         for dirpath, _, names in os.walk(lp(folder)):
             for name in names:
                 rel = os.path.relpath(os.path.join(dirpath, name), lp(base)).replace(os.sep, "/")
-                if self.is_backup(rel):
+                if self.is_backup(target, rel):
                     found.add(rel)
         return found
 
     def scan_target(self, target):
         lp = self.svc.lp
+        if target.flat:
+            return self.scan(target.root, target.root, target)   # tarihsiz iş: bütün hedef
         found = set()
         for name in os.listdir(lp(target.root)):
             if self.svc.FOLDER_PATTERN.match(name) and os.path.isdir(lp(os.path.join(target.root, name))):
-                found |= self.scan(os.path.join(target.root, name), target.root)
+                found |= self.scan(os.path.join(target.root, name), target.root, target)
         return found
 
     # ---- dizin (diskte) ----
@@ -200,7 +217,7 @@ class LocalWatch:
             target.dirty = True
 
     def appeared(self, target, rel):
-        if not self.is_backup(rel):
+        if not self.is_backup(target, rel):
             return
         target.index.add(rel)
         target.pending.pop(rel, None)   # aynı adla yenisi geldi: üstüne yazılmış, silme değil
@@ -243,8 +260,8 @@ class LocalWatch:
             if is_dir or os.path.isdir(self.svc.lp(created)):
                 # Klasör geldi (geri alındı ya da taşındı): içindekiler de geldi
                 top = rel.split("/", 1)[0]
-                if rel and self.svc.FOLDER_PATTERN.match(top):
-                    for item in self.scan(created, target.root):
+                if rel and (target.flat or self.svc.FOLDER_PATTERN.match(top)):
+                    for item in self.scan(created, target.root, target):
                         self.appeared(target, item)
             else:
                 self.appeared(target, rel)
@@ -371,7 +388,7 @@ class LocalWatch:
         wanted = {}
         for job in self.svc.jobs():
             if job.get("target_type") == "local" and job.get("id") is not None:
-                wanted.setdefault(self.key(job["target"]), (job["target"], job["id"]))
+                wanted.setdefault(self.key(job["target"]), (job["target"], job["id"], job.get("dated") is False))
         with self.lock:
             for key in set(self.targets) - set(wanted):
                 target = self.targets.pop(key)
@@ -380,7 +397,7 @@ class LocalWatch:
                     os.remove(target.path)   # iş silindi ya da hedefi değişti
                 except OSError:
                     pass
-            for key, (root, job_id) in wanted.items():
+            for key, (root, job_id, flat) in wanted.items():
                 target = self.targets.get(key)
                 if target is None:
                     name = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16] + ".json"
@@ -389,6 +406,10 @@ class LocalWatch:
                     self.load(target)
                     self.targets[key] = target
                 target.job_id = job_id
+                if target.flat != flat:
+                    # Düzen değişti (tarihli <-> tarihsiz): yedek sayılan dosyalar başka, dizin baştan kurulur
+                    target.flat, target.index = flat, set()
+                    target.full_wanted, target.dirty = True, True
         # Eski beklenen silmeler
         with self.lock:
             for item in [k for k, at in self.expected.items() if time.time() - at > EXPECT_SECONDS]:

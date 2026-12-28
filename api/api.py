@@ -1103,21 +1103,76 @@ async def machine_ws(websocket: WebSocket):
 
 
 # --- Panele anlık haber: SSE (Server-Sent Events) ---
-# Panel /events adresini açık tutar (tek yönlü: sunucudan tarayıcıya). Hesabın bir makinesinin durumu değişince
-# "status", genel bakışta bir şey değişince (sorun açıldı/kapandı, yeni olay) "overview" gider; panel o zaman sorar
-# (zil: veri yine /status ve /overview'dan gelir). Sekme görünmezken panel bağlantıyı kapatır. Bağlantı açıkken
-# PANEL_KEEPALIVE'da bir boş satır gider (nginx sessiz bağlantıyı kesmesin) ve oturum yeniden kontrol edilir: çıkış
-# yapılınca ya da oturum kapanınca akış biter. Not: ayrı çalışan izleyicinin (watcher.py) açtığı sorunlar zil çalmaz,
-# panel onları 60 saniyelik sigorta sorgusunda görür.
+# Panel /events adresini açık tutar (tek yönlü: sunucudan tarayıcıya). Hesabın panellerine giden haberler (zil: panel
+# o zaman ilgili adresi sorar, veri yine oradan gelir):
+#   status: bir makinenin durumu değişti (/status)
+#   overview: genel bakışta bir şey değişti: sorun açıldı/kapandı, yeni olay, silinme sayısı (/overview)
+#   logs: yeni log satırı (/logs, Loglar sayfası açıkken)
+#   machines: makine eklendi, kaldırılıyor, kaldırıldı (/machines, /enroll-codes)
+#   restore: bir geri yükleme / silme isteği bitti (/restore/requests/<id>)
+#   path_check: bir kaynak klasör kontrolünün sonucu geldi (/path-checks/<id>)
+# Sekme görünmezken panel bağlantıyı kapatır. Bağlantı açıkken PANEL_KEEPALIVE'da bir boş satır gider (nginx sessiz
+# bağlantıyı kesmesin) ve oturum yeniden kontrol edilir: çıkış yapılınca ya da oturum kapanınca akış biter.
+# Ayrı çalışan izleyicinin (watcher.py) zilleri /internal/ring ile gelir (aşağıda).
 PANEL_KEEPALIVE = 25
+PANEL_KINDS = ("status", "overview", "logs", "machines", "restore", "path_check")
 panel_listeners = {}   # hesap id -> {dinleyici id: {"queue", "waiting"}} (sadece event loop'un thread'i dokunur)
+
+# Ayrı çalışan izleyici (watcher.py) panellerin listesine ulaşamaz (o liste API'nin belleğinde): zili API'ye sunucunun
+# içinden /internal/ring ile iletir. Bu adres sadece 127.0.0.1'den ve ortak gizli anahtarla (internal.key: API'nin
+# klasöründe, sadece backupapp okuyabilir, ilk ihtiyaçta oluşur) çağrılabilir; nginx onu dışarıya kapatır.
+RING_REMOTE = False   # watcher.py True yapar
+INTERNAL_URL = os.environ.get("BYKUP_INTERNAL_URL", "http://127.0.0.1:8001")
+INTERNAL_KEY_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "internal.key")
+_internal_key = None
+
+
+def internal_key():
+    global _internal_key
+    if _internal_key is None:
+        try:
+            fd = os.open(INTERNAL_KEY_PATH, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(secrets.token_urlsafe(32))
+        except FileExistsError:
+            pass   # öbür program oluşturmuş
+        with open(INTERNAL_KEY_PATH) as f:
+            _internal_key = f.read().strip()
+    return _internal_key
+
+
+def remote_ring(account_id, kind):
+    session = requests.Session()
+    session.trust_env = False   # sunucunun içi: ortamdaki proxy ayarları kullanılmaz
+    try:
+        session.post(INTERNAL_URL + "/internal/ring", json={"account_id": account_id, "kind": kind},
+                     headers={"X-Internal-Key": internal_key()}, timeout=3)
+    except requests.RequestException:
+        pass   # API o an kapalı: panel 60 saniyelik sigortada görür
 
 
 def notify_panel(account_id, kind):
-    """Zil: hesabın açık panellerine "kind" haberini gönder (status / overview). Her thread'den çağrılabilir."""
-    if ws_loop is None or account_id is None:
+    """Zil: hesabın açık panellerine "kind" haberini gönder. Her thread'den çağrılabilir."""
+    if account_id is None:
+        return
+    if RING_REMOTE:
+        threading.Thread(target=remote_ring, args=(account_id, kind), daemon=True).start()
+        return
+    if ws_loop is None:
         return
     ws_loop.call_soon_threadsafe(panel_put, account_id, kind)
+
+
+@app.post("/internal/ring")
+def internal_ring(request: Request, body: dict = Body(), x_internal_key: Optional[str] = Header(None)):
+    # İzleyiciden gelen zil. Dışarıdan gelen istek (nginx üzerinden) 127.0.0.1 görünmez (gerçek IP), anahtarı da bilmez.
+    if (request.client is None or request.client.host != "127.0.0.1" or not x_internal_key
+            or not hmac.compare_digest(x_internal_key, internal_key())):
+        raise HTTPException(404, "not_found")
+    if body.get("kind") not in PANEL_KINDS or not isinstance(body.get("account_id"), int):
+        raise HTTPException(400, "ring_invalid")
+    notify_panel(body["account_id"], body["kind"])
+    return {"rung": True}
 
 
 def panel_put(account_id, kind):
@@ -1179,6 +1234,7 @@ async def panel_events(session: Optional[str] = Cookie(None)):
 
 def add_event_log(db, machine_id, account_id, code, params):
     # Panelde yapılan makine işlemleri (eklendi / çıkarıldı) o makinenin loglarına yazılır (kod + değerler)
+    panel_mark(db, account_id, "logs")
     db.add(Log(machine_id=machine_id, account_id=account_id, time=datetime.now().isoformat(timespec="milliseconds"),
                level="INFO", code=code, params=params))
 
@@ -1673,7 +1729,7 @@ def job_dict(job):
     return {"id": job.id, "machine_id": job.machine_id, "source": job.source, "target_type": job.target_type,
             "target": job.target, "schedule": job.schedule, "mode": job.mode, "compression": job.compression,
             "backup_type": job.backup_type, "keep": job.keep, "recycle_free_gb": job.recycle_free_gb,
-            "encrypt": bool(job.encrypt)}
+            "encrypt": bool(job.encrypt), "dated": job.dated != 0}
 
 
 def same_path(a, b):
@@ -1845,6 +1901,18 @@ def check_job_body(db, job, account_id, job_id=None):
         status = db.scalar(select(MachineStatus.status).where(MachineStatus.machine_id == job["machine_id"]))
         if not isinstance(status, dict) or "encrypt" not in (status.get("features") or []):
             raise HTTPException(400, "job_encrypt_unsupported")
+    # Tarihsiz yedek: yeni servis yapar. Hedefte eski bir tarihsiz işin yedekleri (arşiv) duruyorsa olmaz: düz adlı
+    # dosyalar ikisinde aynı olabilir, yeni iş eskilerin üstüne yazardı (önce o yedekler silinmeli ya da başka hedef)
+    if "dated" in job and not isinstance(job["dated"], bool):
+        raise HTTPException(400, "job_dated_invalid")
+    if job.get("dated") is False:
+        status = db.scalar(select(MachineStatus.status).where(MachineStatus.machine_id == job["machine_id"]))
+        if not isinstance(status, dict) or "flat" not in (status.get("features") or []):
+            raise HTTPException(400, "job_flat_unsupported")
+        for archive in db.scalars(select(JobArchive).where(JobArchive.machine_id == job["machine_id"],
+                                                           JobArchive.target_type == job["target_type"])):
+            if same_path(archive.target, job.get("target")) and archive_flat(archive):
+                raise HTTPException(409, "job_flat_old_backups")
 
 
 def own_job(db, job_id, account_id):
@@ -1868,6 +1936,7 @@ def fill_job(job, body):
     job.keep = body.get("keep")
     job.recycle_free_gb = body.get("recycle_free_gb")
     job.encrypt = 1 if body.get("encrypt") else None
+    job.dated = 0 if body.get("dated") is False else None   # tarihsiz yedek (yoksa bugünkü gibi tarih klasörü)
 
 
 def check_channel_ids(account_id, channel_ids):
@@ -1928,15 +1997,19 @@ def update_job(job_id: int, body: dict = Body(), account_id: int = Depends(requi
             check_confirmed(session)
         check_job_body(db, body, account_id, job_id)
         old_machine, old_source, old_target = job.machine_id, job.source, (job.target_type, job.target)
+        old_dated = job.dated != 0
         fill_job(job, body)
         if job.machine_id != old_machine:
             # İş başka makineye taşındı: eski makinedeki sorunları, sağlık kaydı ve geçmişi silinir
             db.execute(delete(Problem).where(Problem.job_id == job_id))
             db.execute(delete(JobHealth).where(JobHealth.job_id == job_id))
             db.execute(delete(Run).where(Run.job_id == job_id))
-        if (job.machine_id, job.source, (job.target_type, job.target)) != (old_machine, old_source, old_target):
-            # Kaynak ya da hedef değişti: eski yedekler eski klasörde kalır, "(eski ayar)" olarak ayrıca görünür
-            archive_catalog(db, account_id, job_id, old_machine, old_source, old_target[0], old_target[1], "changed")
+        if ((job.machine_id, job.source, (job.target_type, job.target)) != (old_machine, old_source, old_target)
+                or (job.dated != 0) != old_dated):
+            # Kaynak, hedef ya da düzen (tarihli / tarihsiz) değişti: eski yedekler yerinde kalır, "(eski ayar)" olarak
+            # ayrıca görünür (bir katalogdaki bütün yedekler aynı düzende)
+            archive_catalog(db, account_id, job_id, old_machine, old_source, old_target[0], old_target[1], "changed",
+                            flat=not old_dated)
         write_job_channels(db, job_id, body)
     ring(old_machine, "jobs")
     if job.machine_id != old_machine:
@@ -2110,6 +2183,8 @@ def save_logs(entries: list = Body(), machine_id: str = Depends(require_machine)
                        message=translate_os_error(entry.get("message")), error=entry.get("error"),
                        code=entry.get("code"), params=entry.get("params")))
         db.execute(delete(Log).where(Log.time < cutoff))
+        if entries:
+            panel_mark(db, account_id, "logs")   # Loglar sayfası açık panel yeni satırları hemen göstersin
     return {"saved": len(entries)}
 
 
@@ -2192,6 +2267,9 @@ def set_restore(request_id, status, files=None, error=None):
     with Session() as db, db.begin():
         db.execute(update(RestoreRequest).where(RestoreRequest.id == request_id)
                    .values(status=status, files=files, error=error))
+        account_id = db.scalar(select(Machine.account_id).join(RestoreRequest, RestoreRequest.machine_id == Machine.id)
+                               .where(RestoreRequest.id == request_id))
+        panel_mark(db, account_id, "restore")   # bekleyen panel sonucu hemen alsın
 
 
 # Panel
@@ -2248,11 +2326,139 @@ def retention_plan(db, job):
     if count <= job.keep or len(runs) < 2:
         return None
     oldest, following = runs
+    if job_is_flat(job):
+        return flat_retention_plan(db, job, oldest, following)
     expect_deletion(db, job.machine_id, job.target_type, job.target, [oldest.folder])
     move = [[copy_path(oldest.folder, path, zipped), copy_path(following.folder, path, zipped)]
             for path, (folder, zipped, _, _) in sorted(catalog_state(db, job.id, following.id).items())
             if folder == oldest.folder]
     return {"job_id": job.id, "oldest": oldest.folder, "next": following.folder, "move": move}
+
+
+# ---- Tarihsiz yedek (işte dated = 0) ----
+# Yedekler tarih klasörüne değil doğrudan hedefe yazılır: dosyanın en son yazılan hali kaynaktaki adıyla durur
+# ("alt/list.bak"), eski halleri adına yazıldıkları yedeğin tarihini alır ("alt/list~2026-12-27_02-00-00.bak").
+# Katalog ve panel her sürümü yine "<tarih>/<yol>" (copy) diye bilir; hedefteki gerçek ad burada hesaplanır: bir yolun
+# en son yazılan kopyası (katalogda en son kaydın klasörü) düz addadır, diğerleri tarihli adda.
+VERSION_MARK = "~"
+KEY_FILE_PREFIX = ".bykup-key-"   # şifreli yedeğin kilitli şifre dosyası (tarihsiz işte: .bykup-key-<tarih>-<numara>)
+
+
+def job_is_flat(job):
+    return job is not None and job.dated == 0
+
+
+def archive_flat(archive):
+    return any(run.get("flat") for run in archive.runs or [])
+
+
+def versioned_name(path, folder):
+    # "alt/list.bak" + 2026-12-27_02-00-00 -> "alt/list~2026-12-27_02-00-00.bak" (uzantıdan önce)
+    head, _, name = path.rpartition("/")
+    base, ext = os.path.splitext(name)
+    return (head + "/" if head else "") + base + VERSION_MARK + folder + ext
+
+
+def latest_folders(changed_list):
+    # Her yolun en son yazılan kopyasının klasörü (kayıtlar sırayla: sonraki öncekinin üstüne yazar)
+    latest = {}
+    for changed in changed_list:
+        for path, value in (changed or {}).items():
+            latest[path] = value[0]
+    return latest
+
+
+def flat_copy(path, folder, zipped, latest):
+    # Tarihsiz işte o kopyanın hedefteki gerçek adı (sıkıştırma ekiyle)
+    suffix = ".7z" if zipped == "7z" else ".zip" if zipped else ""
+    return (path if latest.get(path) == folder else versioned_name(path, folder)) + suffix
+
+
+def physical_copy(db, owner, copy, path, folder, zipped):
+    # Panelin verdiği kopya ("<tarih>/<yol>") hedefte nerede: tarihli işte aynısı, tarihsiz işte gerçek adı.
+    # owner: iş (Job) ya da arşiv (JobArchive)
+    if isinstance(owner, JobArchive):
+        if not archive_flat(owner):
+            return copy
+        latest = latest_folders(run.get("changed") for run in owner.runs or [])
+    else:
+        if not job_is_flat(owner):
+            return copy
+        latest = latest_folders(db.scalars(select(CatalogRun.changed).where(CatalogRun.job_id == owner.id)
+                                           .order_by(CatalogRun.id)))
+    return flat_copy(path, folder, zipped, latest)
+
+
+def request_physical_path(db, r):
+    # Geri yükleme isteğindeki kopya ("<tarih>/<yol>") hedefte nerede: işin (yoksa arşivin) kataloğundan bulunur
+    owner = db.scalar(select(Job).where(Job.machine_id == r.machine_id, Job.target_type == r.target_type,
+                                        Job.target == r.target, Job.source == r.source))
+    owners = [owner] if owner is not None else []
+    owners += db.scalars(select(JobArchive).where(JobArchive.machine_id == r.machine_id,
+                                                  JobArchive.target_type == r.target_type, JobArchive.target == r.target,
+                                                  JobArchive.source == r.source)).all()
+    folder = (r.path or "").split("/")[0]
+    for owner in owners:
+        flat = archive_flat(owner) if isinstance(owner, JobArchive) else job_is_flat(owner)
+        if not flat:
+            continue
+        lists = ([run.get("changed") for run in owner.runs or []] if isinstance(owner, JobArchive) else
+                 list(db.scalars(select(CatalogRun.changed).where(CatalogRun.job_id == owner.id).order_by(CatalogRun.id))))
+        for changed in lists:
+            for path, value in (changed or {}).items():
+                if value[0] == folder and copy_path(folder, path, value[1]) == r.path:
+                    return flat_copy(path, folder, value[1], latest_folders(lists))
+    return r.path
+
+
+def key_files(db, machine_id, target_type, target, folders):
+    # Tarihsiz işte o yedeklerin hedefin kökündeki kilitli şifre dosyaları
+    rows = db.scalars(select(BackupKey).where(BackupKey.machine_id == machine_id, BackupKey.target_type == target_type,
+                                              BackupKey.target == target, BackupKey.folder.in_(list(folders))))
+    return [KEY_FILE_PREFIX + row.folder + "-" + row.id for row in rows]
+
+
+def flat_retention_plan(db, job, oldest, following):
+    """Tarihsiz işte "son N": en eski yedeğin (oldest) kopyaları. Sonraki yedeğin (next) halinde hâlâ duranlar next'e
+    aktarılır (katalogda; hedefte sadece tarihli adı değişir, en güncel hal düz adda kalır), diğerleri silinir.
+    move: katalogdaki yollar (servisin kayıtları için); rename / delete: hedefteki gerçek adlar."""
+    runs = db.scalars(select(CatalogRun.changed).where(CatalogRun.job_id == job.id).order_by(CatalogRun.id)).all()
+    latest = latest_folders(runs)
+    state = catalog_state(db, job.id, following.id)
+    move, rename, remove = [], [], []
+    for path, (folder, zipped, _, _) in sorted((oldest.changed or {}).items()):
+        if folder != oldest.folder:
+            continue   # kopyası başka yedekte (Taşı + incremental)
+        src = flat_copy(path, oldest.folder, zipped, latest)
+        if state.get(path, [None])[0] == oldest.folder:
+            after = dict(latest)
+            if latest.get(path) == oldest.folder:
+                after[path] = following.folder
+            dst = flat_copy(path, following.folder, zipped, after)
+            move.append([copy_path(oldest.folder, path, zipped), copy_path(following.folder, path, zipped)])
+            if src != dst:
+                rename.append([src, dst])
+        else:
+            remove.append(src)
+    remove += key_files(db, job.machine_id, job.target_type, job.target, [oldest.folder])
+    # İzleyiciye: tarihli adlar tarihle, düz adlar ve şifre dosyaları tam yolla beklenir (silinme sayılmaz)
+    expect_deletion(db, job.machine_id, job.target_type, job.target,
+                    [oldest.folder] + [p for p in remove if VERSION_MARK + oldest.folder not in p])
+    return {"job_id": job.id, "oldest": oldest.folder, "next": following.folder, "move": move, "flat": True,
+            "rename": rename, "delete": remove}
+
+
+def flat_archive_files(db, archive):
+    # Tarihsiz arşivin hedefteki bütün dosyaları (düz ve tarihli adlar) ve şifre dosyaları
+    latest = latest_folders(run.get("changed") for run in archive.runs or [])
+    files = set()
+    for run in archive.runs or []:
+        for path, value in (run.get("changed") or {}).items():
+            if value[0] == run["folder"]:
+                files.add(flat_copy(path, run["folder"], value[1], latest))
+    files.update(key_files(db, archive.machine_id, archive.target_type, archive.target,
+                           [run["folder"] for run in archive.runs or []]))
+    return sorted(files)
 
 
 def expect_deletion(db, machine_id, target_type, target, folders):
@@ -2378,6 +2584,7 @@ def local_deletions(body: dict = Body(), machine_id: str = Depends(require_machi
             raise HTTPException(404, "job_not_found")
         watcher.record_restored(db, machine.account_id, "local", machine_id, job.id, job.source, job.target,
                                 clean(restored))
+        panel_mark(db, machine.account_id, "overview")   # silinme sayısı canlı artsın
         watcher.record_deleted(db, machine.account_id, "local", machine_id, job.id, job.source, job.target,
                                clean(deleted))
     return {"saved": True}
@@ -2466,15 +2673,18 @@ def search_catalog(job_id: int, q: str = "", account_id: int = Depends(require_l
 
 
 # ---------------- Eski yedekler (silinen ya da değişen işler) ----------------
-def archive_catalog(db, account_id, job_id, machine_id, source, target_type, target, reason):
+def archive_catalog(db, account_id, job_id, machine_id, source, target_type, target, reason, flat=None):
     # İşin katalog kayıtları arşive taşınır (yedekleri hedefte kalır). Kaydı yoksa (hiç yedek yok) arşiv oluşmaz.
+    # flat: yedekler tarihsiz mi (verilmezse işin şimdiki ayarı); her kayıtta "flat" olarak saklanır
     runs = db.scalars(select(CatalogRun).where(CatalogRun.job_id == job_id).order_by(CatalogRun.id)).all()
     if not runs:
         return None
+    if flat is None:
+        flat = job_is_flat(db.get(Job, job_id))
     archive = JobArchive(account_id=account_id, machine_id=machine_id, source=source, target_type=target_type,
                          target=target, reason=reason, archived_at=datetime.now().isoformat(timespec="seconds"),
                          runs=[{"id": r.id, "folder": r.folder, "changed": r.changed or {}, "deleted": r.deleted or [],
-                                "incomplete": r.incomplete} for r in runs])
+                                "incomplete": r.incomplete, **({"flat": True} if flat else {})} for r in runs])
     db.add(archive)
     db.execute(delete(CatalogRun).where(CatalogRun.job_id == job_id))
     db.flush()
@@ -2488,9 +2698,12 @@ def request_archive_delete(db, archive):
         pending = db.get(RestoreRequest, archive.delete_request_id)
         if pending is not None and pending.status == "pending":
             return pending.id
+    if archive_flat(archive):
+        files = flat_archive_files(db, archive)   # tarihsiz: düz ve tarihli adlar, şifre dosyaları
+    else:
+        files = sorted({run["folder"] for run in archive.runs or []})
     request = RestoreRequest(machine_id=archive.machine_id, source=archive.source, target=archive.target,
-                             target_type=archive.target_type, kind="delete", status="pending",
-                             files=sorted({run["folder"] for run in archive.runs or []}),
+                             target_type=archive.target_type, kind="delete", status="pending", files=files,
                              created_at=datetime.now().isoformat(timespec="seconds"))
     expect_deletion(db, archive.machine_id, archive.target_type, archive.target, request.files)
     db.add(request)
@@ -2667,6 +2880,7 @@ def direct_item(db, item, account_id):
         owner = own_job(db, item.get("job_id"), account_id)
     if owner.target_type not in cloud.cloud_kinds():
         raise HTTPException(400, "restore_not_cloud")
+    copy = physical_copy(db, owner, copy, path, folder, zipped)   # tarihsiz işte buluttaki gerçek adı
     return {"kind": owner.target_type, "target": owner.target, "machine_id": owner.machine_id, "copy": copy,
             "path": path, "folder": folder, "zipped": zipped}
 
@@ -3222,6 +3436,8 @@ def path_check_done(check_id: str, body: dict = Body(), machine_id: str = Depend
         if check is None or check["machine_id"] != machine_id:
             raise HTTPException(404, "path_check_not_found")
         check["result"] = result
+        account_id = check["account_id"]
+    notify_panel(account_id, "path_check")   # iş formu sonucu hemen göstersin
     return {"saved": True}
 
 
@@ -3240,8 +3456,10 @@ def restore_pending(machine_id: str = Depends(require_machine)):
     with Session() as db:
         rows = db.scalars(select(RestoreRequest).where(RestoreRequest.machine_id == machine_id,
                                                        RestoreRequest.status == "pending").order_by(RestoreRequest.id))
-        # files: silme isteğinde silinecek tarih klasörleri
-        return [{"id": r.id, "kind": r.kind, "target": r.target, "target_type": r.target_type, "path": r.path,
+        # files: silme isteğinde silinecek tarih klasörleri (tarihsiz işte dosyaların gerçek adları).
+        # path: istenen kopya; istekte "<tarih>/<yol>" diye durur, tarihsiz işte servise hedefteki gerçek adı gider
+        return [{"id": r.id, "kind": r.kind, "target": r.target, "target_type": r.target_type,
+                 "path": request_physical_path(db, r) if r.kind == "file" else r.path,
                  "files": r.files if r.kind == "delete" else None} for r in rows]
 
 
@@ -3686,6 +3904,8 @@ def notify(db, account_id, machine_id, machine_name, kind, details=(), job_id=0,
 def add_event(db, account_id, machine_id, kind, job=None, params=None, time=None):
     # Genel bakıştaki olay akışına bir satır: cümle değil olayın türü ve değerleri (panel dil dosyasından yazar)
     panel_mark(db, account_id, "overview")
+    if kind.startswith("machine_") or kind == "removal_requested":
+        panel_mark(db, account_id, "machines")   # makine eklendi / kaldırılıyor / kaldırıldı
     db.add(Event(account_id=account_id, machine_id=machine_id, time=time or datetime.now().isoformat(timespec="seconds"),
                  kind=kind, job=job, params=params or {}))
 

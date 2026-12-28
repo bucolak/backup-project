@@ -288,6 +288,17 @@
         <p class="hint" id="encrypt-note"></p>
       </fieldset>
       </div>
+      <!-- Tarih klasörleri: kapalıyken yedekler doğrudan hedefte, değişen dosyanın eski hali adında tarihle yanında -->
+      <div class="row">
+      <fieldset class="field" id="dated-field">
+        <div class="legend-row"><legend data-t="form.dated"></legend><button class="tip" type="button" data-t-aria-label="form.dated_about" data-t-tip="form.dated_tip">!</button></div>
+        <div class="seg" role="radiogroup" data-t-aria-label="form.dated">
+          <label><input type="radio" name="dated" value="on" checked><span data-t="form.dated_on"></span></label>
+          <label><input type="radio" name="dated" value="off"><span data-t="form.dated_off"></span></label>
+        </div>
+        <p class="hint" id="dated-note"></p>
+      </fieldset>
+      </div>
       <!-- Geri dönüşüm klasörü: sadece Taşı + yerel hedefte görünür. Açıkken taşınan dosyalar silinmez, açık haliyle
            hedefteki _bykup_recycle klasörüne taşınır; diskte boş yer sınırın altına düşünce en eskiler silinir -->
       <section class="recycle-box" id="recycle-box" aria-labelledby="recycle-title" hidden>

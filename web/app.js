@@ -299,7 +299,7 @@ function loadStatus() {
     .then((data) => {
       statuses = {};
       data.forEach((row) => { statuses[row.machine_id] = row; });
-      if (!form.hidden) updateEncryptField();   // makinenin servisi şifreleme yapabiliyor mu (form açıkken değişebilir)
+      if (!form.hidden) { updateEncryptField(); updateDatedField(); }   // servis şifreleme / tarihsiz yedek yapabiliyor mu
       render();
       if (!$("pane-machines").hidden && !$("settings-view").hidden) renderMachines();
       if (!$("overview-view").hidden) renderOverview();
@@ -334,6 +334,7 @@ function timeText(iso) {
 // ---- Loglar sekmesi ----
 let logsRequest = 0;   // sadece en son isteğin cevabı gösterilir (eski, filtresiz cevap sonradan gelip üzerine yazmasın)
 function loadLogs() {
+  logsChecked = Date.now();   // sigorta sayacı (aşağıda): az önce soruldu
   const request = ++logsRequest;
   const params = new URLSearchParams();
   if ($("log-client").value) params.set("machine_id", $("log-client").value);
@@ -1277,15 +1278,23 @@ function machineAction(e) {
 }
 
 // Kaldırılmakta olan makine varken liste 5 saniyede bir yenilenir: servis kendini kaldırınca satır düşsün
+// (canlı haber varken sunucu kaldırma bitince "machines" der; yoksa 5 saniyede bir)
 setInterval(() => {
-  if (loggedIn && machineList.some((m) => m.removal_requested_at)) loadMachines().then(load);
+  if (loggedIn && !document.hidden && !eventsLive() && machineList.some((m) => m.removal_requested_at)) loadMachines().then(load);
 }, 5000);
 $("log-client").addEventListener("change", loadLogs);
 $("log-level").addEventListener("change", loadLogs);
 $("log-since").addEventListener("change", loadLogs);
 let logSearchTimer = null;   // yazarken her tuşta değil, yazmayı bırakınca ara
 $("log-search").addEventListener("input", () => { clearTimeout(logSearchTimer); logSearchTimer = setTimeout(loadLogs, 400); });
-setInterval(() => { if (loggedIn && !$("logs-view").hidden) loadLogs(); }, 5000);   // sekme açıkken 5 saniyede bir yenile
+// Loglar sayfası açıkken: yeni satır gelince sunucu "logs" der (canlı haber, aşağıda); canlı haber yoksa 5 saniyede bir,
+// varken de kaçan haber için SAFETY_MS'de bir
+let logsChecked = 0;
+setInterval(() => {
+  if (!loggedIn || document.hidden || $("logs-view").hidden) return;
+  if (eventsLive() && Date.now() - logsChecked < SAFETY_MS) return;
+  loadLogs();
+}, 5000);
 
 // ---- Geri yükleme ----
 // İşler'de bir işin "Geri yükle" düğmesiyle açılır: o işin hedefindeki tarih klasörleri listelenir,
@@ -1311,13 +1320,14 @@ function postJson(url, body) {
   return apiJson(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 }
 
-// İstek "pending" olduğu sürece 2 saniyede bir sor; bitince sonucu döndür.
+// İstek "pending" olduğu sürece sor; bitince sonucu döndür. Canlı haber varken istek bitince sunucu "restore" der
+// (en geç 15 saniyede bir yine sorulur), yoksa 2 saniyede bir.
 // alive(): istek hâlâ geçerli mi (sayfadan çıkıldıysa ya da seçim temizlendiyse yok sayılır)
 function waitRequest(id, alive) {
   return apiJson("/restore/requests/" + id).then((r) => {
     if (!alive()) throw new Error("cancelled");
     if (r.status !== "pending") return r;
-    return new Promise((resolve) => setTimeout(resolve, 2000)).then(() => waitRequest(id, alive));
+    return waitBell("restore", eventsLive() ? 15000 : 2000).then(() => waitRequest(id, alive));
   });
 }
 
@@ -2105,18 +2115,20 @@ function startSourceCheck() {
   postJson("/machines/" + encodeURIComponent(machineId) + "/path-check", { path })
     .then((data) => {
       if (data.result) { finish(data.result, data.reason); return; }
-      let tries = 0;
+      // Sonuç gelince sunucu "path_check" der (canlı haber); yoksa saniyede bir sorulur. En fazla 30 saniye beklenir.
+      const deadline = Date.now() + 30000;
+      const next = () => waitBell("path_check", eventsLive() ? 5000 : 1000).then(poll);
       const poll = () => {
         if (seq !== sourceCheckSeq || form.hidden) return;
         apiJson("/path-checks/" + encodeURIComponent(data.id))
           .then((r) => {
             if (r.result) finish(r.result, r.reason);
-            else if (++tries < 30) setTimeout(poll, 1000);
+            else if (Date.now() < deadline) next();
             else finish("unavailable", "no_answer");
           })
           .catch(() => finish("unavailable", "no_answer"));
       };
-      setTimeout(poll, 1000);
+      next();
     })
     .catch(() => finish("unavailable", "no_answer"));
 }
@@ -2164,6 +2176,7 @@ function validate(job) {
   }
   if (job.encrypt && job.compression === "zip") return t("form.error_encrypt_zip");
   if (job.encrypt && !encryptSupported(job.machine_id)) return t("form.error_encrypt_unsupported");
+  if (job.dated === false && !flatSupported(job.machine_id)) return t("form.error_flat_unsupported");
   // 7z'yi servisin yeni sürümü yapar: eski servis 7z'li işi çalıştıramaz (API de bakar)
   if (job.compression === "7z" && !((statuses[job.machine_id] || {}).status?.compressions || []).includes("7z")) {
     return t("form.error_7z_unsupported");
@@ -2206,6 +2219,7 @@ function readForm() {
     mode: getSeg("mode"),
     compression: getSeg("compression"),
     encrypt: getSeg("encrypt") === "on",
+    dated: getSeg("dated") === "on",   // false: tarihsiz yedek (yedekler doğrudan hedefte)
     backup_type: getSeg("backup-type"),
     keep: getSeg("keep") === "last" ? Number($("keep-count").value) : null,   // null: hepsi
     // Geri dönüşüm klasörü: kutu görünüyor ve açıksa boş yer sınırı (GB), değilse null (kapalı)
@@ -2312,7 +2326,8 @@ function render() {
       ${items.map(({ j, i }) => {
         const s = statuses[j.machine_id] && statuses[j.machine_id].status.jobs.find((x) => x.id === j.id);
         const packed = { zip: "compression.zip_short", "7z": "compression.7z_short" }[j.compression || "none"];
-        const extra = [t("mode." + (j.mode || "copy")), packed ? t(packed) : "", j.encrypt ? t("jobs.encrypted") : ""]
+        const extra = [t("mode." + (j.mode || "copy")), packed ? t(packed) : "", j.encrypt ? t("jobs.encrypted") : "",
+          j.dated === false ? t("jobs.flat") : ""]
           .filter(Boolean).join(" · ");
         return `
       <div class="job${j.id === highlightJob && Date.now() < highlightUntil ? " hl" : ""}" data-job-id="${j.id}">
@@ -2424,6 +2439,7 @@ function fillForm(job) {
   setSeg("mode", job.mode || "copy");
   setSeg("compression", job.compression || "none");
   setSeg("encrypt", job.encrypt ? "on" : "off");
+  setSeg("dated", job.dated === false ? "off" : "on");
   setSeg("backup-type", job.backup_type || "full");
   setSeg("keep", job.keep ? "last" : "all");
   if (job.keep) $("keep-count").value = job.keep;
@@ -2489,8 +2505,23 @@ function updateEncryptField() {
   $("encrypt-note").classList.toggle("warn-note", supported && !on);
 }
 
+// Tarih klasörleri: kapalıyken (tarihsiz yedek) dosyalar doğrudan hedefte, kaynaktaki adlarıyla durur; değişen dosyanın
+// eski hali adına yedeğin tarihini alır ve yanında kalır. Eski servisli makinede kapatılamaz. Varsayılan açık.
+function flatSupported(machineId) {
+  return !machineId || ((statuses[machineId] || {}).status?.features || []).includes("flat");
+}
+function updateDatedField() {
+  const supported = flatSupported($("machine").value);
+  const offInput = form.querySelector('input[name="dated"][value="off"]');
+  offInput.disabled = !supported;
+  if (!supported && offInput.checked) setSeg("dated", "on");
+  $("dated-note").textContent = !supported ? t("form.dated_unsupported")
+    : t(getSeg("dated") === "on" ? "form.dated_on_note" : "form.dated_off_note");
+}
+
 form.addEventListener("change", (e) => {
   if (["encrypt", "compression"].includes(e.target.name)) updateEncryptField();
+  if (e.target.name === "dated" || e.target.id === "machine") updateDatedField();
   if (e.target.name === "mode" || e.target.name === "keep") updateKeepField();
   if (["mode", "recycle"].includes(e.target.name) || e.target.id === "target-type") updateRecycleBox();
 });
@@ -2524,6 +2555,7 @@ function openForm(open, index = null) {
   updateKeepField();
   updateRecycleBox();
   updateEncryptField();
+  updateDatedField();
   if (open) Promise.allSettled([loadMachines(), refreshTargetTypes()]).then(rebaseForm);   // yeni kaydolan makineler, güncel hedef türleri
   renderJobChannels();
   updateScheduleFields();
@@ -3145,6 +3177,8 @@ $("logout-btn").addEventListener("click", () => {
 // ---- Canlı haber (SSE) ----
 // Panel /events adresini açık tutar: sunucu bir makinenin durumu değişince "status", genel bakışta bir şey değişince
 // (sorun açıldı/kapandı, yeni olay) "overview" der; panel o zaman sorar (zil: veri yine /status ve /overview'dan gelir).
+// Diğer haberler: "logs" (Loglar sayfası açıkken yenilenir), "machines" (makine listesi ve kurulum kodları), "restore"
+// ve "path_check" (bekleyen geri yükleme / klasör kontrolü hemen sorar: waitBell).
 // Sekme görünmezken (başka sekmeye geçildi, tarayıcı küçültüldü) bağlantı kapanır ve hiç sorulmaz; sekmeye dönülünce
 // yeniden açılır ve bir kez sorulur. Bağlantı yoksa (kurulamadı ya da koptu) eskisi gibi düzenli sorulur: durum 3 sn'de,
 // genel bakış 10 sn'de bir. Bağlıyken de kaçan bir haber için SAFETY_MS'de bir sorulur (ONLINE_SECONDS'tan kısa olmalı:
@@ -3155,6 +3189,29 @@ let eventsTried = 0;          // en son ne zaman bağlanmaya çalışıldı
 let lastStatusLoad = 0, lastOverviewLoad = 0;
 let statusBusy = false, statusAgain = false, overviewBusy = false, overviewAgain = false;
 const eventsLive = () => events !== null && events.readyState === EventSource.OPEN;
+
+// Bir haberi bekle: zil gelince ya da ms dolunca biter (hangisi önce olursa)
+const bellWaiters = {};   // haber türü -> bekleyenler
+function waitBell(kind, ms) {
+  return new Promise((resolve) => {
+    const list = (bellWaiters[kind] = bellWaiters[kind] || []);
+    const done = () => {
+      clearTimeout(timer);
+      const i = list.indexOf(done);
+      if (i >= 0) list.splice(i, 1);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    list.push(done);
+  });
+}
+function ringBell(kind) {
+  (bellWaiters[kind] || []).slice().forEach((done) => done());
+}
+function machinesChanged() {
+  loadMachines().then(load);
+  if (!$("settings-view").hidden && !$("pane-machines").hidden) loadEnroll();
+}
 
 // Aynı anda tek istek: sürerken yeni zil gelirse bitince bir kez daha sorulur
 function refreshStatus() {
@@ -3179,9 +3236,18 @@ function openEvents() {
   if (events || !loggedIn || document.hidden) return;
   eventsTried = Date.now();
   events = new EventSource(API_URL + "/events");
-  events.addEventListener("open", () => { refreshStatus(); refreshOverview(); });   // bağlanınca: arada kaçanlar
+  events.addEventListener("open", () => {   // bağlanınca: arada kaçanlar
+    refreshStatus();
+    refreshOverview();
+    checkPanelVersion();
+    if (!$("logs-view").hidden) loadLogs();
+  });
   events.addEventListener("status", refreshStatus);
   events.addEventListener("overview", refreshOverview);
+  events.addEventListener("logs", () => { if (!$("logs-view").hidden) loadLogs(); });
+  events.addEventListener("machines", machinesChanged);
+  events.addEventListener("restore", () => ringBell("restore"));
+  events.addEventListener("path_check", () => ringBell("path_check"));
   // Tarayıcı kopan bağlantıya kendisi yeniden bağlanır; vazgeçtiyse (CLOSED: giriş yok, adres yok) bırakılır,
   // bir süre sonra yeniden denenir
   events.addEventListener("error", () => { if (events && events.readyState === EventSource.CLOSED) events = null; });
@@ -3235,7 +3301,7 @@ function checkPanelVersion() {
     .catch(() => {});
 }
 checkPanelVersion();
-setInterval(checkPanelVersion, 60000);
+setInterval(() => { if (!document.hidden) checkPanelVersion(); }, 60000);   // gizli sekmede sorulmaz
 document.addEventListener("visibilitychange", () => { if (!document.hidden) checkPanelVersion(); });
 $("update-reload").addEventListener("click", () => location.reload());
 
@@ -3275,9 +3341,10 @@ function loadOverview() {
     });
 }
 // Genel bakış (açık sorun sayısı her sekmedeki rozette görünür) canlı haberle yenilenir (yukarıda: refreshOverview).
-// Makineler sayfası açıkken: bekleyen kodlar ve yeni eklenen makineler 10 saniyede bir
+// Makineler sayfası açıkken: bekleyen kodlar ve yeni eklenen makineler (canlı haber varken "machines" gelince; yoksa
+// 10 saniyede bir)
 setInterval(() => {
-  if (!loggedIn) return;
+  if (!loggedIn || document.hidden || eventsLive()) return;
   if (!$("settings-view").hidden && !$("pane-machines").hidden) { loadEnroll(); loadMachines(); }
 }, 10000);
 
@@ -3338,9 +3405,11 @@ function tickSince() {
   });
 }
 setInterval(tickSince, 1000);
-// Silme sürerken genel bakış 3 saniyede bir yenilenir (normalde 10)
+// Silme sürerken: canlı haber yoksa genel bakış 3 saniyede bir yenilenir
 setInterval(() => {
-  if (loggedIn && overview && overview.problems.some((p) => p.kind === "backups_deleted" && deletionOngoing(p))) loadOverview();
+  // (canlı haber varken silinme sayısı değişince sunucu "overview" der; yoksa silme sürerken 3 saniyede bir)
+  if (loggedIn && !document.hidden && !eventsLive() && overview
+      && overview.problems.some((p) => p.kind === "backups_deleted" && deletionOngoing(p))) loadOverview();
 }, 3000);
 function acknowledgeDeletions(button) {
   askConfirm({ title: t("problem.backups_deleted.ack_title"), text: t("problem.backups_deleted.ack_text"),

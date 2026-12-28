@@ -184,6 +184,8 @@ class Job(Base):
     recycle_free_gb: Mapped[int | None] = mapped_column(Integer)
     # encrypt: yedekler şifreli 7z (AES-256) olur; her yedeğin şifresi ayrı, kilitli hali backup_keys'te
     encrypt: Mapped[int | None] = mapped_column(Integer)
+    # dated: 0 = tarihsiz yedek (yedekler doğrudan hedefte, eski sürümler adında tarihle); boş ya da 1 = tarih klasörü
+    dated: Mapped[int | None] = mapped_column(Integer)
 
 
 class CatalogRun(Base):

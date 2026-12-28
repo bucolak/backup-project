@@ -17,6 +17,7 @@ kodunu API ile paylaşır. Her şirketin her bulut hesabı (pCloud, Drive) için
 import json
 import logging
 import os
+import re
 import threading
 import time
 from datetime import datetime, timedelta
@@ -44,21 +45,44 @@ def now_text():
     return datetime.now().isoformat(timespec="seconds")
 
 
-def backup_path(rel):
-    # Servisin yazdığı bir yedek dosyası mı: ilk klasör tarih klasörü (2026-12-07_02-00-00)
+def backup_path(rel, flat=False):
+    # Servisin yazdığı bir yedek dosyası mı: ilk klasör tarih klasörü (2026-12-07_02-00-00). Tarihsiz işte hedefteki
+    # her dosya (geri dönüşüm klasörü, servisin geçici ve deneme dosyaları hariç)
+    if flat:
+        name = rel.rsplit("/", 1)[-1]
+        return (bool(rel) and rel.split("/", 1)[0] != "_bykup_recycle" and not name.endswith(".bksvc.part")
+                and not name.startswith(".bksvc-probe"))
     return "/" in rel and api.BACKUP_FOLDER.match(rel.split("/", 1)[0]) is not None
+
+
+VERSION_DATE = re.compile(r"~(\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2})(\.|$)")   # tarihsiz işte eski sürümün adındaki tarih
+
+
+def flat_target(db, machine_id, job_id, kind, target):
+    # Hedefin sahibi (iş, yoksa aynı hedefli arşiv) tarihsiz mi
+    if job_id:
+        return api.job_is_flat(db.get(Job, job_id))
+    return any(api.archive_flat(a) for a in db.scalars(select(JobArchive).where(
+        JobArchive.machine_id == machine_id, JobArchive.target_type == kind, JobArchive.target == target)))
+
+
+def own_deletion(rel, expected):
+    # Sistemin kendi silmesi mi: tarih klasörü beklenen, adındaki sürüm tarihi beklenen ya da tam bu yol bekleniyor
+    version = VERSION_DATE.search(rel.rsplit("/", 1)[-1])
+    return rel.split("/", 1)[0] in expected or rel in expected or (version is not None and version.group(1) in expected)
 
 
 # ---- sayma ve sorun (bulut izleyicisi ve servislerin yerel bildirimi (/machine/deletions) ortak kullanır) ----
 def record_deleted(db, account_id, kind, machine_id, job_id, source, target, rels):
     """Silinen yedek dosyaları: yedek olmayanlar, sistemin kendi silmeleri ve zaten bilinenler ayıklanır, kalanlar
     deleted_copies'e yazılır ve işin sorunu açılır / sayısı güncellenir. Eklenen yolları döndürür."""
-    rels = [rel for rel in dict.fromkeys(rels) if isinstance(rel, str) and backup_path(rel)]
+    flat = flat_target(db, machine_id, job_id, kind, target)
+    rels = [rel for rel in dict.fromkeys(rels) if isinstance(rel, str) and backup_path(rel, flat)]
     since = (datetime.now() - timedelta(hours=EXPECTED_HOURS)).isoformat(timespec="seconds")
     expected = set(db.scalars(select(ExpectedDeletion.folder).where(
         ExpectedDeletion.machine_id == machine_id, ExpectedDeletion.target_type == kind,
         ExpectedDeletion.target == target, ExpectedDeletion.created_at >= since)))
-    rels = [rel for rel in rels if rel.split("/", 1)[0] not in expected]
+    rels = [rel for rel in rels if not own_deletion(rel, expected)]
     known = set(db.scalars(select(DeletedCopy.path).where(
         DeletedCopy.machine_id == machine_id, DeletedCopy.target_type == kind, DeletedCopy.target == target)))
     rels = [rel for rel in rels if rel not in known]
@@ -102,6 +126,7 @@ def update_problem(db, account_id, kind, machine_id, job_id, source, target, las
                   job=job_text)
     if last is not None:
         params.update(last_at=now_text(), last_path=last)
+    api.panel_mark(db, account_id, "overview")   # silinme sayısı panelde canlı artsın (kayıt bitince zil)
     if problem is None:
         api.open_problem(db, account_id, machine_id, machine.name, KIND, job_id, job_text,
                          rows + [("mail.row.deleted", str(count), False)], params)
@@ -345,6 +370,7 @@ def wanted():
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     os.umask(0o077)
+    api.RING_REMOTE = True   # ayrı programız: panel zilini API'ye /internal/ring ile ilettiriyoruz
     watches = {}
     log.info("watcher started")
     while True:

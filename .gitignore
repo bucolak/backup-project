@@ -13,6 +13,7 @@ downloads/
 api/backup_key.pem
 api/watch_state/
 api/cloud.key
+api/internal.key
 api/notification.json
 notification/settings.json
 deploy/pcloud_token.json

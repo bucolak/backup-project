@@ -10,8 +10,11 @@ Her hedef dosyası aynı şeyleri sağlar (servis hangi hedef olduğunu bilmeden
         .exists(rel)             hedefte rel'de dosya var mı?
         .list()                  geri yükleme için hedefteki dosyalar: [{"path", "size", "modified"}]
         .download(rel, dest)     geri yükleme için hedefteki dosyayı dest'e alır
-        .move(src, dst)          "son N yedek": dosyayı hedefin içinde başka yedeğin klasörüne taşır
-                                 (src yoksa ama dst varsa önceden taşınmış sayılır)
+        .move(src, dst, missing_ok=False)  "son N yedek": dosyayı hedefin içinde başka yedeğin klasörüne taşır
+                                 (src yoksa ama dst varsa önceden taşınmış sayılır); tarihsiz işte sürümün adını
+                                 değiştirir (missing_ok: src hiç yoksa hata değil, korunacak bir şey yok)
+        .remove_file(rel)        tarihsiz işte "son N" ve arşiv silme: tek bir dosyayı siler (yoksa bir şey yapmaz)
+        .has(rel)                tarihsiz işte: hedefte bu adda dosya gerçekten var mı (ad çakışması kontrolü)
         .remove_folder(name)     "son N yedek": bir yedeğin tarih klasörünü içindekilerle siler (yoksa bir şey yapmaz)
         .clean_temp(folder)      (isteğe bağlı) ani kesintide tarih klasöründe yarım kalan geçici dosyaları siler
 rel: hedefin içindeki yol, "/" ile ayrılmış: "2026-11-23_02-00-00/alt/a.txt"
@@ -62,6 +65,7 @@ class Target:
     def __init__(self, job, svc):
         self.root = job["target"]
         self.svc = svc
+        self.flat = job.get("dated") is False   # tarihsiz iş: yedekler doğrudan hedef klasörde
 
     def full(self, rel):
         return os.path.join(self.root, rel.replace("/", os.sep))
@@ -72,8 +76,8 @@ class Target:
     def lock_backup_folder(self, rel):
         """Yedeğin tarih klasörüne sadece servis (root / SYSTEM) ve yöneticiler girebilsin (servisin lock_folder'ı).
         Yoksa kaynakta sadece sahibinin okuyabildiği bir dosya, yedekte makinedeki herkesin okuyabileceği hale gelirdi.
-        Geri yükleme panelden yapılır (servis yapar), kimse bir şey kaybetmez."""
-        self.svc.lock_folder(self.full(rel.split("/")[0]))
+        Geri yükleme panelden yapılır (servis yapar), kimse bir şey kaybetmez. Tarihsiz işte hedef klasörün kendisi."""
+        self.svc.lock_folder(self.root if self.flat else self.full(rel.split("/")[0]))
 
     def check(self):
         # Hedef: klasör oluşturulabiliyor mu, içine yazılabiliyor mu
@@ -151,6 +155,10 @@ class Target:
     def exists(self, rel):
         return os.path.exists(self.svc.lp(self.full(rel)))
 
+    def has(self, rel):
+        # Hedefte bu adda dosya gerçekten var mı (tarihsiz işte ad çakışması kontrolü)
+        return self.exists(rel)
+
     def list(self):
         files = []
         for path in self.svc.list_files(self.root):
@@ -165,10 +173,10 @@ class Target:
     def download(self, rel, dest):
         shutil.copyfile(self.svc.lp(self.full(rel)), self.svc.lp(dest))
 
-    def move(self, src, dst):
+    def move(self, src, dst, missing_ok=False):
         source, target = self.svc.lp(self.full(src)), self.svc.lp(self.full(dst))
-        if not os.path.exists(source) and os.path.exists(target):
-            return   # önceki denemede taşınmış
+        if not os.path.exists(source) and (missing_ok or os.path.exists(target)):
+            return   # önceki denemede taşınmış (ya da taşınacak dosya yok)
         os.makedirs(os.path.dirname(target), exist_ok=True)
         self.lock_backup_folder(dst)
         os.replace(source, target)
@@ -186,6 +194,20 @@ class Target:
                     except OSError:
                         pass   # silinemedi: bir sonraki devamda tekrar denenir
         return removed
+
+    def remove_file(self, rel):
+        path = self.svc.lp(self.full(rel))
+        if os.path.isfile(path):
+            self.svc.clear_readonly(self.full(rel))   # salt okunur dosya Windows'ta silinemez
+            os.remove(path)
+        # Boş kalan klasörler de silinir (hedef klasörün kendisi kalır)
+        parts = rel.split("/")[:-1]
+        while parts:
+            try:
+                os.rmdir(self.svc.lp(self.full("/".join(parts))))
+            except OSError:
+                break   # boş değil (ya da yok)
+            parts.pop()
 
     def remove_folder(self, name):
         def writable(func, path, _):

@@ -1268,7 +1268,8 @@ def run_key(job, target, folder):
         try:
             with open(lp(temp), "w", encoding="utf-8") as f:
                 json.dump({"v": 1, "id": entry["id"], "sealed": sealed}, f)
-            target.save(temp, folder + "/" + KEY_FILE_PREFIX + entry["id"],
+            key_rel = (KEY_FILE_PREFIX + folder + "-" + entry["id"]) if is_flat(job) else (folder + "/" + KEY_FILE_PREFIX + entry["id"])
+            target.save(temp, key_rel,
                         {"copied": 0, "size": os.path.getsize(lp(temp)), "status": "copying"})
         finally:
             if os.path.exists(lp(temp)):
@@ -1599,9 +1600,67 @@ def get_target(job):
 
 
 def backup_rel_path(job, path, folder, zipped):
-    """Dosyanın hedefin içindeki yolu: "<tarih klasörü>/alt/a.txt" (sıkıştırılmışsa a.txt.zip / a.txt.7z)."""
-    rel = folder + "/" + os.path.relpath(path, job["source"]).replace(os.sep, "/")
-    return rel + copy_suffix(zipped)
+    """Dosyanın hedefin içindeki yolu: "<tarih klasörü>/alt/a.txt" (sıkıştırılmışsa a.txt.zip / a.txt.7z).
+    Tarihsiz işte (is_flat) en son yazılan sürümün yolu: "alt/a.txt" (tarih klasörü yok)."""
+    rel = os.path.relpath(path, job["source"]).replace(os.sep, "/")
+    return (rel if is_flat(job) else folder + "/" + rel) + copy_suffix(zipped)
+
+
+# ---- Tarihsiz yedek (işte "dated": false) ----
+# Yedekler tarih klasörüne değil doğrudan hedefe, kaynaktaki adıyla yazılır. Bir dosya değişince eski hali silinmez:
+# önce adına, o halin yazıldığı yedeğin tarihi eklenir (uzantıdan önce: list~2026-12-27_02-00-00.bak), sonra yeni hali
+# düz adla yazılır. Yani düz adlı dosya her zaman en güncel hal. Değişmeyen dosyaya dokunulmaz (Full da sadece yeni ve
+# değişenleri yazar). Sistemin içinde (katalog, şifreler, geri yükleme, "son N") her sürüm yine "<tarih>/<yol>" diye
+# bilinir: hedefteki gerçek ad sadece yazarken ve okurken çevrilir (sunucu geri yükleme ve "son N" için gerçek adları
+# kendisi hesaplar).
+VERSION_MARK = "~"
+VERSION_RE = re.compile(r"~\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}(\.|$)")   # adında sürüm tarihi olan dosya
+
+
+def is_flat(job):
+    return job.get("dated") is False
+
+
+def versioned_rel(rel, folder):
+    """Eski sürümün hedefteki adı: "alt/list.bak" + 2026-12-27_02-00-00 -> "alt/list~2026-12-27_02-00-00.bak"
+    (rel sıkıştırma eki olmadan; ek sonra eklenir)."""
+    head, _, name = rel.rpartition("/")
+    base, ext = os.path.splitext(name)
+    return (head + "/" if head else "") + base + VERSION_MARK + folder + ext
+
+
+flat_lock = threading.Lock()   # tarihsiz işte ad kontrolü + ayırma
+flat_reserved = {}             # (hedef, ad) -> şu an o adı yazan kaynak dosya
+
+
+def name_taken(job, target, rel, path):
+    """Hedefte bu ad başka bir dosyada mı: diskte (bulutta) var ya da başka bir dosya şu an o adı yazıyor"""
+    other = flat_reserved.get((job["target"], rel))
+    return (other is not None and other != path) or target.has(rel)
+
+
+def own_plain(job, path, rel):
+    """Hedefteki düz adlı dosya bu kaynak dosyanın önceki yedeği mi (kaydına göre)"""
+    record = backed_up.get((job["source"], job["target"]), {}).get(path)
+    return bool(record) and len(record) >= 4 and backup_rel_path(job, path, record[2], record[3]) == rel
+
+
+def keep_old_version(job, target, path, folder):
+    """Tarihsiz işte dosyanın yeni hali yazılmadan önce: hedefteki düz adlı eski hal, yazıldığı yedeğin tarihini adına
+    alır (üstüne yazılıp kaybolmasın). Kaydı yoksa ya da eski hal bu yedekte yazıldıysa (tekrar deneme) dokunulmaz."""
+    record = backed_up.get((job["source"], job["target"]), {}).get(path)
+    if not record or len(record) < 4 or record[2] == folder:
+        return
+    rel = os.path.relpath(path, job["source"]).replace(os.sep, "/")
+    suffix = copy_suffix(record[3])
+    plain, old = rel + suffix, versioned_rel(rel, record[2]) + suffix
+    if name_taken(job, target, old, path):
+        # Sürümün adı hedefte başka bir dosyada (kaynakta adı tam bu olan bir dosya var): üstüne yazılmaz
+        raise ServiceError("error.flat_name_conflict", path=path)
+    if local_watcher:
+        local_watcher.expect(job["target"], [plain])   # servisin kendi yeniden adlandırması: silinme sayılmaz
+    target.move(plain, old, missing_ok=True)
+    log.info("log.version_kept", path=path, version=target.display(old))
 
 
 # ---- Geri dönüşüm klasörü (recycle) ----
@@ -1610,7 +1669,7 @@ def backup_rel_path(job, path, folder, zipped):
 # yer sınırın (GB) altına düşünce recycle'daki en eski tarih klasöründen başlayarak dosyalar silinir; yedeklere
 # (zip'ler, tarih klasörleri) hiç dokunulmaz. Kontrol her yedeğin başında ve sonunda yapılır.
 RECYCLE_DIR = "_bykup_recycle"
-FEATURES = ["recycle", "path_check", "encrypt", "local_watch"]   # servisin yapabildikleri (panel ve API, eski servisli makinede bunları kullanmaz)
+FEATURES = ["recycle", "path_check", "encrypt", "local_watch", "flat"]   # servisin yapabildikleri (panel ve API, eski servisli makinede bunları kullanmaz)
 
 
 def recycle_limit(job):
@@ -1627,7 +1686,7 @@ def recycle_source(job, path, folder, info=None):
     """Taşınan dosyayı (yedeği doğrulandı) kaynaktan hedefteki recycle klasörüne taşır. Aynı diskte anında taşınır;
     farklı diskte önce geçici adla kopyalanır, diske yazdırılıp adı verilir, sonra kaynaktan silinir (yarıda kesilirse
     kaynak yerinde kalır, recycle'da yarım dosya gerçek adıyla görünmez). Recycle'daki yolu döndürür."""
-    rel = backup_rel_path(job, path, folder, False)
+    rel = folder + "/" + os.path.relpath(path, job["source"]).replace(os.sep, "/")
     dest = os.path.join(job["target"], RECYCLE_DIR, *rel.split("/"))
     os.makedirs(lp(os.path.dirname(dest)), exist_ok=True)
     lock_folder(os.path.join(job["target"], RECYCLE_DIR))
@@ -1790,6 +1849,7 @@ def save_file(job, target, path, folder, info, source_info):
 
     upload_path = path
     temp_zip = None
+    reserved = None   # tarihsiz işte yazılmakta olan ad
     try:
         if zipped:
             # Önce bu bilgisayarın geçici klasöründe zip'le ve zip'i doğrula; hedefe zip konur
@@ -1819,6 +1879,18 @@ def save_file(job, target, path, folder, info, source_info):
             upload_path = temp_zip
 
         info["copied"] = 0
+        if is_flat(job):
+            # Dosyalar aynı anda yedekleniyor: adların kontrolü ve ayrılması tek kilitte (biri eski sürümünü bir ada
+            # taşırken öteki aynı adı yazmasın). Yazılmakta olan ad yazma bitene kadar ayrılmış sayılır.
+            with flat_lock:
+                keep_old_version(job, target, path, folder)
+                if VERSION_RE.search(os.path.basename(path)) and not own_plain(job, path, rel) and name_taken(job, target, rel, path):
+                    # Adı eski sürüm adına benziyor (list~2026-12-27_02-00-00.bak) ve hedefte bu adda başka bir dosyanın
+                    # sürümü duruyor (kaynakta list.bak da var, tarih bir yedeğimizin saatiyle saniyesine kadar aynı):
+                    # üstüne yazılmaz, hiçbir sürüm kaybolmasın
+                    raise ServiceError("error.flat_name_conflict", path=path)
+                flat_reserved[(job["target"], rel)] = path
+            reserved = (job["target"], rel)
         file_sha256, stored_hash = target.save(upload_path, rel, info)
         if not zipped:
             source_sha256 = file_sha256
@@ -1826,6 +1898,9 @@ def save_file(job, target, path, folder, info, source_info):
         # Geçici zip'i her durumda sil
         if temp_zip and os.path.exists(lp(temp_zip)):
             os.remove(lp(temp_zip))
+        if reserved is not None:
+            with flat_lock:
+                flat_reserved.pop(reserved, None)
 
     # Kaynak yedekleme sırasında değiştiyse kopya karışık olabilir: hata say, yeniden deneme kuralı tekrar dener
     after = os.stat(lp(path))
@@ -2024,10 +2099,15 @@ def apply_retention(plan):
             return
         key = (job["source"], job["target"])
         oldest, following, moves = plan.get("oldest", ""), plan.get("next", ""), plan.get("move") or []
-        # Sadece servisin kendi tarih klasörleri, ve sadece o iki klasör arasında taşıma
+        flat = plan.get("flat") is True
+        renames, removes = (plan.get("rename") or [], plan.get("delete") or []) if flat else ([], [])
+        # Sadece servisin kendi tarih klasörleri, ve sadece o iki klasör arasında taşıma. Tarihsiz işte gerçek adlar
+        # (sürüm adı değiştirme, eski sürüm silme): hedefin içinde kalan yollar
         if (not FOLDER_PATTERN.match(oldest) or not FOLDER_PATTERN.match(following)
                 or any(not src.startswith(oldest + "/") or not dst.startswith(following + "/") or ".." in src.split("/")
-                       or ".." in dst.split("/") for src, dst in moves)):
+                       or ".." in dst.split("/") for src, dst in moves)
+                or not all(inside_rel(p) for pair in renames for p in pair) or not all(inside_rel(p) for p in removes)
+                or not all(isinstance(pair, list) and len(pair) == 2 for pair in renames)):
             log.error("log.retention_bad_plan", source=job["source"], target=job["target"])
             return
         with running_lock:
@@ -2035,11 +2115,19 @@ def apply_retention(plan):
                 return   # iş çalışıyor: bir sonraki yedekten sonra
         try:
             target = get_target(job)
-            for src, dst in moves:
-                target.move(src, dst)
-            if local_watcher:
-                local_watcher.expect(job["target"], [oldest])   # servisin kendi silmesi: silinme sayılmaz
-            target.remove_folder(oldest)
+            if flat:
+                if local_watcher:   # servisin kendi silmesi ve yeniden adlandırması: silinme sayılmaz
+                    local_watcher.expect(job["target"], [oldest] + removes + [src for src, _ in renames])
+                for src, dst in renames:
+                    target.move(src, dst, missing_ok=True)
+                for rel in removes:
+                    target.remove_file(rel)
+            else:
+                for src, dst in moves:
+                    target.move(src, dst)
+                if local_watcher:
+                    local_watcher.expect(job["target"], [oldest])   # servisin kendi silmesi: silinme sayılmaz
+                target.remove_folder(oldest)
         except Exception:
             log.exception("log.retention_failed", folder=oldest, source=job["source"], target=job["target"])
             return
@@ -2081,7 +2169,7 @@ def clean_temp(job, folder):
         target = get_target(job)
         if not folder or not hasattr(target, "clean_temp"):
             return
-        removed = target.clean_temp(folder)
+        removed = target.clean_temp("" if is_flat(job) else folder)   # tarihsiz işte geçici dosyalar hedefin kökünde
     except Exception as error:
         log.error("log.temp_clean_failed", folder=folder, error=error_info(error))
         return
@@ -2281,7 +2369,8 @@ def start_local_watch():
     global local_watcher
     import local_watch
     local_watcher = local_watch.LocalWatch(SimpleNamespace(
-        jobs=lambda: list(jobs), lp=lp, FOLDER_PATTERN=FOLDER_PATTERN, TEMP_SUFFIX=TEMP_SUFFIX, DATA_DIR=os.path.dirname(STATE_PATH),
+        jobs=lambda: list(jobs), lp=lp, FOLDER_PATTERN=FOLDER_PATTERN, TEMP_SUFFIX=TEMP_SUFFIX,
+        RECYCLE_DIR=RECYCLE_DIR, VERSION_RE=VERSION_RE, DATA_DIR=os.path.dirname(STATE_PATH),
         api_call=lambda path, body: api_call(path, body), log=log, stopping=stopping))
     local_watcher.start()
 
@@ -2401,12 +2490,18 @@ def api_post(path, data, content_type="application/json"):
         pass
 
 
-def restore_path_ok(path):
-    """Geri yüklenecek yol "2026-12-07_02-00-00/alt/a.txt" gibi olmalı: ".." ya da tam yol olamaz."""
+def inside_rel(path):
+    """Hedefin içinde kalan bir yol mu: "alt/a.txt" gibi; ".." ya da tam yol olamaz, geri dönüşüm klasörü olamaz."""
     if not isinstance(path, str) or "\\" in path or "\0" in path:
         return False
     parts = path.split("/")
-    return len(parts) >= 2 and bool(FOLDER_PATTERN.match(parts[0])) and all(p not in ("", ".", "..") for p in parts)
+    return parts[0] != RECYCLE_DIR and all(p not in ("", ".", "..") for p in parts)
+
+
+def restore_path_ok(path):
+    """Geri yüklenecek yol hedefin içinde olmalı: "2026-12-07_02-00-00/alt/a.txt" (tarihsiz işte "alt/a.txt" ya da
+    "alt/a~2026-12-07_02-00-00.txt"); ".." ya da tam yol olamaz."""
+    return inside_rel(path)
 
 
 def handle_restores():
@@ -2429,14 +2524,19 @@ def handle_restores():
                 # İkinci kontrol (API de bakar): sadece bir yedeğin tarih klasörünün içindeki dosya; hedefin dışı olmaz
                 raise ServiceError("error.restore_path_invalid", path=str(r.get("path")))
             if r["kind"] == "delete":
-                # Silinen işin eski yedekleri: sadece servisin kendi tarih klasörleri silinir (yoksa atlanır)
-                folders = [f for f in r.get("files") or [] if isinstance(f, str) and FOLDER_PATTERN.match(f)]
+                # Silinen işin eski yedekleri: servisin kendi tarih klasörleri silinir (yoksa atlanır). Tarihsiz işte
+                # sunucu dosyaların gerçek adlarını verir (düz ve tarihli adlar, şifre dosyaları)
+                items = [f for f in r.get("files") or [] if isinstance(f, str)]
+                folders = [f for f in items if FOLDER_PATTERN.match(f)]
+                files = [f for f in items if not FOLDER_PATTERN.match(f) and inside_rel(f)]
                 if local_watcher:
-                    local_watcher.expect(r["target"], folders)   # servisin kendi silmesi: silinme sayılmaz
+                    local_watcher.expect(r["target"], folders + files)   # servisin kendi silmesi: silinme sayılmaz
                 for folder in folders:
                     target.remove_folder(folder)
+                for rel in files:
+                    target.remove_file(rel)
                 api_post(base + "/done", b"{}")
-                log.info("log.archive_deleted", target=r["target"], count=len(folders))
+                log.info("log.archive_deleted", target=r["target"], count=len(folders) + len(files))
             elif r["kind"] == "list":
                 files = [f for f in target.list() if not f["path"].rsplit("/", 1)[-1].startswith(KEY_FILE_PREFIX)]
                 api_post(base + "/list", json.dumps(files, ensure_ascii=False).encode("utf-8"))
@@ -3159,8 +3259,9 @@ class BackupService(win32serviceutil.ServiceFramework):
                             paths = list_files(job["source"])
                             listed = list(paths)   # kaynaktaki bütün dosyalar (katalog: kaynağın bu andaki hali)
                             verify = {}
-                            if job.get("backup_type", "full") == "incremental":
+                            if job.get("backup_type", "full") == "incremental" or is_flat(job):
                                 # Her dosya için tek soru: tam bu hali daha önce yedeklendi mi? (kayıttan; yedeklendiyse hangi klasörde)
+                                # Tarihsiz işte Full da böyle: değişmeyen dosyanın tek kopyası zaten hedefte
                                 done = {}
                                 for p in paths:
                                     record = already_backed_up(job, key, p)
