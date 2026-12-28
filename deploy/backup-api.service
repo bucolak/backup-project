@@ -6,7 +6,10 @@ After=network.target
 User=backupapp
 Group=backupapp
 WorkingDirectory=/opt/backup-project/api
-ExecStart=/opt/backup-project/venv/bin/uvicorn api:app --host 127.0.0.1 --port 8001 --proxy-headers --forwarded-allow-ips 127.0.0.1
+# --ws wsproto: open WebSockets (one per machine) take about 30 KB each instead of about 200 KB
+ExecStart=/opt/backup-project/venv/bin/uvicorn api:app --host 127.0.0.1 --port 8001 --proxy-headers --forwarded-allow-ips 127.0.0.1 --ws wsproto
+# Every open connection is a file for Linux; the default limit (1024) would stop new machines at about 1000
+LimitNOFILE=65536
 Restart=on-failure
 RestartSec=10
 # Güvenlik: API'nin yazdığı dosyalar (geri yükleme dosyaları, veritabanı) sadece backupapp'in; /tmp'si kendine özel;

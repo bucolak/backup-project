@@ -1,5 +1,6 @@
 fastapi
 uvicorn
+wsproto   # WebSocket (makinelere anlık haber); uvicorn --ws wsproto
 requests
 sqlalchemy   # veritabanı (models.py)
 alembic      # veritabanı migration'ları (migrations/)

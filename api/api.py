@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -20,12 +21,13 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import requests
-from fastapi import Body, Cookie, Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi import Body, Cookie, Depends, FastAPI, Header, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import Text, cast, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from starlette.background import BackgroundTask
+from starlette.concurrency import run_in_threadpool
 
 # Veritabanı bağlantısı ve tablolar models.py'de (SQLAlchemy)
 from models import (Account, AuthCode, CatalogRun, ChannelCheck, CloudAccount, EnrollCode, Event, Job, JobArchive, JobChannel, JobHealth, Log,
@@ -139,6 +141,8 @@ with open(TARGETS_PATH, encoding="utf-8") as f:
 async def lifespan(app):
     # API başlayınca: makinelerin son durumu belleğe yüklenir, ulaşılamayan makineleri dakikada bir kontrol eden
     # arka plan görevi başlar
+    global ws_loop
+    ws_loop = asyncio.get_running_loop()   # zil (ring) başka thread'lerden bu döngüye iş bırakır
     load_live_status()
     threading.Thread(target=offline_loop, daemon=True).start()
     yield
@@ -1003,6 +1007,73 @@ def require_machine(x_machine_id: Optional[str] = Header(None), x_machine_secret
     return x_machine_id
 
 
+# --- Makinelere anlık haber: WebSocket ile "zil" ---
+# Servis /machine/ws adresine bağlanır ve bağlantı açık kalır. Panelde makineyi ilgilendiren bir şey olunca (iş eklendi,
+# düzenlendi, silindi; geri yükleme ya da silme istendi; kaynak klasör kontrolü başladı) API bu bağlantıdan sadece
+# "ne oldu" bilgisini gönderir (zil). Ayrıntıyı servis yine bugünkü adreslerden alır (/jobs, /restore/pending,
+# /machine/path-checks): kontroller tek yerde kalır. Bağlı olmayan makine (eski servis, WebSocket'i engelleyen ağ)
+# eskisi gibi düzenli sorar; bağlı servis de kaçan bir haber olursa diye 5 dakikada bir sorar.
+# Bekleyen bağlantılar thread tutmaz: async çalışır, event loop hepsini tek thread'de bekletir.
+WS_IDLE_LIMIT = 90   # servis 30 saniyede bir "ping" gönderir; bu kadar saniye hiçbir şey gelmezse bağlantı ölü sayılır
+ws_connections = {}  # makine id -> açık WebSocket (sadece event loop'un thread'i dokunur)
+ws_loop = None       # API'nin event loop'u (lifespan'da alınır)
+
+
+def ring(machine_id, kind):
+    """Zil: makineye "kind" haberini gönder (jobs / restore / path_check). Her thread'den çağrılabilir; iş event loop'un
+    sırasına konur (thread-safe). Makine bağlı değilse bir şey olmaz: servis kendi sorgusunda öğrenir.
+    Veritabanı işlemi bittikten (commit) sonra çağrılmalı: servis hemen sorar, kayıt orada olmalı."""
+    if ws_loop is None or machine_id is None:
+        return
+    asyncio.run_coroutine_threadsafe(ws_send(machine_id, {"type": kind}), ws_loop)
+
+
+async def ws_send(machine_id, message):
+    websocket = ws_connections.get(machine_id)
+    if websocket is None:
+        return
+    try:
+        await websocket.send_text(json.dumps(message))
+    except Exception:
+        pass   # bağlantı o an koptu: kendi döngüsü bitince tablodan çıkar
+
+
+@app.websocket("/machine/ws")
+async def machine_ws(websocket: WebSocket):
+    # Kimlik bugünkü gibi başlıklarda gelir; yanlışsa bağlantı kabul edilmeden kapanır (tarayıcıya 403)
+    machine_id = websocket.headers.get("x-machine-id")
+    try:
+        await run_in_threadpool(require_machine, machine_id, websocket.headers.get("x-machine-secret"))
+    except HTTPException:
+        await websocket.close(code=1008)   # 1008: kural ihlali
+        return
+    await websocket.accept()
+    # Aynı makineden yeni bağlantı: yeni olan geçerli, eskisi kapanır (eski bağlantı ölmüş ama sunucu henüz fark
+    # etmemiş olabilir; zil ona çalarsa haber kaybolur)
+    old = ws_connections.get(machine_id)
+    ws_connections[machine_id] = websocket
+    if old is not None:
+        try:
+            await old.close(code=4000)   # 4000: aynı makineden yeni bağlantı geldi
+        except Exception:
+            pass
+    try:
+        while True:
+            text = await asyncio.wait_for(websocket.receive_text(), WS_IDLE_LIMIT)
+            if text == "ping":
+                await websocket.send_text('{"type": "pong"}')
+    except asyncio.TimeoutError:
+        try:
+            await websocket.close(code=1001)   # 1001: gidiyor (sessiz kaldı)
+        except Exception:
+            pass
+    except (WebSocketDisconnect, RuntimeError):
+        pass   # servis kapattı ya da bağlantı koptu
+    finally:
+        if ws_connections.get(machine_id) is websocket:
+            del ws_connections[machine_id]
+
+
 def add_event_log(db, machine_id, account_id, code, params):
     # Panelde yapılan makine işlemleri (eklendi / çıkarıldı) o makinenin loglarına yazılır (kod + değerler)
     db.add(Log(machine_id=machine_id, account_id=account_id, time=datetime.now().isoformat(timespec="milliseconds"),
@@ -1735,6 +1806,7 @@ def add_job(body: dict = Body(), account_id: int = Depends(require_confirmed)):
         db.add(job)
         db.flush()   # işin numarası (id) veritabanından gelsin
         write_job_channels(db, job.id, body)
+    ring(job.machine_id, "jobs")
     return {"id": job.id}
 
 
@@ -1762,6 +1834,9 @@ def update_job(job_id: int, body: dict = Body(), account_id: int = Depends(requi
             # Kaynak ya da hedef değişti: eski yedekler eski klasörde kalır, "(eski ayar)" olarak ayrıca görünür
             archive_catalog(db, account_id, job_id, old_machine, old_source, old_target[0], old_target[1], "changed")
         write_job_channels(db, job_id, body)
+    ring(old_machine, "jobs")
+    if job.machine_id != old_machine:
+        ring(job.machine_id, "jobs")   # iş başka makineye taşındı: iki makinenin de işleri değişti
     return {"saved": True}
 
 
@@ -1782,6 +1857,10 @@ def delete_job(job_id: int, backups: str = "keep", account_id: int = Depends(req
             request_archive_delete(db, archive)
         db.execute(delete(Problem).where(Problem.job_id == job_id))
         db.execute(delete(Job).where(Job.id == job_id))
+        machine_id = job.machine_id
+    ring(machine_id, "jobs")
+    if archive is not None and backups == "delete":
+        ring(machine_id, "restore")   # yedekleri silme isteği
     return {"deleted": True}
 
 
@@ -1967,6 +2046,7 @@ def create_restore(job_id, kind, account_id, path=None):
                                  created_at=datetime.now().isoformat(timespec="seconds"))
         db.add(request)
         db.flush()   # isteğin numarası (id) veritabanından gelsin
+    ring(request.machine_id, "restore")
     return {"id": request.id}
 
 
@@ -2382,7 +2462,11 @@ def search_archive(archive_id: int, q: str = "", account_id: int = Depends(requi
 def delete_archive(archive_id: int, account_id: int = Depends(require_confirmed)):
     # Panel (Geri yükle): eski yedekleri hedeften sil. Servis siler (makine kapalıysa açılınca), sonra arşiv kalkar.
     with Session() as db, db.begin():
-        return {"id": request_archive_delete(db, own_archive(db, archive_id, account_id))}
+        archive = own_archive(db, archive_id, account_id)
+        request_id = request_archive_delete(db, archive)
+        machine_id = archive.machine_id
+    ring(machine_id, "restore")
+    return {"id": request_id}
 
 
 @app.post("/restore/list")
@@ -2404,7 +2488,8 @@ def restore_file(job: dict = Body(), account_id: int = Depends(require_login)):
                                      status="pending", created_at=datetime.now().isoformat(timespec="seconds"))
             db.add(request)
             db.flush()
-            return {"id": request.id}
+        ring(request.machine_id, "restore")
+        return {"id": request.id}
     return create_restore(job.get("job_id"), "file", account_id, job.get("path"))
 
 
@@ -2977,6 +3062,7 @@ def path_check_start(machine_id: str, body: dict = Body(), account_id: int = Dep
         check_id = secrets.token_urlsafe(12)
         path_checks[check_id] = {"machine_id": machine_id, "account_id": account_id, "path": path.strip(),
                                  "created": time.time(), "result": None}
+    ring(machine_id, "path_check")
     return {"id": check_id}
 
 

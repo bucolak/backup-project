@@ -5,6 +5,7 @@ import logging
 import lzma
 import os
 import platform
+import random
 import re
 import secrets
 import shutil
@@ -25,6 +26,8 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from zipfile import ZIP_DEFLATED, ZipFile
+
+import websocket   # websocket-client: sunucudan anlık haber (zil)
 
 import base64
 import ctypes
@@ -82,6 +85,12 @@ SERVER_PATH = os.path.join(DATA_DIR, "server.json")
 API_URL = None
 API_CHECK_SECONDS = 30                    # API'ye kaç saniyede bir sorulacak
 STATUS_REPORT_SECONDS = 5                 # durum (sonuçlar ve ilerleme) ve yeni loglar API'ye kaç saniyede bir gönderilecek
+# Sunucudan anlık haber (WebSocket "zil"): bağlıyken işler ve geri yüklemeler zil çalınca hemen alınır, ayrıca kaçan
+# bir haber için SAFETY_CHECK_SECONDS'ta bir sorulur. Bağlı değilken eskisi gibi API_CHECK_SECONDS / STATUS_REPORT_SECONDS.
+SAFETY_CHECK_SECONDS = 300
+WS_PING_SECONDS = 30                      # bağlantı açıkken kaç saniyede bir "ping" gönderilecek (sunucu "pong" der)
+WS_DEAD_SECONDS = 90                      # sunucudan bu kadar saniye hiçbir şey gelmezse bağlantı ölü sayılır
+WS_RETRY_MAX = 60                         # yeniden bağlanma beklemesi 1, 2, 4... saniye, en fazla bu kadar (+ rastgele pay)
 CHECKPOINT_SECONDS = 60                   # yedek sürerken yedeklenen dosyalar kaç saniyede bir diske yazılacak
 # Yedek sürerken servis durursa (bilgisayar kapandı, elektrik gitti, çöktü) açılınca kaldığı yerden devam eder; ama
 # kesintinin üzerinden bu kadar zaman geçtiyse (ya da bir sonraki yedeğin zamanı geldiyse) yarım yedek bırakılır
@@ -332,6 +341,9 @@ space_lock = threading.Lock()     # boş alan hesabına aynı anda tek thread do
 running_lock = threading.Lock()   # ortak verilere aynı anda tek thread dokunsun
 state_lock = threading.Lock()     # state.json'a aynı anda tek thread yazsın
 stopping = threading.Event()      # servis durduruluyor mu?
+ws_connected = threading.Event()  # sunucuya WebSocket ile bağlı mı (zil duyulabiliyor mu)
+jobs_changed = threading.Event()  # zil: işler değişti, ana döngü hemen API'den alsın
+restore_waiting = threading.Event()   # zil: geri yükleme / silme isteği ya da klasör kontrolü var
 last_api_check = 0                # API'ye en son ne zaman soruldu
 last_status_report = 0            # durum API'ye en son ne zaman gönderildi
 last_checkpoint = 0               # yedeklenen dosyalar en son ne zaman diske yazıldı (yedek sürerken)
@@ -2492,11 +2504,82 @@ def handle_path_checks():
 
 
 def restore_loop():
-    """Ayrı thread: 5 saniyede bir geri yükleme isteklerine ve kaynak klasör kontrollerine bakar (yedeklemeyi
-    bekletmesin diye)."""
-    while not stopping.wait(STATUS_REPORT_SECONDS):
-        handle_restores()
-        handle_path_checks()
+    """Ayrı thread: geri yükleme isteklerine ve kaynak klasör kontrollerine bakar (yedeklemeyi bekletmesin diye).
+    Zil çalınca hemen; zil yokken WebSocket bağlıysa SAFETY_CHECK_SECONDS'ta, değilse STATUS_REPORT_SECONDS'ta bir."""
+    last_check = 0
+    while not stopping.is_set():
+        restore_waiting.wait(1)
+        if stopping.is_set():
+            break
+        every = SAFETY_CHECK_SECONDS if ws_connected.is_set() else STATUS_REPORT_SECONDS
+        if restore_waiting.is_set() or time.time() - last_check >= every:
+            restore_waiting.clear()
+            last_check = time.time()
+            handle_restores()
+            handle_path_checks()
+
+
+def ws_url():
+    # https://sunucu -> wss://sunucu/machine/ws (http ise ws://)
+    scheme, rest = API_URL.split("://", 1)
+    return ("wss://" if scheme == "https" else "ws://") + rest.rstrip("/") + "/machine/ws"
+
+
+def ws_listen():
+    """Ayrı thread: sunucuya WebSocket ile bağlanır ve zili dinler. Bağlanınca her şey bir kez sorulur (kopukken
+    kaçanlar için). Bağlantı koparsa 1, 2, 4... en fazla WS_RETRY_MAX saniye bekleyip yeniden bağlanır; rastgele pay,
+    sunucu yeniden başlayınca bütün makineler aynı saniyede bağlanmasın diye. Bağlanamazsa servis eskisi gibi sorar."""
+    delay = 1
+    while not stopping.is_set():
+        if machine is None or not API_URL:
+            stopping.wait(5)   # makine henüz kaydolmadı
+            continue
+        connected_at = None
+        try:
+            headers = [name + ": " + value for name, value in machine_headers().items() if name.startswith("X-")]
+            ws = websocket.create_connection(ws_url(), header=headers, timeout=10, sslopt={"context": API_SSL})
+        except Exception:
+            ws = None
+        if ws is not None:
+            connected_at = time.time()
+            ws_connected.set()
+            jobs_changed.set()      # bağlanınca tam eşitleme
+            restore_waiting.set()
+            try:
+                last_ping = last_heard = time.time()
+                while not stopping.is_set():
+                    if time.time() - last_ping >= WS_PING_SECONDS:
+                        ws.send("ping")
+                        last_ping = time.time()
+                    # En fazla 5 sn bekle (servis durursa çabuk fark etsin), ama bir sonraki ping zamanını geçme
+                    ws.settimeout(max(0.5, min(5, WS_PING_SECONDS - (time.time() - last_ping))))
+                    try:
+                        text = ws.recv()
+                    except websocket.WebSocketTimeoutException:
+                        text = None
+                    if text:
+                        last_heard = time.time()
+                        kind = json.loads(text).get("type")
+                        if kind == "jobs":
+                            jobs_changed.set()
+                        elif kind in ("restore", "path_check"):
+                            restore_waiting.set()
+                    elif text == "":
+                        break   # sunucu bağlantıyı kapattı
+                    if time.time() - last_heard > WS_DEAD_SECONDS:
+                        break   # sunucudan ses yok: bağlantı ölü
+            except Exception:
+                pass   # bağlantı koptu
+            finally:
+                ws_connected.clear()
+                try:
+                    ws.close()
+                except Exception:
+                    pass
+        if connected_at is not None and time.time() - connected_at > WS_RETRY_MAX:
+            delay = 1   # uzun süre bağlı kaldı: bekleme baştan başlar
+        stopping.wait(delay + random.uniform(0, delay / 2))
+        delay = min(delay * 2, WS_RETRY_MAX)
 
 
 def report_status(data):
@@ -2954,12 +3037,16 @@ class BackupService(win32serviceutil.ServiceFramework):
         load_history()
         pool = ThreadPoolExecutor(WORKERS)
         threading.Thread(target=restore_loop, daemon=True).start()   # geri yükleme istekleri
+        threading.Thread(target=ws_listen, daemon=True).start()   # sunucudan anlık haber (zil)
         start_local_watch()   # yerel hedeflerde silinme izleme
 
         try:
             while True:
                 # Belirli aralıklarla API'ye sor, işler değiştiyse config.json'ı güncelle
-                if time.time() - last_api_check >= API_CHECK_SECONDS:
+                # Zil çaldıysa hemen; yoksa WebSocket bağlıyken SAFETY_CHECK_SECONDS'ta, değilken API_CHECK_SECONDS'ta bir
+                every = SAFETY_CHECK_SECONDS if ws_connected.is_set() else API_CHECK_SECONDS
+                if jobs_changed.is_set() or time.time() - last_api_check >= every:
+                    jobs_changed.clear()
                     last_api_check = time.time()
                     if machine is None:
                         register_machine()   # ilk açılışta kurulum koduyla API'ye kaydol (kimlik yoksa)
