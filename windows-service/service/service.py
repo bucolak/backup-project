@@ -344,6 +344,10 @@ stopping = threading.Event()      # servis durduruluyor mu?
 ws_connected = threading.Event()  # sunucuya WebSocket ile bağlı mı (zil duyulabiliyor mu)
 jobs_changed = threading.Event()  # zil: işler değişti, ana döngü hemen API'den alsın
 restore_waiting = threading.Event()   # zil: geri yükleme / silme isteği ya da klasör kontrolü var
+status_resend = threading.Event()   # yeni bağlanıldı: durum değişmemiş olsa da bir kez tam gönderilsin
+remove_check = threading.Event()    # zil: makine panelden kaldırıldı, durum normal istekle gönderilsin
+ws_conn = None                    # açık WebSocket bağlantısı (yoksa None)
+ws_sent_status = None             # WebSocket'ten en son gönderilen durum (updated hariç): aynıysa tekrar gitmez
 last_api_check = 0                # API'ye en son ne zaman soruldu
 last_status_report = 0            # durum API'ye en son ne zaman gönderildi
 last_checkpoint = 0               # yedeklenen dosyalar en son ne zaman diske yazıldı (yedek sürerken)
@@ -2519,6 +2523,26 @@ def restore_loop():
             handle_path_checks()
 
 
+def send_status_ws(data):
+    """Durumu WebSocket'ten gönderir, sadece değiştiyse (gönderim zamanı "updated" sayılmaz) ya da yeni bağlanıldıysa.
+    True: WebSocket bağlı (gönderildi ya da gerek yoktu). False: bağlı değil ya da gönderilemedi, çağıran durumu
+    normal istekle (POST /status) gönderir."""
+    global ws_sent_status
+    ws = ws_conn
+    if ws is None or not ws_connected.is_set():
+        return False
+    lasting = {key: value for key, value in data.items() if key != "updated"}
+    if lasting == ws_sent_status and not status_resend.is_set():
+        return True
+    try:
+        ws.send(json.dumps({"type": "status", "data": data}, ensure_ascii=False))
+    except Exception:
+        return False
+    status_resend.clear()
+    ws_sent_status = lasting
+    return True
+
+
 def ws_url():
     # https://sunucu -> wss://sunucu/machine/ws (http ise ws://)
     scheme, rest = API_URL.split("://", 1)
@@ -2529,6 +2553,7 @@ def ws_listen():
     """Ayrı thread: sunucuya WebSocket ile bağlanır ve zili dinler. Bağlanınca her şey bir kez sorulur (kopukken
     kaçanlar için). Bağlantı koparsa 1, 2, 4... en fazla WS_RETRY_MAX saniye bekleyip yeniden bağlanır; rastgele pay,
     sunucu yeniden başlayınca bütün makineler aynı saniyede bağlanmasın diye. Bağlanamazsa servis eskisi gibi sorar."""
+    global ws_conn
     delay = 1
     while not stopping.is_set():
         if machine is None or not API_URL:
@@ -2542,9 +2567,11 @@ def ws_listen():
             ws = None
         if ws is not None:
             connected_at = time.time()
+            ws_conn = ws
             ws_connected.set()
             jobs_changed.set()      # bağlanınca tam eşitleme
             restore_waiting.set()
+            status_resend.set()
             try:
                 last_ping = last_heard = time.time()
                 while not stopping.is_set():
@@ -2564,6 +2591,8 @@ def ws_listen():
                             jobs_changed.set()
                         elif kind in ("restore", "path_check"):
                             restore_waiting.set()
+                        elif kind == "remove":
+                            remove_check.set()
                     elif text == "":
                         break   # sunucu bağlantıyı kapattı
                     if time.time() - last_heard > WS_DEAD_SECONDS:
@@ -2572,6 +2601,7 @@ def ws_listen():
                 pass   # bağlantı koptu
             finally:
                 ws_connected.clear()
+                ws_conn = None
                 try:
                     ws.close()
                 except Exception:
@@ -3207,10 +3237,15 @@ class BackupService(win32serviceutil.ServiceFramework):
 
                 status = build_status()
                 write_status(status)
-                # Belirli aralıklarla durumu API'ye gönder (panelde sonuçlar ve ilerleme)
+                # Belirli aralıklarla durumu API'ye gönder (panelde sonuçlar ve ilerleme). WebSocket bağlıyken sadece
+                # değiştiyse gider (en fazla STATUS_REPORT_SECONDS'ta bir); bağlı değilken her seferinde normal istekle.
                 if time.time() - last_status_report >= STATUS_REPORT_SECONDS:
                     last_status_report = time.time()
-                    report_status(status)
+                    if remove_check.is_set():
+                        remove_check.clear()
+                        report_status(status)   # zil: kaldırıldı mı? normal isteğin cevabındaki "remove" söyler
+                    elif not send_status_ws(status):
+                        report_status(status)   # WebSocket bağlı değil: eskisi gibi normal istekle
                     report_logs()
                     send_run_keys()          # şifreli yedeklerin kilitli şifreleri (gitmeyen kaldıysa)
                     send_catalog()           # yedeklerde kaynakta ne değişti (Geri yükle: "o tarihteki hali")

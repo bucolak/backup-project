@@ -1013,6 +1013,11 @@ def require_machine(x_machine_id: Optional[str] = Header(None), x_machine_secret
 # "ne oldu" bilgisini gönderir (zil). Ayrıntıyı servis yine bugünkü adreslerden alır (/jobs, /restore/pending,
 # /machine/path-checks): kontroller tek yerde kalır. Bağlı olmayan makine (eski servis, WebSocket'i engelleyen ağ)
 # eskisi gibi düzenli sorar; bağlı servis de kaçan bir haber olursa diye 5 dakikada bir sorar.
+# Durum da bu bağlantıdan gelir: servis sadece değişince gönderir ({"type": "status", "data": ...}; yedek sürerken en
+# fazla 5 saniyede bir), sunucu POST /status ile aynı şekilde işler (save_status). Boştaki makine durum göndermez:
+# "son görülme" 30 saniyede bir gelen ping'le güncellenir, LIVE_WRITE_EVERY'de bir de son durumla tam yol çalışır
+# (veritabanına yazılır, zamana bağlı sorunlar kontrol edilir: eskiden her 5 sn'lik durumla olduğu gibi).
+# Bağlı olmayan servis durumu eskisi gibi POST /status ile gönderir. Loglar her zaman POST /logs ile gelir.
 # Bekleyen bağlantılar thread tutmaz: async çalışır, event loop hepsini tek thread'de bekletir.
 WS_IDLE_LIMIT = 90   # servis 30 saniyede bir "ping" gönderir; bu kadar saniye hiçbir şey gelmezse bağlantı ölü sayılır
 ws_connections = {}  # makine id -> açık WebSocket (sadece event loop'un thread'i dokunur)
@@ -1036,6 +1041,18 @@ async def ws_send(machine_id, message):
         await websocket.send_text(json.dumps(message))
     except Exception:
         pass   # bağlantı o an koptu: kendi döngüsü bitince tablodan çıkar
+
+
+async def ws_save_status(websocket, status, machine_id):
+    # WebSocket'ten gelen durum POST /status gibi işlenir (veritabanı thread'lerde çalışır). Makine kaldırılıyorsa
+    # servise "remove" zili gider: servis durumu normal istekle gönderir, cevaptaki "remove" ile kendini kaldırır.
+    try:
+        answer = await run_in_threadpool(save_status, status, machine_id)
+    except Exception:
+        log.exception("Saving the status sent over WebSocket failed for machine %s", machine_id)
+        return
+    if answer.get("remove"):
+        await websocket.send_text('{"type": "remove"}')
 
 
 @app.websocket("/machine/ws")
@@ -1062,6 +1079,17 @@ async def machine_ws(websocket: WebSocket):
             text = await asyncio.wait_for(websocket.receive_text(), WS_IDLE_LIMIT)
             if text == "ping":
                 await websocket.send_text('{"type": "pong"}')
+                status = seen_now(machine_id)
+                if status is not None:
+                    # 5 dakikadır tam yol çalışmadı: son durumla çalışır (veritabanı + zamana bağlı sorunlar)
+                    await ws_save_status(websocket, status, machine_id)
+                continue
+            try:
+                message = json.loads(text)
+            except ValueError:
+                continue
+            if isinstance(message, dict) and message.get("type") == "status" and isinstance(message.get("data"), dict):
+                await ws_save_status(websocket, message["data"], machine_id)
     except asyncio.TimeoutError:
         try:
             await websocket.close(code=1001)   # 1001: gidiyor (sessiz kaldı)
@@ -1213,6 +1241,7 @@ def remove_machine(machine_id: str, account_id: int = Depends(require_confirmed)
             add_event(db, account_id, machine_id, "removal_requested")
             # Kaldırılan makinenin açık sorunları kapanır (artık yedek almayacak); "kaldırılamadı" sorunu ayrı açılır
             db.execute(delete(Problem).where(Problem.machine_id == machine_id))
+    ring(machine_id, "remove")   # servis hemen durumunu (normal istekle) gönderir, cevaptaki "remove" ile kendini kaldırır
     return {"removal": "pending"}
 
 
@@ -1898,6 +1927,17 @@ def load_live_status():
                 live_status[row.machine_id] = {"status": row.status, "updated_at": row.updated_at,
                                                "key": status_key(row.status),
                                                "written": now - random.uniform(0, LIVE_WRITE_EVERY)}
+
+
+def seen_now(machine_id):
+    # WebSocket ping'i: makine şu an orada, bellekteki "son görülme" güncellenir. Bellekteki durum LIVE_WRITE_EVERY'dir
+    # veritabanına yazılmadıysa o durum döner (çağıran tam yolu çalıştırır), yoksa None.
+    with live_lock:
+        entry = live_status.get(machine_id)
+        if entry is None:
+            return None   # durum henüz gelmedi (servis bağlanınca hemen gönderir)
+        entry["updated_at"] = datetime.now().isoformat(timespec="seconds")
+        return entry["status"] if time.monotonic() - entry["written"] >= LIVE_WRITE_EVERY else None
 
 
 def current_status(db, machine_id):
