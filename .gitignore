@@ -33,3 +33,5 @@ channels.json
 cert/
 build/
 output/
+# servis sürümlerinin gizli imza anahtarı (tools/release_sign.py): asla repoya girmez
+release_key.pem

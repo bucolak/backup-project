@@ -2,6 +2,9 @@
 rem Windows kurulum dosyasini (output\superbackup-setup.exe) uretir. Bu klasorde cift tiklayarak ya da
 rem komut isteminde "build.bat" yazarak calistir. Gerekenler: Python ve Inno Setup (6 ya da 7).
 cd /d "%~dp0"
+rem Surum: service\service.py'deki VERSION (yeni surumde once onu artir). Imza anahtari: %USERPROFILE%\bykup-release\release_key.pem
+for /f "delims=" %%V in ('python "%~dp0..\..\tools\release_sign.py" version "%~dp0..\service\service.py"') do set "VER=%%V"
+if not defined VER goto :error
 
 echo [1/4] Installing Python packages...
 python -m pip install -q -r "%~dp0..\requirements.txt" || goto :error
@@ -18,7 +21,7 @@ python -m nuitka --standalone --assume-yes-for-downloads ^
   --windows-icon-from-ico=build\superbackup.ico ^
   --include-package=targets --include-module=win32timezone --include-module=local_watch ^
   --company-name=SuperBackup --product-name="SuperBackup Service" ^
-  --file-version=1.1.0 --product-version=1.1.0 --file-description="SuperBackup Service" ^
+  --file-version=%VER% --product-version=%VER% --file-description="SuperBackup Service" ^
   "%~dp0..\service\service.py" || goto :error
 
 echo [3/4] Compiling the tray icon (Nuitka)...
@@ -28,7 +31,7 @@ python -m nuitka --standalone --assume-yes-for-downloads ^
   --output-dir=build\nuitka --output-filename=superbackup-tray.exe ^
   --windows-icon-from-ico=build\superbackup.ico ^
   --company-name=SuperBackup --product-name="SuperBackup" ^
-  --file-version=1.1.0 --product-version=1.1.0 --file-description="SuperBackup" ^
+  --file-version=%VER% --product-version=%VER% --file-description="SuperBackup" ^
   "%~dp0..\tray\tray.py" || goto :error
 
 echo [4/4] Building the installer (Inno Setup)...
@@ -43,10 +46,14 @@ if not defined ISCC (
   echo Inno Setup not found. Download and install it from https://jrsoftware.org/isdl.php, then run build.bat again.
   goto :error
 )
-"%ISCC%" /Q superbackup-setup.iss || goto :error
+"%ISCC%" /Q /DAppVersion=%VER% superbackup-setup.iss || goto :error
+
+rem Imza (otomatik guncelleme): anahtar yoksa uyari verir, kurulum dosyasi yine olusur
+python "%~dp0..\..\tools\release_sign.py" sign windows "%~dp0output\superbackup-setup.exe" "%~dp0..\service\service.py"
 
 echo.
-echo Done: %~dp0output\superbackup-setup.exe
+echo Done: %~dp0output\superbackup-setup.exe (version %VER%)
+echo Copy superbackup-setup.exe and superbackup-setup.exe.sig.json to the server's downloads\ folder.
 pause
 exit /b 0
 

@@ -280,6 +280,17 @@ def windows_setup():
     return FileResponse(path, filename=WINDOWS_SETUP)
 
 
+@app.get("/downloads/{name}.sig.json")
+def release_signature(name: str):
+    # İmza dosyası (servis güncellemesi; isteyen kendisi de kontrol edebilir)
+    if name not in RELEASE_FILES.values():
+        raise HTTPException(404, "not_found")
+    path = os.path.join(DOWNLOADS_DIR, name + ".sig.json")
+    if not os.path.exists(path):
+        raise HTTPException(404, "not_found")
+    return FileResponse(path, media_type="application/json")
+
+
 # Panelin stil, kod ve yazı tipi dosyaları: /assets/style.css, /assets/app.js, /assets/fonts/...
 app.mount("/assets", StaticFiles(directory=WEB_DIR), name="assets")
 
@@ -1969,6 +1980,15 @@ def check_job_body(db, job, account_id, job_id=None):
         status = db.scalar(select(MachineStatus.status).where(MachineStatus.machine_id == job["machine_id"]))
         if not isinstance(status, dict) or "encrypt" not in (status.get("features") or []):
             raise HTTPException(400, "job_encrypt_unsupported")
+    # Desteklenen en düşük servis sürümü (MIN_SERVICE_VERSION): altındaki makineye yeni iş eklenemez, başka makinedeki
+    # iş oraya taşınamaz. Mevcut işler çalışmaya ve düzenlenmeye devam eder. Durumu hiç gelmemiş makinede bakılmaz.
+    if MIN_SERVICE_VERSION:
+        old = db.get(Job, job_id) if job_id is not None else None
+        if old is None or old.machine_id != job["machine_id"]:
+            status, _ = current_status(db, job["machine_id"])
+            version = status.get("version") if isinstance(status, dict) else None
+            if version is not None and version_older(version, MIN_SERVICE_VERSION):
+                raise HTTPException(409, "job_service_too_old")
     # Tarihsiz yedek: yeni servis yapar. Hedefte eski bir tarihsiz işin yedekleri (arşiv) duruyorsa olmaz: düz adlı
     # dosyalar ikisinde aynı olabilir, yeni iş eskilerin üstüne yazardı (önce o yedekler silinmeli ya da başka hedef)
     if "dated" in job and not isinstance(job["dated"], bool):
@@ -2222,6 +2242,7 @@ def save_status(status: dict = Body(), machine_id: str = Depends(require_machine
 
 def store_status(status, machine_id):
     # Durum (HTTP ya da WebSocket'ten); makinenin eski durumunun yerine yazılır.
+    update_slot_done(machine_id, status)
     # Cevaptaki "remove": makine panelden kaldırıldı, servis kendini makineden kaldırmalı.
     now_text = datetime.now().isoformat(timespec="seconds")
     key = status_key(status)
@@ -2286,7 +2307,8 @@ def get_status(machine_id: Optional[List[str]] = Query(None), account_id: int = 
                  "updated_at": fresh[row.machine_id]["updated_at"] if fresh[row.machine_id] else row.updated_at,
                  "status": fresh[row.machine_id]["status"] if fresh[row.machine_id] else row.status,
                  "stopped": row.machine_id in stopped, "shutdown_at": shutdown_at,
-                 "online": is_online(row.machine_id)} for row, shutdown_at in rows]
+                 "online": is_online(row.machine_id),
+                 "update_failed": update_failures.get(row.machine_id)} for row, shutdown_at in rows]
 
 
 @app.post("/logs")
@@ -3591,7 +3613,240 @@ def machine_sync(machine_id: str = Depends(require_machine)):
     # Servisin 5 dakikalık sigortası (WebSocket bağlıyken zil kaçtıysa diye): işler, bekleyen geri yükleme istekleri ve
     # klasör kontrolleri tek istekte (önceden üç ayrı istekti)
     return {"jobs": machine_jobs(machine_id), "restores": restore_pending(machine_id),
-            "path_checks": path_checks_pending(machine_id)}
+            "path_checks": path_checks_pending(machine_id), "versions": release_versions()}
+
+
+# ---------------- Servis güncellemesi ----------------
+# Yeni sürüm: derlenen paketin yanına imza dosyası (<paket>.sig.json, tools/release_sign.py) konur. API onu imzalamaz ve
+# kontrol etmez, sadece servislere iletir: imzayı servis kendi içindeki açık anahtarla kontrol eder (gizli anahtar
+# sunucuda değil). API dakikada bir bakar (offline_loop); sürüm değişince bağlı servislere "update" zili çalar.
+# Kademeli dağıtım: servis boş bir an bulunca (süren iş yok, 10 dakikada planlı yedek yok) sıra ister; aynı anda en
+# fazla UPDATE_SLOTS makine güncellenir (hepsi birden indirse sunucunun bağlantısı yetmez). Sıra, makine yeni sürümle
+# durum gönderince, servis bırakınca (hata) ya da UPDATE_SLOT_TIMEOUT dolunca boşalır. Sıra bellekte: API yeniden
+# başlarsa boşalır, servisler tekrar sorar.
+# Durdurma: bir sürüm en az UPDATE_HALT_MIN makinede ve denenenlerin UPDATE_HALT_RATE'inden fazlasında başarısız
+# olursa (eski sürüme dönüldü, kurulamadı, 10 dakikada dönmedi) ya da bir servis imzayı geçersiz bulursa dağıtım durur:
+# downloads/<paket>.halted dosyası yazılır, o sürüm servislere ve panele gösterilmez, notification.json'daki
+# operator_email'e e-posta gider. Yeniden başlatmak için: .halted dosyasını sil (ya da yeni sürüm koy).
+RELEASE_FILES = {"windows": WINDOWS_SETUP, "linux": LINUX_PACKAGE}
+# Desteklenen en düşük servis sürümü: bir eski sürüm artık kullanılmamalıysa (güvenlik açığı, uyumsuzluk) buraya yazılır.
+# Altındaki makinelere yeni iş eklenemez, panel "önce güncelleyin" der. Boş: engel yok (eski sürüme sadece uyarı).
+MIN_SERVICE_VERSION = ""
+UPDATE_SLOTS = 20           # aynı anda güncellenen en fazla makine (sunucunun upload hızına göre artırılabilir)
+UPDATE_SLOT_TIMEOUT = 600   # sıra alan makine bu kadar saniyede yeni sürümle dönmezse sıra boşalır
+UPDATE_SLOT_RETRY = 120     # sıra doluysa servis bu kadar saniye sonra tekrar sorar
+update_slots = {}           # makine id -> (sürüm, sıranın verildiği zaman, monotonic)
+update_slots_lock = threading.Lock()
+UPDATE_HALT_MIN = 3
+UPDATE_HALT_RATE = 0.05
+rollouts = {}               # (os, sürüm) -> {"tried": makineler, "failed": {makine: sebep}}
+update_failures = {}        # makine id -> güncellenemediği sürüm (panelde not; başarılı güncellemede silinir)
+recent_updates = {}         # makine id -> (sürüm, zaman): güncellenirken ulaşılamaz olursa bildirime not
+_releases = {}         # os -> (dosyanın değişme zamanı, içeriği)
+_release_versions = None
+
+
+def releases():
+    # {"windows": {"os", "version", "file", "sha256", "signature"} ya da None, "linux": ...}. Durdurulan sürüm: None
+    return {os_name: None if info is None or halted(os_name, info) else info for os_name, info in all_releases().items()}
+
+
+def halt_path(os_name):
+    return os.path.join(DOWNLOADS_DIR, RELEASE_FILES[os_name] + ".halted")
+
+
+def halted(os_name, info):
+    try:
+        with open(halt_path(os_name), encoding="utf-8") as f:
+            return json.load(f).get("signature") == info.get("signature")
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def all_releases():
+    result = {}
+    for os_name, name in RELEASE_FILES.items():
+        path = os.path.join(DOWNLOADS_DIR, name + ".sig.json")
+        try:
+            mtime = os.stat(path).st_mtime_ns
+        except OSError:
+            result[os_name] = None
+            continue
+        cached = _releases.get(os_name)
+        if cached is None or cached[0] != mtime:
+            try:
+                with open(path, encoding="utf-8") as f:
+                    info = json.load(f)
+                info = info if isinstance(info, dict) and isinstance(info.get("version"), str) else None
+            except (OSError, ValueError):
+                info = None
+            cached = _releases[os_name] = (mtime, info)
+        result[os_name] = cached[1]
+    return result
+
+
+def release_versions():
+    return {os_name: info["version"] if info else None for os_name, info in releases().items()}
+
+
+def version_tuple(text):
+    try:
+        return tuple(int(part) for part in str(text).split("."))
+    except ValueError:
+        return None
+
+
+def version_older(version, than):
+    a, b = version_tuple(version), version_tuple(than)
+    return a is not None and b is not None and a < b
+
+
+def update_note(machine_id):
+    # Makine güncellenirken ulaşılamaz olduysa (son 3 saatte sıra almıştı, yeni sürümle dönmedi): bildirime not
+    recent = recent_updates.get(machine_id)
+    if recent is None or time.time() - recent[1] > 3 * 3600:
+        return []
+    return [("mail.row.note", {"text": "mail.update_note", "params": {"version": recent[0]}}, False)]
+
+
+def check_releases():
+    # Dakikada bir: yeni sürüm konduysa bağlı bütün servislere "update" zili
+    global _release_versions
+    versions = release_versions()
+    if _release_versions is not None and versions != _release_versions and ws_loop is not None:
+        for machine_id in list(ws_connections):
+            ring(machine_id, "update")
+    _release_versions = versions
+
+
+@app.get("/machine/update")
+def machine_update(machine_id: str = Depends(require_machine)):
+    # Servis: en yeni sürümlerin imza dosyaları (servis kendi işletim sistemininkine bakar)
+    return releases()
+
+
+@app.post("/machine/update/slot")
+def update_slot(body: dict = Body(), machine_id: str = Depends(require_machine)):
+    # Servis: güncelleme sırası. Body {"version", "os"} -> {"granted": true} ya da {"granted": false, "retry": saniye}
+    os_name, version = body.get("os"), body.get("version")
+    now = time.monotonic()
+    timed_out = []
+    with update_slots_lock:
+        for other, slot in list(update_slots.items()):
+            if now - slot[1] > UPDATE_SLOT_TIMEOUT:
+                del update_slots[other]
+                timed_out.append((other, slot))
+    for other, slot in timed_out:   # 10 dakikada yeni sürümle dönmedi: başarısız sayılır (dağıtımı durdurabilir)
+        record_update_failure(other, slot[2], slot[0], "timeout")
+    info = releases().get(os_name) if os_name in RELEASE_FILES else None
+    if info is None or info.get("version") != version:
+        return {"granted": False, "retry": 3600}   # sürüm durduruldu ya da değişti: servis zil / sigortada öğrenir
+    with update_slots_lock:
+        granted = machine_id in update_slots or len(update_slots) < UPDATE_SLOTS
+        if granted and machine_id not in update_slots:
+            update_slots[machine_id] = (version, now, os_name)
+            rollouts.setdefault((os_name, version), {"tried": set(), "failed": {}})["tried"].add(machine_id)
+            recent_updates[machine_id] = (version, time.time())
+    return {"granted": True} if granted else {"granted": False, "retry": UPDATE_SLOT_RETRY}
+
+
+@app.post("/machine/update/release")
+def update_release(body: dict = Body(None), machine_id: str = Depends(require_machine)):
+    # Servis: sırayı bırakır. Body {"version", "os", "failed", "reason"}: failed ise başarısızlık sayılır
+    # (sebep: rolled_back = eski sürüme dönüldü, bad_signature = imza geçersiz, ya da hata kodu)
+    body = body if isinstance(body, dict) else {}
+    with update_slots_lock:
+        update_slots.pop(machine_id, None)
+    if body.get("failed") and body.get("os") in RELEASE_FILES and isinstance(body.get("version"), str):
+        record_update_failure(machine_id, body["os"], body["version"], str(body.get("reason") or "failed")[:60])
+    return {"released": True}
+
+
+def record_update_failure(machine_id, os_name, version, reason):
+    update_failures[machine_id] = version
+    info = all_releases().get(os_name)
+    if info is None or halted(os_name, info):
+        return
+    if reason == "bad_signature":
+        halt_rollout(os_name, info, "bad_signature", {machine_id: reason}, 0)   # sunucudaki dosya değiştirilmiş olabilir
+        return
+    with update_slots_lock:
+        rollout = rollouts.setdefault((os_name, version), {"tried": set(), "failed": {}})
+        rollout["failed"][machine_id] = reason
+        failed, tried = dict(rollout["failed"]), len(rollout["tried"])
+    if version == info.get("version") and len(failed) >= UPDATE_HALT_MIN and len(failed) > UPDATE_HALT_RATE * max(1, tried):
+        halt_rollout(os_name, info, "too_many_failures", failed, tried)
+
+
+def halt_rollout(os_name, info, why, failed, tried):
+    # Dağıtımı durdur: .halted dosyası (kalıcı: API yeniden başlasa da durur) ve sana e-posta
+    try:
+        with open(halt_path(os_name), "w", encoding="utf-8") as f:
+            json.dump({"version": info.get("version"), "signature": info.get("signature"), "why": why,
+                       "failed": failed, "tried": tried, "at": datetime.now().isoformat(timespec="seconds")}, f, indent=2)
+    except OSError as error:
+        log.error("Could not write the halt file for %s: %s", os_name, error)
+    log.error("Service rollout halted: %s %s (%s, %d failed of %d)", os_name, info.get("version"), why, len(failed), tried)
+    reasons = ", ".join("%s: %s" % (machine, reason) for machine, reason in list(failed.items())[:20])
+    if why == "bad_signature":
+        title = "BYKUP: %s v%s güncellemesi durduruldu (imza geçersiz)" % (os_name, info.get("version"))
+        body = ("Bir servis sunucudaki %s güncellemesinin imzasını geçersiz buldu ve kurmadı. Sunucudaki paket ya da "
+                "imza dosyası değiştirilmiş olabilir: sunucuyu kontrol et.\n\nRaporlayan: %s" % (RELEASE_FILES[os_name], reasons))
+    else:
+        title = "BYKUP: %s v%s güncellemesi durduruldu" % (os_name, info.get("version"))
+        body = ("Bu sürüm %d makineden %d tanesinde başarısız oldu (eski sürüme dönüldü, kurulamadı ya da 10 dakikada "
+                "dönmedi). Dağıtım durdu, diğer makineler eski sürümde çalışmaya devam ediyor.\n\nMakineler: %s"
+                % (tried, len(failed), reasons))
+    body += ("\n\nYeniden başlatmak için sunucuda downloads/%s.halted dosyasını sil ya da yeni bir sürüm koy."
+             % RELEASE_FILES[os_name])
+    threading.Thread(target=operator_mail, args=(title, body), daemon=True).start()
+
+
+def operator_mail(title, body):
+    # Sana (sunucunun sahibi) e-posta: notification.json'daki operator_email'e, kanal olmadan doğrudan
+    settings = notification_settings()
+    address = (settings or {}).get("operator_email")
+    if not address:
+        log.warning("operator_email is not set in notification.json: the mail was not sent (%s)", title)
+        return
+    message = {"owner": "backup-operator", "to": {"type": "email", "address": address}, "title": title, "text": body}
+    try:
+        response = notification_request(settings, "POST", "/messages", json=message)
+        if response.status_code != 202:
+            log.warning("The operator mail was rejected (%s): %s", response.status_code, title)
+    except requests.RequestException:
+        log.warning("The notification system is unreachable: the operator mail was not sent (%s)", title)
+
+
+def update_slot_done(machine_id, status):
+    # Yeni sürümle durum geldi: güncelleme bitti, sıra boşalır, panel notu silinir
+    if machine_id in update_slots or machine_id in update_failures or machine_id in recent_updates:
+        with update_slots_lock:
+            slot = update_slots.get(machine_id)
+            if slot is not None and status.get("version") == slot[0]:
+                del update_slots[machine_id]
+            if update_failures.get(machine_id) == status.get("version"):
+                del update_failures[machine_id]
+            recent = recent_updates.get(machine_id)
+            if recent is not None and recent[0] == status.get("version"):
+                del recent_updates[machine_id]
+
+
+@app.get("/service-versions")
+def service_versions(account_id: int = Depends(require_login)):
+    # Panel: sunucudaki en yeni servis sürümleri (makinede eski sürüm varsa "Güncelle") ve desteklenen en düşük sürüm
+    return dict(release_versions(), minimum=MIN_SERVICE_VERSION or None)
+
+
+@app.post("/machines/{machine_id}/update")
+def machine_update_now(machine_id: str, account_id: int = Depends(require_login)):
+    # Panel: "Şimdi güncelle". Servis 30 dakikalık dağıtmayı beklemez; süren yedek ya da geri yükleme varsa bitince.
+    with Session() as db:
+        own_machine(db, machine_id, account_id)
+    if machine_id not in ws_connections:
+        raise HTTPException(409, "machine_not_connected")
+    ring(machine_id, "update_now")
+    return {"started": True}
 
 
 @app.post("/restore/requests/{request_id}/list")
@@ -4265,7 +4520,7 @@ def check_machine_offline(db, machine, status, now):
         open_problem(db, machine.account_id, machine.id, machine.name, "offline", 0, "", [
             ("mail.row.source", source, True), ("mail.row.target", target, True),
             ("mail.row.due", {"date": due}, False),
-            ("mail.row.last_seen", {"date": last_seen}, False)],
+            ("mail.row.last_seen", {"date": last_seen}, False)] + update_note(machine.id),
             {"due": due.isoformat(timespec="minutes"), "last_seen": last_seen.isoformat(timespec="minutes")})
 
 
@@ -4322,6 +4577,7 @@ def offline_loop():
         try:
             check_online()
             check_panel_version()
+            check_releases()
         except Exception:
             log.exception("The online / panel version check failed")
         try:

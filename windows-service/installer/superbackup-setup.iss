@@ -16,7 +16,10 @@
 ;   kimliği ve ayarları yeni klasöre taşınır, yani güncellemede kod sorulmaz.
 
 #define AppName "SuperBackup"
-#define AppVersion "1.1"
+; Sürüm build.bat'ten gelir (service.py'deki VERSION: /DAppVersion=...); elle derlenirse bu kullanılır
+#ifndef AppVersion
+  #define AppVersion "1.1"
+#endif
 ; Sunucunun adresi: domain alınınca burası değişir ve kurulum dosyası yeniden derlenir
 #define ApiUrl "https://89.252.190.125"
 #define ServiceName "superbackup-service"
@@ -57,6 +60,9 @@ Name: "en"; MessagesFile: "compiler:Default.isl"
 Source: "build\nuitka\service.dist\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
 ; Tepsi ikonu (saatin yanında: About, Remove): build\nuitka\tray.dist
 Source: "build\nuitka\tray.dist\*"; DestDir: "{app}\tray"; Flags: recursesubdirs ignoreversion
+; Yarım kalan güncellemede açılışta eski sürümü geri koyan betik (Görev Zamanlayıcı çalıştırır): program klasörünün
+; dışında, kurulum onu silip yeniden yazarken de yerinde kalsın
+Source: "recover.cmd"; DestDir: "{app}.recover"; Flags: ignoreversion
 
 [Registry]
 ; Tepsi ikonu bilgisayara giriş yapan her kullanıcıda açılışta çalışsın (kaldırılınca bu kayıt da silinir)
@@ -65,11 +71,15 @@ Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 [UninstallDelete]
 ; Kurulumun kopyalamadığı ama {app}'ta oluşan dosyalar da (not, servise bırakılan dosyalar) silinsin
 Type: filesandordirs; Name: "{app}"
+; Güncelleme yedeği ve kurtarma betiği
+Type: filesandordirs; Name: "{app}.old"
+Type: filesandordirs; Name: "{app}.recover"
 
 [Code]
 var
   CodePage: TInputQueryWizardPage;
   EnrollCode: String;
+  HaveBackup: Boolean;   // güncellemede eski program dosyaları {app}.old'a kopyalandı (yeni sürüm açılmazsa geri konur)
 
 // Kod sadece harf, rakam ve tire olabilir (JSON'a güvenle yazılsın)
 function CleanCode(S: String): String;
@@ -209,8 +219,50 @@ begin
   end;
 end;
 
+// Güncellemede eski sürüme dönüş (Linux'taki install.sh ile aynı): program dosyaları {app}.old'a yedeklenir; yeni
+// sürüm 90 saniyede açılmazsa geri konur. Kurulum sürerken {app}.recover\installing durur: kurulum yarıda kalırsa
+// (bilgisayar kapandı) açılışta recover.cmd onu görüp eski sürümü geri koyar.
+function BackupFolder: String;
+begin
+  Result := RemoveBackslash(ServiceFolder) + '.old';
+end;
+
+function RecoverFolder: String;
+begin
+  Result := RemoveBackslash(ServiceFolder) + '.recover\';
+end;
+
+procedure BackupProgramFiles;
+var
+  ResultCode: Integer;
+begin
+  HaveBackup := False;
+  if not RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\{#ServiceName}') then
+    exit;   // yeni kurulum: geri dönülecek sürüm yok
+  // Önceki kurulum yarıda kalmışsa program klasörü bozuk olabilir: sağlam yedeğin üstüne yazılmaz, o kullanılır
+  if FileExists(RecoverFolder + 'installing') and FileExists(BackupFolder + '\{#ServiceExe}') then
+  begin
+    HaveBackup := True;
+    exit;
+  end;
+  if not FileExists(ServiceFolder + '{#ServiceExe}') then
+    exit;
+  Exec(ExpandConstant('{cmd}'), '/c rmdir /s /q "' + BackupFolder + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  // robocopy: 8'den küçük sonuç başarılı demek
+  if Exec(ExpandConstant('{sys}\robocopy.exe'), '"' + RemoveBackslash(ServiceFolder) + '" "' + BackupFolder +
+      '" /E /XF *.json *.flag /R:1 /W:1 /NFL /NDL /NJH /NJS', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    HaveBackup := ResultCode < 8;
+end;
+
+procedure MarkInstalling;
+begin
+  ForceDirectories(RecoverFolder);
+  SaveStringToFile(RecoverFolder + 'installing', '', False);
+  SaveStringToFile(RecoverFolder + 'version', '{#AppVersion}', False);
+end;
+
 // Dosyalar kopyalanmadan önce: çalışan servis durdurulur (exe kullanımdayken üzerine yazılamaz), önceki sürümün
-// program dosyaları silinir, eski adla kurulmuş sürüm taşınır
+// program dosyaları yedeklenip silinir, eski adla kurulmuş sürüm taşınır
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
@@ -221,16 +273,58 @@ begin
   Exec(ExpandConstant('{sys}\net.exe'), 'stop {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   // Açık tepsi ikonları kapatılır (bütün kullanıcılarda): dosyaları kullanımdayken üzerine yazılamaz
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM superbackup-tray.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  BackupProgramFiles;
+  if HaveBackup then
+    MarkInstalling;   // buradan sonra yarıda kalırsa açılışta eski sürüm geri konur
   RemoveOldProgramFiles;
   MoveOldVersion;
   Result := '';
+end;
+
+// Servis kaydı: Windows'un kendi aracıyla (sc.exe): ad, görünen ad, açıklama; bilgisayar açılınca kendiliğinden
+// başlar, SYSTEM hesabıyla çalışır. Kayıt varsa silinmez, güncellenir (eski kurulumdan kalan, başka yeri gösteren
+// kayıt da düzelir): silinip yeniden yapılsaydı arada bilgisayar kapanırsa servis hiç kalmazdı.
+procedure RegisterAndStartService;
+var
+  ResultCode: Integer;
+  Exe: String;
+begin
+  Exe := ServiceFolder + '{#ServiceExe}';
+  if RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\{#ServiceName}') then
+    Exec(ExpandConstant('{sys}\sc.exe'), 'config {#ServiceName} binPath= "\"' + Exe + '\"" start= auto obj= LocalSystem ' +
+      'DisplayName= "SuperBackup Service"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode)
+  else
+    Exec(ExpandConstant('{sys}\sc.exe'), 'create {#ServiceName} binPath= "\"' + Exe + '\"" start= auto obj= LocalSystem ' +
+      'DisplayName= "SuperBackup Service"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  // Servis beklenmedik şekilde kapanırsa (zorla öldürülme, çökme) Windows 1 dakika sonra yeniden başlatır; servis
+  // açılınca bunu fark edip panele bildirir. Hata sayacı 1 günde sıfırlanır.
+  Exec(ExpandConstant('{sys}\sc.exe'), 'failure {#ServiceName} reset= 86400 actions= restart/60000/restart/60000/restart/60000',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\sc.exe'), 'description {#ServiceName} "Backs up folders on this computer to the destinations ' +
+    '(local disk, pCloud, Google Drive) set in the company''s SuperBackup panel. Backups run on the schedule set in the panel."',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\net.exe'), 'start {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
+// Yeni sürüm açılmadı: eski program dosyaları geri konur, eski sürüm başlar. Servis açılınca not dosyasını görür,
+// "geri dönüldü" diye loglar ve sunucuya bildirir (dağıtım sayacı).
+procedure RestoreBackup;
+var
+  ResultCode: Integer;
+begin
+  Exec(ExpandConstant('{sys}\net.exe'), 'stop {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  RemoveOldProgramFiles;
+  Exec(ExpandConstant('{sys}\robocopy.exe'), '"' + BackupFolder + '" "' + RemoveBackslash(ServiceFolder) +
+    '" /E /R:1 /W:1 /NFL /NDL /NJH /NJS', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  SaveStringToFile(ServiceFolder + 'update-rolled-back.flag', '{#AppVersion}', False);
+  RegisterAndStartService;
+  DeleteFile(RecoverFolder + 'installing');
 end;
 
 // Dosyalar kopyalandıktan sonra: ayar dosyaları yazılır, servis kurulur ve başlatılır
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ResultCode, I: Integer;
-  Exe: String;
 begin
   if CurStep = ssDone then
   begin
@@ -273,32 +367,34 @@ begin
   if EnrollCode <> '' then
     SaveStringToFile(ServiceFolder + 'enroll.json', '{"code": "' + EnrollCode + '"}', False);
 
-  // Servis kaydı her kurulumda yenilenir (eski kurulumdan kalan, başka yeri gösteren kayıt da silinsin).
-  // Windows'un kendi aracıyla (sc.exe): ad, görünen ad, açıklama; bilgisayar açılınca kendiliğinden başlar,
-  // SYSTEM hesabıyla çalışır.
-  Exe := ServiceFolder + '{#ServiceExe}';
-  Exec(ExpandConstant('{sys}\sc.exe'), 'delete {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Sleep(2000);
-  Exec(ExpandConstant('{sys}\sc.exe'), 'create {#ServiceName} binPath= "\"' + Exe + '\"" start= auto obj= LocalSystem ' +
-    'DisplayName= "SuperBackup Service"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  // Servis beklenmedik şekilde kapanırsa (zorla öldürülme, çökme) Windows 1 dakika sonra yeniden başlatır; servis
-  // açılınca bunu fark edip panele bildirir. Hata sayacı 1 günde sıfırlanır.
-  Exec(ExpandConstant('{sys}\sc.exe'), 'failure {#ServiceName} reset= 86400 actions= restart/60000/restart/60000/restart/60000',
-    '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec(ExpandConstant('{sys}\sc.exe'), 'description {#ServiceName} "Backs up folders on this computer to the destinations ' +
-    '(local disk, pCloud, Google Drive) set in the company''s SuperBackup panel. Backups run on the schedule set in the panel."',
-    '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec(ExpandConstant('{sys}\net.exe'), 'start {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  DeleteFile(ServiceFolder + 'started-{#AppVersion}.flag');
+  RegisterAndStartService;
+  // Açılışta kurtarma görevi (her kurulumda yenilenir): yarım kalan güncellemede eski sürümü geri koyar
+  Exec(ExpandConstant('{sys}\schtasks.exe'), '/Create /TN "SuperBackup Recover" /TR "\"' + RecoverFolder +
+    'recover.cmd\"" /SC ONSTART /RU SYSTEM /RL HIGHEST /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 
-  // Servis açılınca bırakılan dosyaları alır (en fazla 30 saniye beklenir). Almadıysa servis başlayamamıştır.
-  for I := 1 to 30 do
+  // Yeni sürüm açıldı mı: servis tamamen açılınca started-<sürüm>.flag yazar (en fazla 90 saniye beklenir)
+  for I := 1 to 90 do
   begin
-    if not FileExists(ServiceFolder + 'server.json') then
+    if FileExists(ServiceFolder + 'started-{#AppVersion}.flag') then
+    begin
+      DeleteFile(RecoverFolder + 'installing');
+      if HaveBackup then
+        Exec(ExpandConstant('{cmd}'), '/c rmdir /s /q "' + BackupFolder + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
       exit;
+    end;
     Sleep(1000);
   end;
-  MsgBox('The service was installed but it did not start. Check it in Services (SuperBackup Service) ' +
-    'or in the Windows Event Viewer.', mbInformation, MB_OK);
+  // Açılmadı. Güncellemeyse eski sürüm geri konur; sessiz kurulumda (otomatik güncelleme) pencere açılmaz
+  if HaveBackup then
+  begin
+    RestoreBackup;
+    SuppressibleMsgBox('The new version did not start, so the previous version was restored. Check the Windows ' +
+      'Event Viewer for details.', mbError, MB_OK, IDOK);
+  end
+  else
+    SuppressibleMsgBox('The service was installed but it did not start. Check it in Services (SuperBackup Service) ' +
+      'or in the Windows Event Viewer.', mbInformation, MB_OK, IDOK);
 end;
 
 
@@ -482,6 +578,8 @@ var
 begin
   if CurUninstallStep = usUninstall then
   begin
+    // Açılıştaki kurtarma görevi silinir
+    Exec(ExpandConstant('{sys}\schtasks.exe'), '/Delete /TN "SuperBackup Recover" /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     // Açık tepsi ikonları kapatılır (bütün kullanıcılarda)
     Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM superbackup-tray.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     // Kaldırıcı veri klasörüne (sadece SYSTEM) giremez: "kaldırılıyor" notu bırakır (içinde kaldırma kodu), servisi

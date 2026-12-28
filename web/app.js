@@ -239,7 +239,32 @@ function load() {
 }
 
 // Kayıtlı makineleri API'den al; formdaki makine listesini yenile
+// Sunucudaki en yeni servis sürümleri ({windows, linux}): makinede eski sürüm varsa menüde "Güncelle"
+let serviceVersions = {};
+function loadServiceVersions() {
+  return fetch(API_URL + "/service-versions")
+    .then((response) => (response.ok ? response.json() : {}))
+    .then((data) => { serviceVersions = data || {}; })
+    .catch(() => {});
+}
+const versionParts = (v) => String(v || "").split(".").map((x) => parseInt(x, 10) || 0);
+function versionNewer(a, b) {
+  const x = versionParts(a), y = versionParts(b);
+  for (let i = 0; i < Math.max(x.length, y.length); i++) {
+    if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0);
+  }
+  return false;
+}
+// Makine için hazır yeni sürüm (yoksa null): servisi kendini güncelleyebiliyorsa ("update" özelliği)
+function updateFor(id) {
+  const s = statuses[id] && statuses[id].status;
+  if (!s || !(s.features || []).includes("update")) return null;
+  const latest = serviceVersions[/windows/i.test(s.os || "") ? "windows" : "linux"];
+  return latest && versionNewer(latest, s.version) ? latest : null;
+}
+
 function loadMachines() {
+  loadServiceVersions().then(() => renderMachines());
   return fetch(API_URL + "/machines")
     .then((response) => {
       if (!response.ok) throw new Error(t("error.http", { status: response.status }));
@@ -320,7 +345,7 @@ function loadMachineStatus(ids) {
     .catch(() => {});
 }
 function statusesChanged() {
-  if (!form.hidden) { updateEncryptField(); updateDatedField(); }   // servis şifreleme / tarihsiz yedek yapabiliyor mu
+  if (!form.hidden) { updateEncryptField(); updateDatedField(); updateMachineNote(); }   // servis ne yapabiliyor, sürümü
   render();
   if (!$("pane-machines").hidden && !$("settings-view").hidden) renderMachines();
   if (!$("overview-view").hidden) renderOverview();
@@ -848,7 +873,8 @@ function machineRow(m) {
     status: stopped
       ? `<span class="dot off"></span> ${esc(t("machines.stopped"))}<span class="row-note stuck">${esc(t("machines.stopped_note"))}</span>`
       : `<span class="dot ${st.online ? "" : "off"}"></span> ${esc(capitalize(st.online ? t("machines.online") : st.seen ? offlineWord(st) : t("overview.never_seen")))}${st.online || !st.seen || st.shutdown ? "" : offlineTip()}${shutdownNote}`,
-    acts: `<button class="edit" type="button" data-id="${esc(m.id)}">${MENU_ICONS.edit}${esc(t("machines.rename"))}</button><button class="edit removal-code" type="button" data-id="${esc(m.id)}">${MENU_ICONS.key}${esc(t("machines.removal_code"))}</button><button class="trash" type="button" data-id="${esc(m.id)}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6"/></svg>${esc(t("machines.remove"))}</button>`
+    acts: (st.online && updateFor(m.id) ? `<button class="edit update-service" type="button" data-id="${esc(m.id)}">${MENU_ICONS.update}${esc(t("machines.update", { version: updateFor(m.id) }))}</button>` : "") +
+      `<button class="edit" type="button" data-id="${esc(m.id)}">${MENU_ICONS.edit}${esc(t("machines.rename"))}</button><button class="edit removal-code" type="button" data-id="${esc(m.id)}">${MENU_ICONS.key}${esc(t("machines.removal_code"))}</button><button class="trash" type="button" data-id="${esc(m.id)}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6"/></svg>${esc(t("machines.remove"))}</button>`
   };
 }
 
@@ -857,6 +883,7 @@ function machineRow(m) {
 const MENU_ICONS = {
   edit: '<svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/></svg>',
   key: '<svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="15" r="4" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="m11 12 8-8M16 7l3 3" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>',
+  update: '<svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>',
 };
 let openMenu = null;
 function kebab(key, items) {
@@ -1274,6 +1301,21 @@ $("machine-list").addEventListener("keydown", (e) => {
 function machineAction(e) {
   const forgetBtn = e.target.closest(".forget");
   const codeBtn = e.target.closest(".removal-code");
+  const updateBtn = e.target.closest(".update-service");
+  if (updateBtn) {
+    // Şimdi güncelle: servis 30 dakikalık dağıtmayı beklemez; süren yedek varsa bitince kurar
+    const uid = updateBtn.dataset.id;
+    askConfirm({ title: t("machines.update_title", { name: machines[uid] }),
+                 text: t("machines.update_text", { version: updateFor(uid) || "" }), ok: t("machines.update_button") })
+      .then((yes) => yes && machineRequest("POST", "/machines/" + encodeURIComponent(uid) + "/update"))
+      .then((status) => {
+        if (status === false || status === 200) return;
+        $("machine-error").textContent = status === 409 ? t("machines.update_offline")
+          : !status ? t("machines.network_failed") : t("machines.action_failed", { status });
+        $("machine-error").hidden = false;
+      });
+    return;
+  }
   const editBtn = forgetBtn || codeBtn ? null : e.target.closest(".edit");
   const trashBtn = e.target.closest(".trash");
   if (!editBtn && !trashBtn && !forgetBtn && !codeBtn) return;
@@ -2229,6 +2271,7 @@ function validate(job) {
   if (job.encrypt && job.compression === "zip") return t("form.error_encrypt_zip");
   if (job.encrypt && !encryptSupported(job.machine_id)) return t("form.error_encrypt_unsupported");
   if (job.dated === false && !flatSupported(job.machine_id)) return t("form.error_flat_unsupported");
+  if (serviceTooOld(job.machine_id) && newOnMachine(job.machine_id)) return t("form.error_service_too_old");
   // 7z'yi servisin yeni sürümü yapar: eski servis 7z'li işi çalıştıramaz (API de bakar)
   if (job.compression === "7z" && !((statuses[job.machine_id] || {}).status?.compressions || []).includes("7z")) {
     return t("form.error_7z_unsupported");
@@ -2681,14 +2724,35 @@ function updateMoveOption() {
   $("move-note").hidden = !shared;
 }
 
-// Seçilen makine çevrimiçi değilse bilgi: iş yine kaydedilir, makine (ya da servis) açılınca başlar
+// Makinedeki servis desteklenen en düşük sürümün altında mı (sunucudaki MIN_SERVICE_VERSION): yeni iş eklenemez
+function serviceTooOld(id) {
+  const s = statuses[id] && statuses[id].status;
+  return Boolean(s && s.version && serviceVersions.minimum && versionNewer(serviceVersions.minimum, s.version));
+}
+// Bu kayıtta makineye yeni iş gidiyor mu (yeni iş ya da başka makineden taşınıyor): eski servis engeli sadece buna
+const newOnMachine = (id) => editIndex === null || jobs[editIndex].machine_id !== id;
+
+// Seçilen makine için bilgi: çevrimiçi değil (iş yine kaydedilir, makine açılınca başlar), servisi desteklenmiyor
+// (iş eklenemez) ya da servisin yeni sürümü hazır (uyarı; iş yine kaydedilir). Yeni sürüm varsa "Şimdi güncelle".
 function updateMachineNote() {
   const id = $("machine").value;
   const st = id ? machineState(id) : null;
-  const note = !st || st.online ? "" : t(st.stopped ? "form.machine_stopped_note" : "form.machine_offline_note");
-  $("machine-note").textContent = note;
+  const s = id && statuses[id] ? statuses[id].status : null;
+  let note = "", button = false;
+  if (st && !st.online) note = t(st.stopped ? "form.machine_stopped_note" : "form.machine_offline_note");
+  else if (id && serviceTooOld(id) && newOnMachine(id)) {
+    note = t("form.machine_too_old", { version: s.version, minimum: serviceVersions.minimum });
+    button = Boolean(updateFor(id));
+  } else if (id && updateFor(id)) {
+    note = t("form.machine_update_note", { version: s.version, latest: updateFor(id) });
+    button = true;
+  }
+  $("machine-note").innerHTML = esc(note) + (button
+    ? ` <button class="more update-service" type="button" data-id="${esc(id)}">${esc(t("machines.update_button"))}</button>` : "");
+  $("machine-note").classList.toggle("warn-note", Boolean(id && serviceTooOld(id) && newOnMachine(id)));
   $("machine-note").hidden = !note;
 }
+$("machine-note").addEventListener("click", (e) => { if (e.target.closest(".update-service")) machineAction(e); });
 
 form.addEventListener("submit", (e) => {
   e.preventDefault();
@@ -3599,7 +3663,12 @@ function offlineWord(st) {
 function systemLine(id) {
   const s = statuses[id] && statuses[id].status;
   if (!s) return "";
-  return [s.system || s.os, s.version ? "v" + s.version : ""].filter(Boolean).join(" · ");
+  // Güncellenemediyse (eski sürüme dönüldü, kurulamadı): "v1.2.0 kurulamadı"; değilse hazır sürüm: "v1.2.0 hazır"
+  const failed = statuses[id].update_failed;
+  const update = updateFor(id);
+  const note = failed && failed !== s.version ? t("machines.update_failed", { version: failed })
+    : update ? t("machines.update_available", { version: update }) : "";
+  return [s.system || s.os, s.version ? "v" + s.version : "", note].filter(Boolean).join(" · ");
 }
 
 // Sayıya göre tekil/çoğul yazı: dil dosyasında "<anahtar>_one" varsa n = 1 için o kullanılır

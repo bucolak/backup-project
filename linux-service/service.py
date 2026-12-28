@@ -17,6 +17,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -39,7 +40,7 @@ from cryptography.fernet import Fernet
 # Derlenmiş mi: Nuitka derlediği koda __compiled__ koyar (kurulumda servis derlenmiş program: build.sh).
 # Derlenmişte programın klasörü çalışan dosyanın klasörü (/opt/superbackup); geliştirirken service.py'nin klasörü.
 INSTALLED = "__compiled__" in globals()
-VERSION = "1.1.0"   # servisin sürümü (panelde makinenin adının altında görünür)
+VERSION = "1.2.0"   # servisin sürümü (panelde makinenin adının altında görünür)
 BASE_DIR = os.path.dirname(os.path.abspath(sys.argv[0] if INSTALLED else __file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 TARGETS_DIR = os.path.join(BASE_DIR, "targets")   # her hedef türü burada kendi klasöründe: local/, pcloud/, gdrive/ ...
@@ -546,6 +547,9 @@ def sync_from_api(sync=False):
             return   # beklenmeyen cevap: işlere dokunulmaz
         if api_jobs.get("restores") or api_jobs.get("path_checks"):
             restore_waiting.set()   # kaçan zil: bekleyen geri yükleme / klasör kontrolü var
+        versions = api_jobs.get("versions")
+        if isinstance(versions, dict) and newer_version(versions.get(UPDATE_OS)):
+            update_wanted.set()   # kaçan "update" zili: yeni sürüm var
         api_jobs = api_jobs["jobs"]
 
     if config.get("jobs") == api_jobs:
@@ -2768,6 +2772,258 @@ def handle_path_checks():
             pass
 
 
+# ---------------- Otomatik güncelleme ----------------
+# Sunucuya yeni sürüm konunca API "update" zili çalar (ya da 5 dakikalık sigortada /machine/sync sürümleri söyler,
+# servis açılınca da bir kez sorulur). Servis:
+#   1. imza dosyasını alır, RELEASE_PUBLIC_KEY ile kontrol eder (tutmazsa kurmaz: sunucu ele geçse bile sahte sürüm
+#      kurulamaz), sürüm kendisininkinden yeni değilse bir şey yapmaz;
+#   2. uygun anı bekler: süren yedek ya da geri yükleme yok, önümüzdeki UPDATE_QUIET_MINUTES'ta planlı yedek de yok;
+#   3. API'den sıra ister: aynı anda en fazla UPDATE_SLOTS makine güncellenir (binlerce makine aynı anda indirmesin;
+#      sıra doluysa API "şu kadar sonra tekrar sor" der). Panelden "Şimdi güncelle" sıra ve planlı yedek beklemez;
+#      sıra gelince yeni yedek başlatmaz;
+#   4. paketi indirir, özetini (sha256) imzadakiyle karşılaştırır, kurulumu sessiz çalıştırır. Kurulum servisi
+#      durdurur, dosyaları yeniler, yeniden başlatır (kimlik ve ayarlar korunur, kod sorulmaz).
+# Aynı sürüm başarısız olduysa UPDATE_RETRY_SECONDS geçmeden tekrar denenmez (panelden "Şimdi güncelle" hariç).
+UPDATE_DIR = "/var/lib/superbackup-update"   # indirilen paket (kurulum program klasörünü temizler: orada olamaz)
+RELEASE_PUBLIC_KEY = ""   # tools/release_sign.py keygen yazar; boşsa otomatik güncelleme kapalı
+UPDATE_QUIET_MINUTES = 10           # bu kadar dakika içinde planlı yedek varsa güncelleme onu bekler
+UPDATE_QUIET_GIVE_UP = 2 * 3600     # bu kadar beklenip boş an gelmediyse (sık çalışan iş) sadece "süren iş yok" yeter
+UPDATE_RETRY_SECONDS = 6 * 3600
+UPDATE_OS = "windows" if platform.system() == "Windows" else "linux"
+UPDATE_STATE = os.path.join(UPDATE_DIR, "update.json")   # denenen sürüm ve zamanı
+# Kurulum yeni sürümün gerçekten açıldığını bu işaretten anlar (servis açılınca yazar); yoksa eski sürümü geri koyar ve
+# UPDATE_ROLLED_BACK'e denenen sürümü yazar. Servis açılınca onu görür, loglar ve API'ye bildirir (dağıtım sayacı).
+UPDATE_ROLLED_BACK = os.path.join(UPDATE_DIR, "rolled-back")
+rollback_report = None              # API'ye bildirilecek geri dönüş (sürüm)
+update_wanted = threading.Event()   # sürüme bakılsın (zil, sigorta, açılış)
+update_force = threading.Event()    # panelden "Şimdi güncelle"
+updating = threading.Event()        # kurulum başlamak üzere: yeni yedek başlatılmaz
+restore_busy = False                # geri yükleme / klasör kontrolü yapılıyor
+bad_signatures = set()              # imzası tutmayan sürümler (bir kez loglanır)
+
+
+def version_tuple(text):
+    try:
+        return tuple(int(part) for part in str(text).split("."))
+    except ValueError:
+        return None
+
+
+def newer_version(version):
+    new, own = version_tuple(version), version_tuple(VERSION)
+    return new is not None and own is not None and new > own
+
+
+def release_valid(info):
+    """İmza dosyası bu işletim sistemi için mi ve RELEASE_PUBLIC_KEY ile imzalanmış mı."""
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    try:
+        if info.get("os") != UPDATE_OS or not re.fullmatch(r"[0-9a-f]{64}", info.get("sha256") or ""):
+            return False
+        text = "BYKUP-RELEASE-1\n%s\n%s\n%s\n" % (info["os"], info["version"], info["sha256"])
+        Ed25519PublicKey.from_public_bytes(base64.b64decode(RELEASE_PUBLIC_KEY)).verify(
+            base64.b64decode(info["signature"]), text.encode("utf-8"))
+        return True
+    except (InvalidSignature, KeyError, TypeError, ValueError):
+        return False
+
+
+def update_wait(seconds):
+    """Bekler; panelden "Şimdi güncelle" gelirse ya da servis durursa erken biter."""
+    end = time.time() + seconds
+    while time.time() < end and not stopping.is_set() and not update_force.is_set():
+        time.sleep(1)
+
+
+def download_release(info, path):
+    """Paketi indirir ve özetini kontrol eder. False: indirilemedi ya da paket imzadakiyle aynı değil."""
+    digest = hashlib.sha256()
+    request = urllib.request.Request(API_URL + "/downloads/" + urllib.parse.quote(info["file"]))
+    with urllib.request.urlopen(request, timeout=60, context=API_SSL) as response, open(path, "wb") as f:
+        for block in iter(lambda: response.read(1 << 20), b""):
+            digest.update(block)
+            f.write(block)
+    return digest.hexdigest() == info["sha256"]
+
+
+def job_due_soon():
+    """Önümüzdeki UPDATE_QUIET_MINUTES içinde zamanı gelecek bir yedek var mı (güncelleme onu geciktirmesin)."""
+    later = datetime.now() + timedelta(minutes=UPDATE_QUIET_MINUTES)
+    with running_lock:
+        return any(is_due(job, (job["source"], job["target"]), later) for job in jobs)
+
+
+def update_slot(version, release=False, reason=None):
+    """API'den güncelleme sırası ister (aynı anda en fazla UPDATE_SLOTS makine indirir) ya da sırayı bırakır.
+    reason: başarısızlığın sebebi (API dağıtımı durdurup durdurmayacağına bakar). True: sıra geldi / bırakıldı;
+    sayı: o kadar saniye sonra tekrar sor. Eski API'de (adres yok) sıra beklenmez: True."""
+    path = "/machine/update/release" if release or reason else "/machine/update/slot"
+    body = {"version": version, "os": UPDATE_OS, "failed": bool(reason), "reason": reason}
+    request = urllib.request.Request(API_URL + path, data=json.dumps(body).encode("utf-8"),
+                                     headers=machine_headers(), method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=10, context=API_SSL) as response:
+            answer = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as error:
+        return True if error.code == 404 else 120
+    except (OSError, ValueError):
+        return 120
+    if release or reason or answer.get("granted"):
+        return True
+    return max(30, min(600, int(answer.get("retry") or 120)))
+
+
+def try_update(force):
+    if machine is None or not RELEASE_PUBLIC_KEY:
+        return
+    request = urllib.request.Request(API_URL + "/machine/update", headers=machine_headers())
+    try:
+        with urllib.request.urlopen(request, timeout=10, context=API_SSL) as response:
+            info = json.loads(response.read().decode("utf-8")).get(UPDATE_OS)
+    except (OSError, ValueError, AttributeError):
+        return   # API'ye ulaşılamadı (ya da eski API): bir sonraki zilde / sigortada
+    if not isinstance(info, dict) or not newer_version(info.get("version")):
+        return
+    version = info["version"]
+    if not release_valid(info):
+        if version not in bad_signatures:
+            bad_signatures.add(version)
+            log.error("log.update_bad_signature", version=version)
+            update_slot(version, reason="bad_signature")   # API dağıtımı durdurur, sunucunun sahibine haber verir
+        return
+    try:
+        tried = read_json(UPDATE_STATE)
+    except (OSError, ValueError):
+        tried = {}
+    if (not force and isinstance(tried, dict) and tried.get("version") == version
+            and time.time() - (tried.get("at") or 0) < UPDATE_RETRY_SECONDS):
+        return
+    log.info("log.update_found", version=version)
+    # Uygun anı bekle: süren yedek / geri yükleme yok, önümüzdeki UPDATE_QUIET_MINUTES'ta da planlı yedek yok
+    # (sık çalışan işte bu an hiç gelmeyebilir: UPDATE_QUIET_GIVE_UP sonra sadece "süren iş yok" yeter). Sonra API'den
+    # sıra istenir. Panelden "Şimdi güncelle" (force) sıra ve planlı yedek beklemez, sadece süren işin bitmesini bekler.
+    waiting_since = time.time()
+    while True:
+        if stopping.is_set():
+            return
+        force = force or update_force.is_set()
+        update_force.clear()
+        with running_lock:
+            busy = bool(running) or restore_busy
+        quiet = force or time.time() - waiting_since > UPDATE_QUIET_GIVE_UP or not job_due_soon()
+        if not busy and quiet:
+            answer = True if force else update_slot(version)
+            if answer is True:
+                with running_lock:   # sıra beklerken yedek başlamış olabilir
+                    if not running and not restore_busy:
+                        updating.set()   # bundan sonra yeni yedek başlamaz
+                        break
+                if not force:
+                    update_slot(version, release=True)
+                answer = 30
+        else:
+            answer = 30
+        update_wait(answer + random.uniform(0, 10))
+    try:
+        os.makedirs(UPDATE_DIR, exist_ok=True)
+        package = os.path.join(UPDATE_DIR, os.path.basename(info["file"]))
+        if not download_release(info, package):
+            raise ServiceError("error.update_package_mismatch")
+        write_json(UPDATE_STATE, {"version": version, "at": time.time()})
+        log.info("log.update_started", version=version)
+        start_installer(package, version)
+    except Exception as error:
+        updating.clear()
+        update_slot(version, reason=getattr(error, "code", None) or type(error).__name__)   # sıra sonrakine geçsin
+        log.error("log.update_failed", version=version, error=error_info(error))
+        return
+    # Kurulum servisi birazdan durdurur. Durdurmadıysa kurulum başarısız olmuştur: servis çalışmaya devam eder
+    stopping.wait(15 * 60)
+    if not stopping.is_set():
+        updating.clear()
+        update_slot(version, reason="error.update_timeout")
+        log.error("log.update_failed", version=version, error={"code": "error.update_timeout"})
+
+
+def update_loop():
+    """Ayrı thread: yeni sürüm var mı (zil, sigorta, açılıştan bir dakika sonra), varsa kurar."""
+    global rollback_report
+    stopping.wait(60)
+    update_wanted.set()
+    while not stopping.is_set():
+        if rollback_report and machine is not None and update_slot(rollback_report, reason="rolled_back") is True:
+            rollback_report = None
+        if not update_wanted.wait(5):
+            continue
+        update_wanted.clear()
+        force = update_force.is_set()
+        update_force.clear()
+        try:
+            try_update(force)
+        except Exception:
+            log.exception("log.update_failed", version="?")
+
+
+def update_finished():
+    """Açılışta: önceki güncelleme bitti mi (sürüm denenene eşitse "güncellendi"; kurulum eski sürüme döndüyse
+    "geri dönüldü"), indirilen paket silinir, "açıldım" işareti yazılır (kurulum bunu bekler)."""
+    global rollback_report
+    try:
+        with open(UPDATE_ROLLED_BACK, encoding="utf-8") as f:
+            rollback_report = f.read().strip() or "?"
+        os.remove(UPDATE_ROLLED_BACK)
+        log.error("log.update_rolled_back", version=rollback_report, current=VERSION)
+    except OSError:
+        pass
+    try:
+        with open(os.path.join(UPDATE_DIR, "started-" + VERSION), "w", encoding="utf-8") as f:
+            f.write(VERSION)
+    except OSError:
+        pass
+    try:
+        tried = read_json(UPDATE_STATE)
+    except (OSError, ValueError):
+        return
+    if isinstance(tried, dict) and tried.get("version") == VERSION and not tried.get("done"):
+        log.info("log.update_done", version=VERSION)
+        tried["done"] = True
+        try:
+            write_json(UPDATE_STATE, tried)
+        except OSError:
+            pass
+    for name in ("superbackup-linux.tar.gz", "superbackup-setup.exe", "install.sh"):   # indirilen paket
+        try:
+            os.remove(os.path.join(UPDATE_DIR, name))
+        except OSError:
+            pass
+
+
+def start_installer(package, version):
+    """Linux: install.sh pakete gömülü (imzalı paketten çıkar, sunucudan ayrıca indirilmez). Servisin dışında, ayrı
+    bir systemd birimi olarak çalışır (systemd-run): servis durdurulunca kurulum da öldürülmesin."""
+    script = os.path.join(UPDATE_DIR, "install.sh")
+    with tarfile.open(package) as archive:
+        member = next((m for m in archive.getmembers() if m.name in ("install.sh", "./install.sh") and m.isfile()), None)
+        if member is None:
+            raise ServiceError("error.update_no_installer")
+        with archive.extractfile(member) as source, open(script, "wb") as target:
+            target.write(source.read())
+    command = ["systemd-run", "--unit=superbackup-update-%d" % int(time.time()), "--collect",
+               "--setenv=BYKUP_API_URL=" + API_URL, "--setenv=BYKUP_PACKAGE=" + package,
+               "--setenv=BYKUP_VERSION=" + version, "/bin/bash", script]
+    result = subprocess.run(command, capture_output=True, timeout=60)
+    if result.returncode != 0:   # eski systemd --collect bilmez
+        command.remove("--collect")
+        result = subprocess.run(command, capture_output=True, timeout=60)
+    if result.returncode != 0:
+        raise ServiceError("error.update_start_failed", detail=result.stderr.decode("utf-8", "replace")[-300:])
+
+
+if RELEASE_PUBLIC_KEY:
+    FEATURES.append("update")   # panel "Güncelle" düğmesini sadece bunu yapabilen serviste gösterir
+
+
 def restore_loop():
     """Ayrı thread: geri yükleme isteklerine ve kaynak klasör kontrollerine bakar (yedeklemeyi bekletmesin diye).
     Zil çalınca hemen. WebSocket bağlıyken kendisi sormaz: 5 dakikalık sigortayı ana döngünün /machine/sync isteği
@@ -2780,8 +3036,13 @@ def restore_loop():
         if restore_waiting.is_set() or (not ws_connected.is_set() and time.time() - last_check >= STATUS_REPORT_SECONDS):
             restore_waiting.clear()
             last_check = time.time()
-            handle_restores()
-            handle_path_checks()
+            global restore_busy
+            restore_busy = True   # güncelleme bunun bitmesini bekler
+            try:
+                handle_restores()
+                handle_path_checks()
+            finally:
+                restore_busy = False
 
 
 def send_status_ws(data):
@@ -2854,6 +3115,10 @@ def ws_listen():
                             restore_waiting.set()
                         elif kind == "remove":
                             remove_check.set()
+                        elif kind in ("update", "update_now"):
+                            if kind == "update_now":
+                                update_force.set()   # panelden: dağıtma beklemesi yok
+                            update_wanted.set()
                     elif text == "":
                         break   # sunucu bağlantıyı kapattı
                     if time.time() - last_heard > WS_DEAD_SECONDS:
@@ -2964,8 +3229,10 @@ def run():
     load_state()
     load_run_keys()   # süren şifreli yedeklerin şifreleri ve sunucuya gitmemiş kilitli şifreler
     load_history()
+    update_finished()   # önceki otomatik güncelleme bitti mi
     pool = ThreadPoolExecutor(WORKERS)
     threading.Thread(target=restore_loop, daemon=True).start()   # geri yükleme istekleri
+    threading.Thread(target=update_loop, daemon=True).start()    # otomatik güncelleme
     threading.Thread(target=ws_listen, daemon=True).start()   # sunucudan anlık haber (zil)
     start_local_watch()   # yerel hedeflerde silinme izleme
 
@@ -2985,7 +3252,7 @@ def run():
             reload_config()
             now = datetime.now()
 
-            for job in jobs:
+            for job in ([] if updating.is_set() else jobs):   # güncelleme başlamak üzere: yeni yedek yok
                 key = (job["source"], job["target"])
 
                 # Bu işin dosyaları hâlâ kopyalanıyorsa tekrar başlatma
