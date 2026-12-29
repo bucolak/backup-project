@@ -3223,7 +3223,8 @@ function loadAccount() {
 function renderTotp(account) {
   $("totp-on").hidden = !account.totp;
   $("totp-start").hidden = account.totp;
-  $("totp-new-codes").hidden = $("totp-off").hidden = !account.totp;
+  // Kodlar ekrandayken (az önce açıldı ya da yenilendi) önce "Kaydettim" beklenir: düğmeler o zaman görünür
+  $("totp-new-codes").hidden = $("totp-off").hidden = !account.totp || !$("totp-codes").hidden;
   $("totp-left").hidden = !account.totp;
   if (account.totp) $("totp-left").textContent = t("settings.totp_codes_left", { n: account.recovery_left });
 }
@@ -3232,6 +3233,7 @@ function showRecoveryCodes(codes) {
   $("totp-setup").hidden = true;
   $("totp-codes-list").textContent = codes.join("\n");
   $("totp-codes").hidden = false;
+  $("totp-new-codes").hidden = $("totp-off").hidden = true;
 }
 $("totp-start").addEventListener("click", () => {
   fetch(API_URL + "/account/totp/setup", { method: "POST" }).then((response) => response.json().then((data) => {
@@ -3271,7 +3273,11 @@ $("totp-codes-copy").addEventListener("click", () => {
     setTimeout(() => { $("totp-codes-copy").textContent = t("common.copy"); }, 1500);
   }).catch(() => {});
 });
-$("totp-codes-done").addEventListener("click", () => { $("totp-codes").hidden = true; $("totp-codes-list").textContent = ""; });
+$("totp-codes-done").addEventListener("click", () => {
+  $("totp-codes").hidden = true;
+  $("totp-codes-list").textContent = "";
+  $("totp-new-codes").hidden = $("totp-off").hidden = $("totp-on").hidden;
+});
 // Kapatmak ve yeni kurtarma kodu: uygulamanın kodu sorulur (kapatırken kurtarma kodu da geçer)
 function askTotpCode(title, text, ok, url, done, note = "") {
   askConfirm({ title, text: note || text, ok, input: "", danger: false }).then((code) => {
