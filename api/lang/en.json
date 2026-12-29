@@ -1037,5 +1037,7 @@
   "form.adv_security": "Security",
   "form.adv_storage": "Storage and retention",
   "form.compression_hint": "Choose a compression format for the backup files.",
-  "form.error_encrypt_7z": "Encryption is only available with 7z. Choose 7z under Compression."
+  "form.error_encrypt_7z": "Encryption is only available with 7z. Choose 7z under Compression.",
+  "log.tray_started": "Tray icon started (session {session})",
+  "log.tray_start_failed": "Could not start the tray icon (session {session}): {error}"
 }

@@ -1064,5 +1064,7 @@
   "form.adv_security": "Güvenlik",
   "form.adv_storage": "Saklama",
   "form.compression_hint": "Yedek dosyaları için bir sıkıştırma biçimi seçin.",
-  "form.error_encrypt_7z": "Şifreleme sadece 7z'de yapılabilir. Sıkıştırmada 7z'yi seçin."
+  "form.error_encrypt_7z": "Şifreleme sadece 7z'de yapılabilir. Sıkıştırmada 7z'yi seçin.",
+  "log.tray_started": "Tepsi ikonu açıldı (oturum {session})",
+  "log.tray_start_failed": "Tepsi ikonu açılamadı (oturum {session}): {error}"
 }

@@ -3231,7 +3231,69 @@ def wipe_data():
 # Remove: kod sunucuda kontrol edilir, doğruysa kaldırmayı servis yapar (SYSTEM: Windows yönetici izni sorulmaz;
 # yetkiyi paneldeki kaldırma kodu veriyor). Kod, servis "kaldırıldım" derken sunucuya gider ve harcanır.
 PIPE_NAME = r"\\.\pipe\superbackup"
-VERSION = "1.2.1"
+TRAY_EXE = os.path.join(BASE_DIR, "tray", "superbackup-tray.exe")
+TRAY_START_TRIES = 30      # servis açılınca tepsiyi en fazla bu kadar kez dener (kurulum izinleri biraz sonra verir)
+TRAY_START_GAP = 20        # denemeler arası saniye (ilk deneme de bu kadar sonra: el ile kurulum tepsiyi kendi açar)
+
+
+def tray_sessions():
+    """Oturumu açık (ekranı olan) kullanıcıların oturum numaraları ve hangilerinde tepsi zaten çalışıyor."""
+    import win32ts
+    active = {s["SessionId"] for s in win32ts.WTSEnumerateSessions(win32ts.WTS_CURRENT_SERVER_HANDLE)
+              if s["State"] == win32ts.WTSActive and s["SessionId"] != 0}
+    running = {p[0] for p in win32ts.WTSEnumerateProcesses(win32ts.WTS_CURRENT_SERVER_HANDLE)
+               if str(p[2]).lower() == "superbackup-tray.exe"}
+    return active, running
+
+
+def start_tray_in(session_id):
+    """Tepsiyi o oturumun kullanıcısının ekranında ve onun yetkisiyle açar (servis SYSTEM'dir, ekranı yoktur)."""
+    import win32con
+    import win32process
+    import win32profile
+    import win32ts
+    token = win32ts.WTSQueryUserToken(session_id)
+    try:
+        env = win32profile.CreateEnvironmentBlock(token, False)
+        startup = win32process.STARTUPINFO()
+        startup.lpDesktop = "winsta0\\default"
+        process, thread, _, _ = win32process.CreateProcessAsUser(
+            token, TRAY_EXE, None, None, None, False,
+            win32con.CREATE_UNICODE_ENVIRONMENT | win32con.CREATE_NEW_PROCESS_GROUP, env,
+            os.path.dirname(TRAY_EXE), startup)
+        process.Close()
+        thread.Close()
+    finally:
+        token.Close()
+
+
+def tray_keeper():
+    """Ayrı thread: servis açılınca oturumu açık kullanıcılarda tepsi yoksa açar. Otomatik güncellemede kurulum
+    tepsiyi kapatır ama geri açamaz (servisin içinden, ekransız çalışır); elle kurulumda kurulum kendisi açar,
+    girişte de Windows açar. Hepsinde açık olunca ya da TRAY_START_TRIES dolunca biter. Tepsi aynı oturumda ikinci
+    kez açılırsa kendini kapatır (Local\\SuperBackupTray)."""
+    if not os.path.exists(TRAY_EXE):
+        return
+    failed = set()
+    for _ in range(TRAY_START_TRIES):
+        if stopping.wait(TRAY_START_GAP):
+            return
+        try:
+            active, running = tray_sessions()
+        except Exception:
+            return   # oturumlar okunamıyor (eski Windows ya da yetki): girişte Windows açar
+        missing = active - running
+        if not missing:
+            return
+        for session_id in missing:
+            try:
+                start_tray_in(session_id)
+                log.info("log.tray_started", session=session_id)
+            except Exception as e:
+                if session_id not in failed:   # izin henüz yoksa sonraki denemede tekrar
+                    failed.add(session_id)
+                    log.warning("log.tray_start_failed", session=session_id, error=str(e))
+VERSION = "1.2.2"
 last_contact = None   # sunucuyla en son ne zaman konuşuldu
 tray_removal_code = None   # tepsiden kaldırmada doğrulanmış kod (servis kapanırken sunucuya gönderilir)
 info_cache = {"at": 0, "data": None}   # sunucudan alınan makine bilgisi; 60 saniye saklanır
@@ -3432,6 +3494,7 @@ class BackupService(win32serviceutil.ServiceFramework):
         check_previous_run()   # önceki çalışma düzgün bitti mi (zorla öldürme, çökme, elektrik kesintisi)?
         if INSTALLED:
             threading.Thread(target=pipe_server, daemon=True).start()   # tepsi ikonunun istekleri (About, Remove)
+            threading.Thread(target=tray_keeper, daemon=True).start()   # güncellemeden sonra tepsiyi geri aç
         load_state()
         load_run_keys()   # süren şifreli yedeklerin şifreleri ve sunucuya gitmemiş kilitli şifreler
         load_history()
