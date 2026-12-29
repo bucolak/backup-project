@@ -2308,7 +2308,8 @@ def get_status(machine_id: Optional[List[str]] = Query(None), account_id: int = 
                  "status": fresh[row.machine_id]["status"] if fresh[row.machine_id] else row.status,
                  "stopped": row.machine_id in stopped, "shutdown_at": shutdown_at,
                  "online": is_online(row.machine_id),
-                 "update_failed": update_failures.get(row.machine_id)} for row, shutdown_at in rows]
+                 "update_failed": update_failures.get(row.machine_id), **update_progress(row.machine_id)}
+                for row, shutdown_at in rows]
 
 
 @app.post("/logs")
@@ -3641,7 +3642,10 @@ UPDATE_HALT_MIN = 3
 UPDATE_HALT_RATE = 0.05
 rollouts = {}               # (os, sürüm) -> {"tried": makineler, "failed": {makine: sebep}}
 update_failures = {}        # makine id -> güncellenemediği sürüm (panelde not; başarılı güncellemede silinir)
-recent_updates = {}         # makine id -> (sürüm, zaman): güncellenirken ulaşılamaz olursa bildirime not
+recent_updates = {}         # makine id -> (sürüm, zaman): güncelleniyor (panelde) / ulaşılamaz olursa bildirime not
+update_done = {}            # makine id -> (sürüm, zaman): güncellendi (panelde bir gün gösterilir; bellekte)
+UPDATING_SECONDS = 15 * 60  # sıra aldıktan sonra bu kadar süre "güncelleniyor" sayılır (kurulum en geç ~2 dakika)
+UPDATE_DONE_SECONDS = 24 * 3600
 _releases = {}         # os -> (dosyanın değişme zamanı, içeriği)
 _release_versions = None
 
@@ -3701,6 +3705,31 @@ def version_older(version, than):
     return a is not None and b is not None and a < b
 
 
+def current_status_version(machine_id):
+    # Makinenin servis sürümü ve işletim sistemine göre sunucudaki en yeni sürüm
+    with live_lock:
+        entry = live_status.get(machine_id)
+    status = entry["status"] if entry else None
+    if not isinstance(status, dict):
+        return None
+    os_name = "windows" if "windows" in str(status.get("os", "")).lower() else "linux"
+    latest = release_versions().get(os_name)
+    return {"version": status.get("version"), "latest": latest if latest and version_older(status.get("version"), latest) else None}
+
+
+def update_progress(machine_id):
+    # Panel: {"updating": sürüm} (sıra aldı / "Şimdi güncelle", henüz yeni sürümle dönmedi) ya da {"updated": sürüm,
+    # "updated_at": zaman} (son bir günde güncellendi). Bellekte: API yeniden başlarsa gösterilmez (loglarda durur).
+    now = time.time()
+    recent = recent_updates.get(machine_id)
+    if recent is not None and now - recent[1] < UPDATING_SECONDS and update_failures.get(machine_id) != recent[0]:
+        return {"updating": recent[0]}
+    done = update_done.get(machine_id)
+    if done is not None and now - done[1] < UPDATE_DONE_SECONDS:
+        return {"updated": done[0], "updated_at": datetime.fromtimestamp(done[1]).isoformat(timespec="seconds")}
+    return {}
+
+
 def update_note(machine_id):
     # Makine güncellenirken ulaşılamaz olduysa (son 3 saatte sıra almıştı, yeni sürümle dönmedi): bildirime not
     recent = recent_updates.get(machine_id)
@@ -3747,7 +3776,20 @@ def update_slot(body: dict = Body(), machine_id: str = Depends(require_machine))
             update_slots[machine_id] = (version, now, os_name)
             rollouts.setdefault((os_name, version), {"tried": set(), "failed": {}})["tried"].add(machine_id)
             recent_updates[machine_id] = (version, time.time())
+            started = True
+        else:
+            started = False
+    if started:
+        ring_machine_panels(machine_id)   # panelde "güncelleniyor"
     return {"granted": True} if granted else {"granted": False, "retry": UPDATE_SLOT_RETRY}
+
+
+def ring_machine_panels(machine_id):
+    # Makinenin hesabının panellerine o makinenin "status" zili
+    with Session() as db:
+        machine = db.get(Machine, machine_id)
+        account_id = machine.account_id if machine is not None else None
+    notify_panel(account_id, "status", machine_id)
 
 
 @app.post("/machine/update/release")
@@ -3764,6 +3806,8 @@ def update_release(body: dict = Body(None), machine_id: str = Depends(require_ma
 
 def record_update_failure(machine_id, os_name, version, reason):
     update_failures[machine_id] = version
+    recent_updates.pop(machine_id, None)
+    ring_machine_panels(machine_id)   # panelde "kurulamadı"
     info = all_releases().get(os_name)
     if info is None or halted(os_name, info):
         return
@@ -3830,6 +3874,7 @@ def update_slot_done(machine_id, status):
             recent = recent_updates.get(machine_id)
             if recent is not None and recent[0] == status.get("version"):
                 del recent_updates[machine_id]
+                update_done[machine_id] = (recent[0], time.time())
 
 
 @app.get("/service-versions")
@@ -3846,6 +3891,11 @@ def machine_update_now(machine_id: str, account_id: int = Depends(require_login)
     if machine_id not in ws_connections:
         raise HTTPException(409, "machine_not_connected")
     ring(machine_id, "update_now")
+    version = (current_status_version(machine_id) or {}).get("latest")
+    if version:
+        recent_updates[machine_id] = (version, time.time())   # panelde "güncelleniyor"
+        update_failures.pop(machine_id, None)
+        notify_panel(account_id, "status", machine_id)
     return {"started": True}
 
 

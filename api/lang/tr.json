@@ -763,7 +763,7 @@
   "jobs.no_match": "Bu filtreye uyan iş yok.",
   "jobs.restore": "Geri yükle",
   "jobs.no_channels": "kanal yok",
-  "form.advanced": "Gelişmiş",
+  "form.advanced": "Gelişmiş ayarlar",
   "logs.since": "Zaman",
   "logs.since_all": "Hepsi",
   "logs.since_today": "Bugün",
@@ -1054,5 +1054,16 @@
   "form.machine_update_note": "Bu makinedeki servis eski (v{version}), v{latest} hazır. İşi yine de ekleyebilirsin.",
   "form.error_service_too_old": "Bu makinedeki servis artık desteklenmiyor. Önce güncelleyin.",
   "machines.update_manual": "v{version} var: makineye elle kurun (bu servis kendini güncelleyemiyor)",
-  "form.machine_update_manual": "Bu makinedeki servis eski (v{version}), v{latest} var. Bu servis kendini güncelleyemiyor: kurulumu makinede bir kez çalıştırın. İşi yine de ekleyebilirsin."
+  "form.machine_update_manual": "Bu makinedeki servis eski (v{version}), v{latest} var. Bu servis kendini güncelleyemiyor: kurulumu makinede bir kez çalıştırın. İşi yine de ekleyebilirsin.",
+  "overview.update_ready": "v{version} hazır",
+  "overview.update_manual": "v{version}: elle kurulum gerekli",
+  "overview.update_failed": "v{version} kurulamadı",
+  "overview.updating": "v{version} kuruluyor",
+  "overview.updated": "güncellendi · {ago}",
+  "overview.state_updating": "güncelleniyor",
+  "form.advanced_sub": "Yedeklerin nasıl işlenip saklanacağı",
+  "form.adv_files": "Dosya işleme",
+  "form.adv_security": "Güvenlik",
+  "form.adv_storage": "Saklama",
+  "form.compression_hint": "Yedek dosyaları için bir sıkıştırma biçimi seçin."
 }

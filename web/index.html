@@ -258,84 +258,95 @@
       <p class="hint" id="job-channels-hint"></p>
     </section>
     <details class="adv">
-      <summary data-t="form.advanced"></summary>
-      <div class="row">
-      <fieldset class="field">
-        <div class="legend-row"><legend data-t="form.mode"></legend><button class="tip" type="button" data-t-aria-label="form.mode_about" data-t-tip="form.mode_tip">!</button></div>
-        <div class="seg" role="radiogroup" data-t-aria-label="form.mode">
-          <label><input type="radio" name="mode" value="copy" checked><span data-t="mode.copy"></span></label>
-          <label><input type="radio" name="mode" value="move"><span data-t="mode.move"></span></label>
-        </div>
-        <p class="hint" id="move-note" data-t="form.move_unavailable" hidden></p>
-      </fieldset>
-      <fieldset class="field">
-        <div class="legend-row"><legend data-t="form.compression"></legend><button class="tip" type="button" data-t-aria-label="form.compression_about" data-t-tip="form.compression_tip">!</button></div>
-        <div class="seg" role="radiogroup" data-t-aria-label="form.compression">
-          <label><input type="radio" name="compression" value="none" checked><span data-t="compression.none"></span></label>
-          <label><input type="radio" name="compression" value="zip"><span data-t="compression.zip"></span></label>
-          <label><input type="radio" name="compression" value="7z"><span data-t="compression.7z"></span></label>
-        </div>
-      </fieldset>
+      <summary><svg class="adv-ic" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15.2a3.2 3.2 0 1 0 0-6.4 3.2 3.2 0 0 0 0 6.4z" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M19.4 13.5a7.6 7.6 0 0 0 0-3l2-1.6-2-3.4-2.4 1a7.5 7.5 0 0 0-2.6-1.5L14 2.5h-4l-.4 2.5A7.5 7.5 0 0 0 7 6.5l-2.4-1-2 3.4 2 1.6a7.6 7.6 0 0 0 0 3l-2 1.6 2 3.4 2.4-1a7.5 7.5 0 0 0 2.6 1.5l.4 2.5h4l.4-2.5a7.5 7.5 0 0 0 2.6-1.5l2.4 1 2-3.4z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg><span class="adv-head"><span data-t="form.advanced"></span><small class="adv-sub" data-t="form.advanced_sub"></small></span></summary>
+      <!-- Gelişmiş ayarlar üç grupta: dosya işleme, güvenlik, saklama. Her satırda ad solda, seçim sağda, not altında -->
+      <div class="adv-group" role="group" aria-labelledby="adv-files">
+        <h4 id="adv-files"><svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v7.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/></svg><span data-t="form.adv_files"></span></h4>
+        <fieldset class="field adv-row">
+          <div class="legend-row"><legend data-t="form.mode"></legend><button class="tip" type="button" data-t-aria-label="form.mode_about" data-t-tip="form.mode_tip">!</button></div>
+          <div class="seg" role="radiogroup" data-t-aria-label="form.mode">
+            <label><input type="radio" name="mode" value="copy" checked><span data-t="mode.copy"></span></label>
+            <label><input type="radio" name="mode" value="move"><span data-t="mode.move"></span></label>
+          </div>
+          <p class="hint" id="move-note" data-t="form.move_unavailable" hidden></p>
+        </fieldset>
+        <fieldset class="field adv-row">
+          <div class="legend-row"><legend data-t="form.compression"></legend><button class="tip" type="button" data-t-aria-label="form.compression_about" data-t-tip="form.compression_tip">!</button></div>
+          <!-- Görünen: açılır liste. Değer gizli radyolarda (kaydetme ve kurallar onları okur), liste onlarla eşlenir -->
+          <select id="compression-select" data-t-aria-label="form.compression">
+            <option value="none" data-t="compression.none"></option>
+            <option value="zip" data-t="compression.zip"></option>
+            <option value="7z" data-t="compression.7z"></option>
+          </select>
+          <div class="seg seg-hidden" hidden>
+            <label><input type="radio" name="compression" value="none" checked><span data-t="compression.none"></span></label>
+            <label><input type="radio" name="compression" value="zip"><span data-t="compression.zip"></span></label>
+            <label><input type="radio" name="compression" value="7z"><span data-t="compression.7z"></span></label>
+          </div>
+          <p class="hint" data-t="form.compression_hint"></p>
+        </fieldset>
       </div>
-      <!-- Şifreleme: açıkken her dosya şifreli 7z olur (AES-256); her yedeğin şifresi ayrı, sunucu açar -->
-      <div class="row">
-      <fieldset class="field" id="encrypt-field">
-        <div class="legend-row"><legend data-t="form.encrypt"></legend><button class="tip" type="button" data-t-aria-label="form.encrypt_about" data-t-tip="form.encrypt_tip">!</button></div>
-        <div class="seg" role="radiogroup" data-t-aria-label="form.encrypt">
-          <label><input type="radio" name="encrypt" value="on" checked><span data-t="form.encrypt_on"></span></label>
-          <label><input type="radio" name="encrypt" value="off"><span data-t="form.encrypt_off"></span></label>
-        </div>
-        <p class="hint" id="encrypt-note"></p>
-      </fieldset>
+      <div class="adv-group" role="group" aria-labelledby="adv-security">
+        <h4 id="adv-security"><svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5 5 6v5.5c0 4.3 3 7.7 7 9 4-1.3 7-4.7 7-9V6z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/></svg><span data-t="form.adv_security"></span></h4>
+        <fieldset class="field adv-row" id="encrypt-field">
+          <div class="legend-row"><legend data-t="form.encrypt"></legend><button class="tip" type="button" data-t-aria-label="form.encrypt_about" data-t-tip="form.encrypt_tip">!</button></div>
+          <label class="switch"><input type="checkbox" role="switch" id="encrypt-switch" data-t-aria-label="form.encrypt"><span aria-hidden="true"></span></label>
+          <div class="seg seg-hidden" hidden>
+            <label><input type="radio" name="encrypt" value="on" checked><span data-t="form.encrypt_on"></span></label>
+            <label><input type="radio" name="encrypt" value="off"><span data-t="form.encrypt_off"></span></label>
+          </div>
+          <p class="hint" id="encrypt-note"></p>
+        </fieldset>
       </div>
-      <!-- Tarih klasörleri: kapalıyken yedekler doğrudan hedefte, değişen dosyanın eski hali adında tarihle yanında -->
-      <div class="row">
-      <fieldset class="field" id="dated-field">
-        <div class="legend-row"><legend data-t="form.dated"></legend><button class="tip" type="button" data-t-aria-label="form.dated_about" data-t-tip="form.dated_tip">!</button></div>
-        <div class="seg" role="radiogroup" data-t-aria-label="form.dated">
-          <label><input type="radio" name="dated" value="on" checked><span data-t="form.dated_on"></span></label>
-          <label><input type="radio" name="dated" value="off"><span data-t="form.dated_off"></span></label>
-        </div>
-        <p class="hint" id="dated-note"></p>
-      </fieldset>
+      <div class="adv-group" role="group" aria-labelledby="adv-storage">
+        <h4 id="adv-storage"><svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="6" rx="7" ry="2.5" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M5 6v6c0 1.4 3.1 2.5 7 2.5s7-1.1 7-2.5V6M5 12v6c0 1.4 3.1 2.5 7 2.5s7-1.1 7-2.5v-6" fill="none" stroke="currentColor" stroke-width="1.9"/></svg><span data-t="form.adv_storage"></span></h4>
+        <fieldset class="field adv-row" id="dated-field">
+          <div class="legend-row"><legend data-t="form.dated"></legend><button class="tip" type="button" data-t-aria-label="form.dated_about" data-t-tip="form.dated_tip">!</button></div>
+          <label class="switch"><input type="checkbox" role="switch" id="dated-switch" data-t-aria-label="form.dated"><span aria-hidden="true"></span></label>
+          <div class="seg seg-hidden" hidden>
+            <label><input type="radio" name="dated" value="on" checked><span data-t="form.dated_on"></span></label>
+            <label><input type="radio" name="dated" value="off"><span data-t="form.dated_off"></span></label>
+          </div>
+          <p class="hint" id="dated-note"></p>
+        </fieldset>
+        <!-- Geri dönüşüm klasörü: sadece Taşı + yerel hedefte görünür. Açıkken taşınan dosyalar silinmez, açık haliyle
+             hedefteki _bykup_recycle klasörüne taşınır; diskte boş yer sınırın altına düşünce en eskiler silinir -->
+        <section class="recycle-box" id="recycle-box" aria-labelledby="recycle-title" hidden>
+          <div class="recycle-head">
+            <svg class="ico" width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path d="M7.5 9.5 4.6 14.4a1.6 1.6 0 0 0 1.4 2.4H9M14.5 6.2 13 3.6a1.6 1.6 0 0 0-2.8 0L8.6 6.3M17.3 13l2.1 3.7a1.6 1.6 0 0 1-1.4 2.4h-5.3M6.3 5.4l2.3 1 .9-2.4M15.2 21.3l-2.5-2.2 2.2-2M20.4 10.6l-2.6 2.4-2-2.4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <div class="recycle-name">
+              <h3 id="recycle-title" data-t="form.recycle_title"></h3>
+              <p data-t="form.recycle_sub"></p>
+            </div>
+            <div class="seg recycle-switch" role="radiogroup" data-t-aria-label="form.recycle_title">
+              <label><input type="radio" name="recycle" value="on" checked><span data-t="form.recycle_on"></span></label>
+              <label><input type="radio" name="recycle" value="off"><span data-t="form.recycle_off"></span></label>
+            </div>
+          </div>
+          <div id="recycle-fields">
+            <p class="recycle-text"><span data-t="form.recycle_text_before"></span> <code id="recycle-path"></code> <span data-t="form.recycle_text_after"></span></p>
+            <div class="recycle-gb">
+              <label class="req" for="recycle-gb" data-t="form.recycle_limit"></label>
+              <span class="gb-input"><input type="number" id="recycle-gb" min="1" max="100000" step="1" inputmode="numeric" aria-describedby="recycle-hint"><span>GB</span></span>
+            </div>
+            <p class="hint" id="recycle-hint" data-t="form.recycle_hint"></p>
+          </div>
+          <p class="hint" id="recycle-off-note" data-t="form.recycle_off_note" hidden></p>
+        </section>
+        <!-- Son kaç yedek saklansın: Hepsi / Son N. Taşı'da gizli, yerine sadece not görünür (hep Hepsi: dosyaların tek
+             kopyası yedekte) -->
+        <fieldset class="field adv-row" id="keep-field">
+          <div class="legend-row" id="keep-legend"><legend data-t="form.keep"></legend><button class="tip" type="button" data-t-aria-label="form.keep_about" data-t-tip="form.keep_tip">!</button></div>
+          <div class="keep-row">
+            <div class="seg" role="radiogroup" data-t-aria-label="form.keep">
+              <label><input type="radio" name="keep" value="all" checked><span data-t="keep.all"></span></label>
+              <label><input type="radio" name="keep" value="last"><span data-t="keep.last"></span></label>
+            </div>
+            <input type="number" id="keep-count" min="1" max="1000" step="1" value="7" data-t-aria-label="form.keep_count">
+          </div>
+          <p class="hint" id="keep-move" data-t="form.keep_move" hidden></p>
+        </fieldset>
       </div>
-      <!-- Geri dönüşüm klasörü: sadece Taşı + yerel hedefte görünür. Açıkken taşınan dosyalar silinmez, açık haliyle
-           hedefteki _bykup_recycle klasörüne taşınır; diskte boş yer sınırın altına düşünce en eskiler silinir -->
-      <section class="recycle-box" id="recycle-box" aria-labelledby="recycle-title" hidden>
-        <div class="recycle-head">
-          <svg class="ico" width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path d="M7.5 9.5 4.6 14.4a1.6 1.6 0 0 0 1.4 2.4H9M14.5 6.2 13 3.6a1.6 1.6 0 0 0-2.8 0L8.6 6.3M17.3 13l2.1 3.7a1.6 1.6 0 0 1-1.4 2.4h-5.3M6.3 5.4l2.3 1 .9-2.4M15.2 21.3l-2.5-2.2 2.2-2M20.4 10.6l-2.6 2.4-2-2.4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          <div class="recycle-name">
-            <h3 id="recycle-title" data-t="form.recycle_title"></h3>
-            <p data-t="form.recycle_sub"></p>
-          </div>
-          <div class="seg recycle-switch" role="radiogroup" data-t-aria-label="form.recycle_title">
-            <label><input type="radio" name="recycle" value="on" checked><span data-t="form.recycle_on"></span></label>
-            <label><input type="radio" name="recycle" value="off"><span data-t="form.recycle_off"></span></label>
-          </div>
-        </div>
-        <div id="recycle-fields">
-          <p class="recycle-text"><span data-t="form.recycle_text_before"></span> <code id="recycle-path"></code> <span data-t="form.recycle_text_after"></span></p>
-          <div class="recycle-gb">
-            <label class="req" for="recycle-gb" data-t="form.recycle_limit"></label>
-            <span class="gb-input"><input type="number" id="recycle-gb" min="1" max="100000" step="1" inputmode="numeric" aria-describedby="recycle-hint"><span>GB</span></span>
-          </div>
-          <p class="hint" id="recycle-hint" data-t="form.recycle_hint"></p>
-        </div>
-        <p class="hint" id="recycle-off-note" data-t="form.recycle_off_note" hidden></p>
-      </section>
-      <!-- Son kaç yedek saklansın: Hepsi / Son N. Taşı'da gizli, yerine sadece not görünür (hep Hepsi: dosyaların tek
-           kopyası yedekte) -->
-      <fieldset class="field" id="keep-field">
-        <div class="legend-row" id="keep-legend"><legend data-t="form.keep"></legend><button class="tip" type="button" data-t-aria-label="form.keep_about" data-t-tip="form.keep_tip">!</button></div>
-        <div class="keep-row">
-          <div class="seg" role="radiogroup" data-t-aria-label="form.keep">
-            <label><input type="radio" name="keep" value="all" checked><span data-t="keep.all"></span></label>
-            <label><input type="radio" name="keep" value="last"><span data-t="keep.last"></span></label>
-          </div>
-          <input type="number" id="keep-count" min="1" max="1000" step="1" value="7" data-t-aria-label="form.keep_count">
-        </div>
-        <p class="hint" id="keep-move" data-t="form.keep_move" hidden></p>
-      </fieldset>
     </details>
 
     <p class="error" id="form-error" role="alert" hidden></p>

@@ -117,12 +117,13 @@ function makeDropdown(select, iconHtml = "") {
     // Zorunlu alanda boş seçenek ("Makine seç") sadece yer tutucu: listede gösterilmez
     const placeholder = select.getAttribute("aria-required") === "true";
     menu.innerHTML = [...select.options].map((o, i) => placeholder && !o.value ? "" : `<li role="option" tabindex="-1" data-i="${i}"
-      aria-selected="${i === select.selectedIndex}">${esc(o.textContent)}</li>`).join("");
+      aria-selected="${i === select.selectedIndex}"${o.disabled ? ' aria-disabled="true"' : ""}>${esc(o.textContent)}</li>`).join("");
     menu.hidden = false;
     button.setAttribute("aria-expanded", "true");
     (menu.querySelector('[aria-selected="true"]') || menu.firstElementChild).focus();
   };
   const choose = (i) => {
+    if (select.options[i] && select.options[i].disabled) return;   // devre dışı seçenek (ör. şifreliyken Zip)
     if (select.selectedIndex !== i) {
       select.selectedIndex = i;
       select.dispatchEvent(new Event("change", { bubbles: true }));
@@ -256,6 +257,23 @@ function versionNewer(a, b) {
   return false;
 }
 // Makine için hazır yeni sürüm (yoksa null): servisi kendini güncelleyebiliyorsa ("update" özelliği)
+// Genel bakış için kısa sürüm notu: kurulamadı / hazır / elle kurulum (yoksa boş)
+function versionNote(id) {
+  const s = statuses[id] && statuses[id].status;
+  if (!s) return "";
+  if (statuses[id].updating) return t("overview.updating", { version: statuses[id].updating });
+  const failed = statuses[id].update_failed;
+  if (failed && failed !== s.version) return t("overview.update_failed", { version: failed });
+  if (updateFor(id)) return t("overview.update_ready", { version: updateFor(id) });
+  if (manualUpdateFor(id)) return t("overview.update_manual", { version: manualUpdateFor(id) });
+  return "";
+}
+// Son bir günde güncellendiyse: "v1.2.1'e güncellendi · 5 dk önce" (sürüm hâlâ o ise)
+function updatedNote(id) {
+  const row = statuses[id];
+  return row && row.updated && row.updated === row.status.version
+    ? t("overview.updated", { version: row.updated, ago: agoText(new Date(row.updated_at)) }) : "";
+}
 function latestFor(id) {
   const s = statuses[id] && statuses[id].status;
   if (!s) return null;
@@ -2121,6 +2139,31 @@ function updateTargetField() {
   $("target").placeholder = targetText(type, "placeholder").replace("{machine}", machines[$("machine").value] || t("form.machine_name_example"));
 }
 
+// Gelişmiş ayarlarda görünen denetimler (sıkıştırma listesi, şifreleme ve tarih klasörleri aç/kapa) gizli radyoların
+// yüzü: değer radyolarda kalır (kaydetme, kurallar, devre dışı bırakma onları kullanır). Görünen değişince radyo seçilir
+// ve "change" olayı radyodan çıkar; radyolar koddan değişince (fillForm, kurallar) syncAdvanced görüneni günceller.
+function syncAdvanced() {
+  const select = $("compression-select");
+  [...select.options].forEach((o) => { o.disabled = form.querySelector(`input[name="compression"][value="${o.value}"]`).disabled; });
+  select.value = getSeg("compression");
+  ["encrypt", "dated"].forEach((name) => {
+    const sw = $(name + "-switch");
+    sw.checked = getSeg(name) === "on";
+    // Diğer duruma geçilemiyorsa (eski servis) aç/kapa da kilitli
+    sw.disabled = form.querySelector(`input[name="${name}"][value="${sw.checked ? "off" : "on"}"]`).disabled;
+  });
+  syncDropdowns();
+}
+function pickRadio(name, value) {
+  setSeg(name, value);
+  form.querySelector(`input[name="${name}"][value="${value}"]`).dispatchEvent(new Event("change", { bubbles: true }));
+}
+$("compression-select").addEventListener("change", (e) => { e.stopPropagation(); pickRadio("compression", e.target.value); });
+["encrypt", "dated"].forEach((name) => $(name + "-switch").addEventListener("change", (e) => {
+  e.stopPropagation();
+  pickRadio(name, e.target.checked ? "on" : "off");
+}));
+
 // Mod düğmeleri: seçili değeri oku / bir değeri seç
 function getSeg(name) {
   return form.querySelector(`input[name="${name}"]:checked`).value;
@@ -2510,7 +2553,7 @@ makeDropdown($("job-machine"), `<svg class="ji" width="16" height="16" viewBox="
 makeDropdown($("job-state"), (value) => `<i class="dot ${{ "": "off", problem: "bad", running: "run", ok: "" }[value] ?? "off"}"></i>`);
 ["log-client", "log-level", "log-since"].forEach((id) => makeDropdown($(id)));
 // İş formundaki seçim kutuları da aynı görünümde
-["machine", "target-type", "type"].forEach((id) => makeDropdown($(id)));
+["machine", "target-type", "type", "compression-select"].forEach((id) => makeDropdown($(id)));
 makeDropdown($("r-machine"), `<svg class="ji" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M8 20h8M12 16v4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`);
 makeDropdown($("r-job"), `<svg class="ji" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h4l2 2h9A1.5 1.5 0 0 1 21 8.5v9a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>`);
 $("job-search").addEventListener("input", render);
@@ -2607,6 +2650,7 @@ function updateEncryptField() {
   $("encrypt-note").textContent = !supported ? t("form.encrypt_unsupported")
     : on ? t(getSeg("compression") === "none" ? "form.encrypt_note_plain" : "form.encrypt_note") : t("form.encrypt_off_note");
   $("encrypt-note").classList.toggle("warn-note", supported && !on);
+  syncAdvanced();
 }
 
 // Tarih klasörleri: kapalıyken (tarihsiz yedek) dosyalar doğrudan hedefte, kaynaktaki adlarıyla durur; değişen dosyanın
@@ -2621,6 +2665,7 @@ function updateDatedField() {
   if (!supported && offInput.checked) setSeg("dated", "on");
   $("dated-note").textContent = !supported ? t("form.dated_unsupported")
     : t(getSeg("dated") === "on" ? "form.dated_on_note" : "form.dated_off_note");
+  syncAdvanced();
 }
 
 form.addEventListener("change", (e) => {
@@ -3678,9 +3723,10 @@ function systemLine(id) {
   const failed = statuses[id].update_failed;
   const update = updateFor(id);
   const manual = manualUpdateFor(id);
-  const note = failed && failed !== s.version ? t("machines.update_failed", { version: failed })
+  const note = statuses[id].updating ? t("overview.updating", { version: statuses[id].updating })
+    : failed && failed !== s.version ? t("machines.update_failed", { version: failed })
     : update ? t("machines.update_available", { version: update })
-    : manual ? t("machines.update_manual", { version: manual }) : "";
+    : manual ? t("machines.update_manual", { version: manual }) : updatedNote(id);
   return [s.system || s.os, s.version ? "v" + s.version : "", note].filter(Boolean).join(" · ");
 }
 
@@ -3754,11 +3800,15 @@ function renderOverview() {
         let state = t("overview.online"), cls = "on";
         if (st.stopped) { state = t("machines.stopped").toLocaleLowerCase(t("app.html_lang")); cls = "bad"; }   // diğerleri gibi küçük harf
         else if (st.offlineProblem) { state = t("overview.unreachable"); cls = "bad"; }
+        else if (!st.online && statuses[id] && statuses[id].updating) { state = t("overview.state_updating"); cls = "run"; }   // kurulum servisi kısa süre durdurur
         else if (!st.online) { state = offlineWord(st); cls = "off"; }
         else if (active) { state = t("overview.copying", { n: active }); cls = "run"; }
         return `<div class="mach">
           ${icon("machine", "m-ic")}
-          <div class="nm"><b>${esc(machines[id])}</b><span>${esc(lastJobText(id))}</span></div>
+          <div class="nm"><b>${esc(machines[id])}${statuses[id] && statuses[id].status.version
+            ? ` <small class="ver">v${esc(statuses[id].status.version)}</small>` : ""}${versionNote(id)
+            ? ` <small class="ver warn">${esc(versionNote(id))}</small>` : updatedNote(id)
+            ? ` <small class="ver good">${esc(updatedNote(id))}</small>` : ""}</b><span>${esc(lastJobText(id))}</span></div>
           <span class="st ${cls}"><i class="dot"></i>${esc(state)}</span>
         </div>`;
       }).join("")

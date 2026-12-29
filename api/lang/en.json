@@ -736,7 +736,7 @@
   "jobs.no_match": "No jobs match this filter.",
   "jobs.restore": "Restore",
   "jobs.no_channels": "no channels",
-  "form.advanced": "Advanced",
+  "form.advanced": "Advanced settings",
   "logs.since": "Time",
   "logs.since_all": "All",
   "logs.since_today": "Today",
@@ -1027,5 +1027,16 @@
   "form.machine_update_note": "The service on this machine is old (v{version}); v{latest} is available. You can still add the job.",
   "form.error_service_too_old": "The service on this machine is no longer supported. Update it first.",
   "machines.update_manual": "v{version} available: install it on the machine by hand (this service cannot update itself)",
-  "form.machine_update_manual": "The service on this machine is old (v{version}); v{latest} is available. This service cannot update itself: run the installer on the machine once. You can still add the job."
+  "form.machine_update_manual": "The service on this machine is old (v{version}); v{latest} is available. This service cannot update itself: run the installer on the machine once. You can still add the job.",
+  "overview.update_ready": "v{version} available",
+  "overview.update_manual": "v{version}: install by hand",
+  "overview.update_failed": "v{version} could not be installed",
+  "overview.updating": "updating to v{version}",
+  "overview.updated": "updated · {ago}",
+  "overview.state_updating": "updating",
+  "form.advanced_sub": "How backups are processed and stored",
+  "form.adv_files": "File handling",
+  "form.adv_security": "Security",
+  "form.adv_storage": "Storage and retention",
+  "form.compression_hint": "Choose a compression format for the backup files."
 }
