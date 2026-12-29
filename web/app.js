@@ -2321,7 +2321,7 @@ function validate(job) {
       return t("form.error_recycle_unsupported");
     }
   }
-  if (job.encrypt && job.compression === "zip") return t("form.error_encrypt_zip");
+  if (job.encrypt && job.compression !== "7z") return t("form.error_encrypt_7z");
   if (job.encrypt && !encryptSupported(job.machine_id)) return t("form.error_encrypt_unsupported");
   if (job.dated === false && !flatSupported(job.machine_id)) return t("form.error_flat_unsupported");
   if (serviceTooOld(job.machine_id) && newOnMachine(job.machine_id)) return t("form.error_service_too_old");
@@ -2585,8 +2585,9 @@ function fillForm(job) {
   fillTargetTypes(job.target_type);
   $("target").value = job.target;
   setSeg("mode", job.mode || "copy");
-  setSeg("compression", job.compression || "none");
+  setSeg("compression", job.encrypt ? "7z" : (job.compression || "none"));
   setSeg("encrypt", job.encrypt ? "on" : "off");
+  encryptWanted = null;
   setSeg("dated", job.dated === false ? "off" : "on");
   setSeg("backup-type", job.backup_type || "full");
   setSeg("keep", job.keep ? "last" : "all");
@@ -2634,8 +2635,9 @@ function updateKeepField() {
   $("keep-move").hidden = !move;
 }
 // ---- Şifreleme ----
-// Açıkken yedekler şifreli 7z olur: Zip seçilemez (Zip'in şifresi zayıf; 7z AES-256). Sıkıştırma "None" ise dosyalar
-// sıkıştırılmadan sadece şifrelenir. Eski servisli makinede açılamaz. Yeni işte varsayılan açık.
+// Şifreleme 7z'nin seçeneği: sadece Sıkıştırma 7z iken görünür (şifre 7z'nin içinde durur). Başka sıkıştırmaya
+// geçilince kapanır, 7z'ye dönülünce önceki hali geri gelir. Eski servisli makinede açılamaz. Yeni iş: 7z + şifreli.
+let encryptWanted = null;   // 7z'den çıkarken şifreleme açık mıydı (geri dönünce açılsın)
 function encryptSupported(machineId) {
   return !machineId || ((statuses[machineId] || {}).status?.features || []).includes("encrypt");
 }
@@ -2644,12 +2646,19 @@ function updateEncryptField() {
   const onInput = form.querySelector('input[name="encrypt"][value="on"]');
   onInput.disabled = !supported;
   if (!supported && onInput.checked) setSeg("encrypt", "off");
+  // Çok eski servis 7z yapamıyor: yeni işin varsayılan 7z'si "Yok"a döner (kayıtta da hata verirdi)
+  const machineId = $("machine").value;
+  const machineStatus = (statuses[machineId] || {}).status;
+  if (machineStatus && editIndex === null && getSeg("compression") === "7z"
+      && !(machineStatus.compressions || []).includes("7z")) setSeg("compression", "none");
+  const is7z = getSeg("compression") === "7z";
+  if (!is7z && getSeg("encrypt") === "on") { encryptWanted = true; setSeg("encrypt", "off"); }
+  else if (is7z && encryptWanted !== null) { if (encryptWanted && supported) setSeg("encrypt", "on"); encryptWanted = null; }
   const on = getSeg("encrypt") === "on";
-  const zip = form.querySelector('input[name="compression"][value="zip"]');
-  zip.disabled = on;
-  if (on && zip.checked) setSeg("compression", "7z");
+  // 7z değilse şifreleme hiç görünmez: Güvenlik bölümünde başka ayar olmadığı için bölüm de gizlenir
+  $("encrypt-field").closest(".adv-group").hidden = !is7z;
   $("encrypt-note").textContent = !supported ? t("form.encrypt_unsupported")
-    : on ? t(getSeg("compression") === "none" ? "form.encrypt_note_plain" : "form.encrypt_note") : t("form.encrypt_off_note");
+    : !is7z ? "" : on ? t("form.encrypt_note") : t("form.encrypt_off_note");
   $("encrypt-note").classList.toggle("warn-note", supported && !on);
   syncAdvanced();
 }
@@ -2702,6 +2711,7 @@ function openForm(open, index = null) {
   clearTimeout(sourceCheckTimer);
   sourceCheckTimer = null;
   form.reset();
+  encryptWanted = null;
   updateKeepField();
   updateRecycleBox();
   updateEncryptField();

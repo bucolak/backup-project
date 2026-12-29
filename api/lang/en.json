@@ -164,7 +164,7 @@
   "form.mode_tip": "Copy: files are copied to the target and stay in the source.\nMove: files are copied to the target, verified, then deleted from the source. With a local target, the recycle folder can keep the moved files instead of deleting them.",
   "form.compression": "Compression",
   "form.compression_about": "About compression",
-  "form.compression_tip": "None: files are transferred as they are.\nZip: every file that is not a zip is zipped on its own (a.txt → a.txt.zip); .zip files are transferred as they are.\n7z: every file that is not a 7z is compressed on its own (a.txt → a.txt.7z); .7z files are transferred as they are. 7z files are smaller than zip files, but compressing takes longer, especially for photos, videos and other files that are already compressed.",
+  "form.compression_tip": "None: files are transferred as they are.\nZip: every file is zipped on its own (a.txt → a.txt.zip).\n7z: every file is compressed on its own (a.txt → a.txt.7z). 7z files are smaller than zip files, but compressing takes longer. With 7z you can encrypt the backups.\nFiles that are already compressed (photos, videos, archives, Office documents) are not compressed again and are transferred as they are: they would not get smaller, only slower.",
   "form.keep_move": "Move jobs keep every backup: the moved files exist only in the backup, so old backups are never deleted.",
   "form.move_unavailable": "Move is not available: another job on this machine uses this source folder (or a folder inside or around it), and Move deletes the files from the source.",
   "form.keep_count": "Number of backups to keep",
@@ -230,8 +230,7 @@
   "form.encrypt_tip": "Each file is saved as a password-protected 7z file (AES-256). Every backup has its own random password, which only the server can unlock. Someone who gets the target folder or the cloud account cannot read the files. Restoring from the panel works as usual. You can also open a file with 7-Zip: Restore shows the password of each backup.",
   "form.encrypt_on": "On",
   "form.encrypt_off": "Off",
-  "form.encrypt_note": "Files are compressed and encrypted (.7z, AES-256). Files that are already compressed (photos, videos, archives) are only encrypted.",
-  "form.encrypt_note_plain": "Files are encrypted without compression (.7z, AES-256).",
+  "form.encrypt_note": "Files are compressed as 7z and encrypted (AES-256). Files that are already compressed (photos, videos, archives) are only encrypted.",
   "form.encrypt_off_note": "Backups are not encrypted: anyone who can open the target folder or the cloud account can read them.",
   "form.encrypt_unsupported": "The service on this machine is out of date and cannot encrypt. Update the service to turn this on.",
   "form.dated": "Date folders",
@@ -242,7 +241,6 @@
   "form.dated_off": "Off",
   "form.dated_off_note": "Files are kept directly in the target folder; old versions get the backup date in their name (list~2026-12-27_02-00-00.bak).",
   "form.dated_unsupported": "The service on this machine is out of date and cannot back up without date folders. Update the service to turn this off.",
-  "form.error_encrypt_zip": "Encrypted backups are saved as 7z. Choose None or 7z.",
   "form.error_encrypt_unsupported": "The service on this machine is out of date and cannot encrypt. Update the service or turn encryption off.",
   "form.error_dated_invalid": "The date folders setting is not valid.",
   "form.error_flat_old_backups": "This target folder still holds old backups of a job without date folders. Delete those backups in Restore first, or choose another target folder.",
@@ -1038,5 +1036,6 @@
   "form.adv_files": "File handling",
   "form.adv_security": "Security",
   "form.adv_storage": "Storage and retention",
-  "form.compression_hint": "Choose a compression format for the backup files."
+  "form.compression_hint": "Choose a compression format for the backup files.",
+  "form.error_encrypt_7z": "Encryption is only available with 7z. Choose 7z under Compression."
 }

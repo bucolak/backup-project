@@ -1973,10 +1973,11 @@ def check_job_body(db, job, account_id, job_id=None):
         status = db.scalar(select(MachineStatus.status).where(MachineStatus.machine_id == job["machine_id"]))
         if not isinstance(status, dict) or "recycle" not in (status.get("features") or []):
             raise HTTPException(400, "job_recycle_unsupported")
-    # Şifreleme: yedekler şifreli 7z olur (sıkıştırma None ya da 7z; Zip şifrelenemez). Yeni servis yapar.
+    # Şifreleme: sadece 7z'de (şifre 7z'nin içinde durur; zip'in sağlam şifresini Windows açamaz, düz dosyada şifrenin
+    # yeri yok). Yeni servis yapar.
     if job.get("encrypt"):
-        if job.get("compression", "none") == "zip":
-            raise HTTPException(400, "job_encrypt_zip")
+        if job.get("compression", "none") != "7z":
+            raise HTTPException(400, "job_encrypt_needs_7z")
         status = db.scalar(select(MachineStatus.status).where(MachineStatus.machine_id == job["machine_id"]))
         if not isinstance(status, dict) or "encrypt" not in (status.get("features") or []):
             raise HTTPException(400, "job_encrypt_unsupported")

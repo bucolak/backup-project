@@ -191,7 +191,7 @@
   "form.mode_tip": "Kopyala: dosyalar hedefe kopyalanır, kaynakta kalır.\nTaşı: dosyalar hedefe kopyalanıp doğrulandıktan sonra kaynaktan silinir. Yerel hedefte geri dönüşüm klasörü açıksa taşınan dosyalar silinmez, orada tutulur.",
   "form.compression": "Sıkıştırma",
   "form.compression_about": "Sıkıştırma hakkında",
-  "form.compression_tip": "Yok: dosyalar olduğu gibi aktarılır.\nZip: zip olmayan her dosya ayrı ayrı ziplenir (a.txt → a.txt.zip); .zip dosyalar olduğu gibi aktarılır.\n7z: 7z olmayan her dosya ayrı ayrı sıkıştırılır (a.txt → a.txt.7z); .7z dosyalar olduğu gibi aktarılır. 7z dosyaları zip'ten küçüktür ama sıkıştırma daha uzun sürer; özellikle fotoğraf, video gibi zaten sıkıştırılmış dosyalarda.",
+  "form.compression_tip": "Yok: dosyalar olduğu gibi aktarılır.\nZip: her dosya ayrı ayrı ziplenir (a.txt → a.txt.zip).\n7z: her dosya ayrı ayrı sıkıştırılır (a.txt → a.txt.7z). 7z dosyaları zip'ten küçüktür ama sıkıştırma daha uzun sürer. 7z seçilince yedekleri şifreleyebilirsiniz.\nZaten sıkıştırılmış dosyalar (fotoğraf, video, arşiv, Office belgeleri) tekrar sıkıştırılmaz, olduğu gibi aktarılır: küçülmezler, sadece zaman kaybettirirler.",
   "form.keep_move": "Taşı işlerinde bütün yedekler saklanır: taşınan dosyalar sadece yedekte durduğu için eski yedekler hiç silinmez.",
   "form.move_unavailable": "Taşı kullanılamaz: bu makinede başka bir iş bu kaynak klasörünü (ya da içindeki veya dışındaki bir klasörü) kullanıyor; Taşı ise dosyaları kaynaktan siler.",
   "form.keep_count": "Saklanacak yedek sayısı",
@@ -257,8 +257,7 @@
   "form.encrypt_tip": "Her dosya şifreli bir 7z dosyası olarak saklanır (AES-256). Her yedeğin kendi rastgele şifresi vardır ve bu şifreyi sadece sunucu açabilir. Hedef klasörü ya da bulut hesabını ele geçiren biri dosyaları okuyamaz. Panelden geri yükleme her zamanki gibi çalışır. Dosyayı 7-Zip ile de açabilirsiniz: Geri yükle ekranı her yedeğin şifresini gösterir.",
   "form.encrypt_on": "Açık",
   "form.encrypt_off": "Kapalı",
-  "form.encrypt_note": "Dosyalar sıkıştırılır ve şifrelenir (.7z, AES-256). Zaten sıkıştırılmış dosyalar (fotoğraf, video, arşiv) sadece şifrelenir.",
-  "form.encrypt_note_plain": "Dosyalar sıkıştırılmadan şifrelenir (.7z, AES-256).",
+  "form.encrypt_note": "Dosyalar 7z olarak sıkıştırılır ve şifrelenir (AES-256). Zaten sıkıştırılmış dosyalar (fotoğraf, video, arşiv) sadece şifrelenir.",
   "form.encrypt_off_note": "Yedekler şifrelenmez: hedef klasörü ya da bulut hesabını açabilen herkes okuyabilir.",
   "form.encrypt_unsupported": "Bu makinedeki servis eski ve şifreleme yapamıyor. Açmak için servisi güncelleyin.",
   "form.dated": "Tarih klasörleri",
@@ -269,7 +268,6 @@
   "form.dated_off": "Kapalı",
   "form.dated_off_note": "Dosyalar doğrudan hedef klasörde durur; eski sürümlerin adına yedeğin tarihi eklenir (list~2026-12-27_02-00-00.bak).",
   "form.dated_unsupported": "Bu makinedeki servis eski ve tarih klasörü olmadan yedek alamıyor. Kapatmak için servisi güncelleyin.",
-  "form.error_encrypt_zip": "Şifreli yedekler 7z olarak saklanır. None ya da 7z seçin.",
   "form.error_encrypt_unsupported": "Bu makinedeki servis eski ve şifreleme yapamıyor. Servisi güncelleyin ya da şifrelemeyi kapatın.",
   "form.error_dated_invalid": "Tarih klasörleri ayarı geçersiz.",
   "form.error_flat_old_backups": "Bu hedef klasörde hâlâ tarih klasörsüz eski bir işin yedekleri var. Önce Geri yükle'den o yedekleri silin ya da başka bir hedef klasör seçin.",
@@ -1065,5 +1063,6 @@
   "form.adv_files": "Dosya işleme",
   "form.adv_security": "Güvenlik",
   "form.adv_storage": "Saklama",
-  "form.compression_hint": "Yedek dosyaları için bir sıkıştırma biçimi seçin."
+  "form.compression_hint": "Yedek dosyaları için bir sıkıştırma biçimi seçin.",
+  "form.error_encrypt_7z": "Şifreleme sadece 7z'de yapılabilir. Sıkıştırmada 7z'yi seçin."
 }

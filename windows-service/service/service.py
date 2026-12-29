@@ -978,14 +978,18 @@ def calculate_hash(path, info=None):
 
 
 def needs_zip(job, path):
-    """Dosya nasıl sıkıştırılacak: True (zip), "7z" ya da False (olduğu gibi). Dosya zaten o biçimdeyse sıkıştırılmaz.
-    Kayıtlarda da bu değer tutulur (zip için True: eski kayıtlarla aynı)."""
-    compression = job.get("compression", "none")
+    """Dosya nasıl sıkıştırılacak: True (zip), "7z" ya da False (olduğu gibi). Kayıtlarda da bu değer tutulur (zip için
+    True: eski kayıtlarla aynı). Zaten sıkıştırılmış dosyalar (fotoğraf, video, arşiv, Office belgesi: STORED_EXTENSIONS)
+    tekrar sıkıştırılmaz, olduğu gibi aktarılır: küçülmezler, sadece zaman kaybettirirler. Şifreli işte her dosya şifreli
+    7z olur (şifre 7z'nin içinde durur); zaten sıkıştırılmış olanlar 7z'nin içine sıkıştırılmadan konur."""
     if job.get("encrypt"):
-        return "7z"   # şifreli işte her dosya şifreli 7z olur (zaten .7z olan dosya da)
-    if compression == "zip" and not path.lower().endswith(".zip"):
+        return "7z"
+    if path.lower().endswith(STORED_EXTENSIONS):
+        return False
+    compression = job.get("compression", "none")
+    if compression == "zip":
         return True
-    if compression == "7z" and not path.lower().endswith(".7z"):
+    if compression == "7z":
         return "7z"
     return False
 
@@ -1214,7 +1218,7 @@ def sevenzip_content_hash(archive_path, info=None, password=None):
 SEVENZIP_AES_ID = b"\x06\xf1\x07\x01"
 SEVENZIP_AES_CYCLES = 19   # 7-Zip'in varsayılanı (anahtar türetme: 2^19 SHA-256)
 KEY_FILE_PREFIX = ".bykup-key-"   # tarih klasöründeki kilitli şifre dosyası (sunucuya ulaşılamazsa ya da felakette)
-# Zaten sıkıştırılmış dosyalar şifreli 7z'de tekrar sıkıştırılmaz (sadece şifrelenir: çok daha hızlı, boyut aynı)
+# Zaten sıkıştırılmış dosyalar: tekrar sıkıştırılmaz (needs_zip); şifreli 7z'de sadece şifrelenir (çok daha hızlı, boyut aynı)
 STORED_EXTENSIONS = (".7z", ".zip", ".rar", ".gz", ".tgz", ".bz2", ".xz", ".zst", ".jpg", ".jpeg", ".png", ".gif",
                      ".webp", ".heic", ".mp3", ".mp4", ".m4a", ".m4v", ".mov", ".avi", ".mkv", ".webm", ".aac",
                      ".ogg", ".flac", ".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".jar", ".apk", ".cab", ".msi")
@@ -1877,7 +1881,7 @@ def save_file(job, target, path, folder, info, source_info):
                 if job.get("encrypt"):
                     entry = run_key(job, target, folder)
                     crypt = (entry["password"], bytes.fromhex(entry["id"]))
-                    # Şifreli işte: sıkıştırma "None" ise ya da dosya zaten sıkıştırılmışsa sadece şifrelenir
+                    # Şifreli işte zaten sıkıştırılmış dosya sadece şifrelenir (eski "None + şifreli" işte de her şey)
                     compress = (job.get("compression", "none") != "none"
                                 and not path.lower().endswith(STORED_EXTENSIONS))
                     info["compression"] = "7z_encrypt" if compress else "encrypt"   # panel: "Encrypting"
@@ -3227,7 +3231,7 @@ def wipe_data():
 # Remove: kod sunucuda kontrol edilir, doğruysa kaldırmayı servis yapar (SYSTEM: Windows yönetici izni sorulmaz;
 # yetkiyi paneldeki kaldırma kodu veriyor). Kod, servis "kaldırıldım" derken sunucuya gider ve harcanır.
 PIPE_NAME = r"\\.\pipe\superbackup"
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 last_contact = None   # sunucuyla en son ne zaman konuşuldu
 tray_removal_code = None   # tepsiden kaldırmada doğrulanmış kod (servis kapanırken sunucuya gönderilir)
 info_cache = {"at": 0, "data": None}   # sunucudan alınan makine bilgisi; 60 saniye saklanır
