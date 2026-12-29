@@ -256,11 +256,20 @@ function versionNewer(a, b) {
   return false;
 }
 // Makine için hazır yeni sürüm (yoksa null): servisi kendini güncelleyebiliyorsa ("update" özelliği)
-function updateFor(id) {
+function latestFor(id) {
   const s = statuses[id] && statuses[id].status;
-  if (!s || !(s.features || []).includes("update")) return null;
+  if (!s) return null;
   const latest = serviceVersions[/windows/i.test(s.os || "") ? "windows" : "linux"];
   return latest && versionNewer(latest, s.version) ? latest : null;
+}
+function updateFor(id) {
+  const s = statuses[id] && statuses[id].status;
+  return s && (s.features || []).includes("update") ? latestFor(id) : null;
+}
+// Yeni sürüm var ama servis kendini güncelleyemiyor (eski servis): elle kurulum gerekir
+function manualUpdateFor(id) {
+  const s = statuses[id] && statuses[id].status;
+  return s && !(s.features || []).includes("update") ? latestFor(id) : null;
 }
 
 function loadMachines() {
@@ -2746,6 +2755,8 @@ function updateMachineNote() {
   } else if (id && updateFor(id)) {
     note = t("form.machine_update_note", { version: s.version, latest: updateFor(id) });
     button = true;
+  } else if (id && manualUpdateFor(id)) {
+    note = t("form.machine_update_manual", { version: s.version, latest: manualUpdateFor(id) });
   }
   $("machine-note").innerHTML = esc(note) + (button
     ? ` <button class="more update-service" type="button" data-id="${esc(id)}">${esc(t("machines.update_button"))}</button>` : "");
@@ -3666,8 +3677,10 @@ function systemLine(id) {
   // Güncellenemediyse (eski sürüme dönüldü, kurulamadı): "v1.2.0 kurulamadı"; değilse hazır sürüm: "v1.2.0 hazır"
   const failed = statuses[id].update_failed;
   const update = updateFor(id);
+  const manual = manualUpdateFor(id);
   const note = failed && failed !== s.version ? t("machines.update_failed", { version: failed })
-    : update ? t("machines.update_available", { version: update }) : "";
+    : update ? t("machines.update_available", { version: update })
+    : manual ? t("machines.update_manual", { version: manual }) : "";
   return [s.system || s.os, s.version ? "v" + s.version : "", note].filter(Boolean).join(" · ");
 }
 

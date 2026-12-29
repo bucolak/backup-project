@@ -1052,5 +1052,7 @@
   "mail.update_note": "Makine v{version} sürümüne otomatik güncellenirken ulaşılamaz oldu. Kurulumu makinede bir kez (kodsuz) çalıştırmak düzeltir; ayarları ve yedekleri korunur.",
   "form.machine_too_old": "Bu makinedeki servis (v{version}) artık desteklenmiyor: iş eklemeden önce v{minimum} veya üstüne güncelleyin.",
   "form.machine_update_note": "Bu makinedeki servis eski (v{version}), v{latest} hazır. İşi yine de ekleyebilirsin.",
-  "form.error_service_too_old": "Bu makinedeki servis artık desteklenmiyor. Önce güncelleyin."
+  "form.error_service_too_old": "Bu makinedeki servis artık desteklenmiyor. Önce güncelleyin.",
+  "machines.update_manual": "v{version} var: makineye elle kurun (bu servis kendini güncelleyemiyor)",
+  "form.machine_update_manual": "Bu makinedeki servis eski (v{version}), v{latest} var. Bu servis kendini güncelleyemiyor: kurulumu makinede bir kez çalıştırın. İşi yine de ekleyebilirsin."
 }

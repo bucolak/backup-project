@@ -1025,5 +1025,7 @@
   "mail.update_note": "The machine became unreachable during the automatic update to v{version}. Running the installer on the machine once (without a code) brings it back; its settings and backups are kept.",
   "form.machine_too_old": "The service on this machine (v{version}) is no longer supported: update it to v{minimum} or later before adding jobs.",
   "form.machine_update_note": "The service on this machine is old (v{version}); v{latest} is available. You can still add the job.",
-  "form.error_service_too_old": "The service on this machine is no longer supported. Update it first."
+  "form.error_service_too_old": "The service on this machine is no longer supported. Update it first.",
+  "machines.update_manual": "v{version} available: install it on the machine by hand (this service cannot update itself)",
+  "form.machine_update_manual": "The service on this machine is old (v{version}); v{latest} is available. This service cannot update itself: run the installer on the machine once. You can still add the job."
 }
