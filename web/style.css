@@ -469,7 +469,8 @@ button.group-head:hover { background: var(--surface-2); }
 .acts { display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
 .acts .edit { display: inline-flex; align-items: center; gap: 5px; padding: 4px 8px; font-size: 12.5px; white-space: nowrap; }
 .acts .edit .ji { width: 14px; height: 14px; color: currentColor; }
-@container (max-width: 1130px) {
+/* Geniş düzenin sütunları + boşluklar + kenar payı ~1164 px: daha darsa iki satırlı düzene geç (yoksa son sütun taşar) */
+@container (max-width: 1180px) {
   .jrows .job { grid-template-columns: repeat(5, auto) minmax(0, 1fr); }
   .jrows .job .route { grid-column: 1 / -1; }
   .jrows .job .acts { justify-self: end; }
@@ -918,7 +919,11 @@ form.srow { flex-direction: unset; }
 .ok-note[hidden] { display: none; }
 .dialog-code { display: flex; gap: 8px; align-items: center; margin: -6px 0 20px; }
 .dialog-code[hidden] { display: none; }
-.dialog-code code { flex: 1; font-family: var(--font-mono); font-size: 18px; letter-spacing: .06em; padding: 9px 12px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface-2); user-select: all; }
+.dialog-code code { flex: 1; font-family: var(--font-mono); font-size: 18px; letter-spacing: .06em; padding: 9px 12px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface-2); user-select: all;
+  min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }   /* uzun şifre satıra sığsın, Kopyala dışarı taşmasın */
+.dialog-code button { flex: none; }
+/* Uzun kod (yedek şifresi): daha küçük yazı, her yerden kırılır (tireden değil), satırlar eşit dolar */
+.dialog-code.long code { font-size: 15px; letter-spacing: .02em; word-break: break-all; line-height: 1.5; }
 .dialog-acts { display: flex; justify-content: flex-end; gap: 8px; }
 .btn.danger { background: var(--danger); border-color: var(--danger); color: #fff; font-weight: 600; }
 .btn.danger:hover { filter: brightness(1.08); }

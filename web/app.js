@@ -1265,6 +1265,7 @@ function askConfirm({ title, text, ok, cancel = null, code = null, input = null,
   $("dialog-cancel").textContent = cancel || t("common.cancel");
   $("dialog-cancel").hidden = Boolean(code);
   $("dialog-code").hidden = !code;
+  $("dialog-code").classList.toggle("long", (code || "").length > 16);   // yedek şifresi: küçük yazı
   $("dialog-code-value").textContent = code || "";
   $("dialog-copy").textContent = t("common.copy");
   field.hidden = input === null;
