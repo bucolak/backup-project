@@ -3366,7 +3366,8 @@ $("logout-btn").addEventListener("click", () => {
 const SAFETY_MS = 300000;
 const RETRY_MS = 60000;       // bağlantı kurulamadıysa bu kadar sonra yeniden denenir
 let events = null;            // açık EventSource (yoksa null)
-let eventsTried = 0;          // en son ne zaman bağlanmaya çalışıldı
+let eventsTried = 0;
+let sessionProbe = 0;         // hat kopunca oturum en son ne zaman soruldu          // en son ne zaman bağlanmaya çalışıldı
 let lastStatusLoad = 0, lastOverviewLoad = 0;
 let statusBusy = false, statusAgain = false, overviewBusy = false, overviewAgain = false;
 const eventsLive = () => events !== null && events.readyState === EventSource.OPEN;
@@ -3469,7 +3470,14 @@ function openEvents() {
   events.addEventListener("path_check", () => ringBell("path_check"));
   // Tarayıcı kopan bağlantıya kendisi yeniden bağlanır; vazgeçtiyse (CLOSED: giriş yok, adres yok) bırakılır,
   // bir süre sonra yeniden denenir
-  events.addEventListener("error", () => { if (events && events.readyState === EventSource.CLOSED) events = null; });
+  // Sunucu hattı oturum kapandığı için de kesebilir (başka sekmede çıkış, şifre değişti): o zaman hemen bir kez
+  // /me sorulur, 401 gelirse fetch sarmalayıcısı giriş ekranını açar. Ağ kopukluğunda 10 sn'de birden sık sorulmaz.
+  events.addEventListener("error", () => {
+    if (events && events.readyState === EventSource.CLOSED) events = null;
+    if (Date.now() - sessionProbe < 10000) return;
+    sessionProbe = Date.now();
+    fetch(API_URL + "/me").catch(() => {});
+  });
 }
 function closeEvents() {
   if (events) { events.close(); events = null; }
