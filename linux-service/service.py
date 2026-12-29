@@ -2785,7 +2785,7 @@ def handle_path_checks():
 #      durdurur, dosyaları yeniler, yeniden başlatır (kimlik ve ayarlar korunur, kod sorulmaz).
 # Aynı sürüm başarısız olduysa UPDATE_RETRY_SECONDS geçmeden tekrar denenmez (panelden "Şimdi güncelle" hariç).
 UPDATE_DIR = "/var/lib/superbackup-update"   # indirilen paket (kurulum program klasörünü temizler: orada olamaz)
-RELEASE_PUBLIC_KEY = ""   # tools/release_sign.py keygen yazar; boşsa otomatik güncelleme kapalı
+RELEASE_PUBLIC_KEY = "1krwpv/rAXW0Gqwdu8vwG3FRtwDK/bldy047aUCZyeo="   # tools/release_sign.py keygen yazar; boşsa otomatik güncelleme kapalı
 UPDATE_QUIET_MINUTES = 10           # bu kadar dakika içinde planlı yedek varsa güncelleme onu bekler
 UPDATE_QUIET_GIVE_UP = 2 * 3600     # bu kadar beklenip boş an gelmediyse (sık çalışan iş) sadece "süren iş yok" yeter
 UPDATE_RETRY_SECONDS = 6 * 3600
