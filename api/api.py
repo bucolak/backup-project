@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import contextvars
 import hashlib
 import hmac
 import html
@@ -22,16 +23,16 @@ from typing import List, Optional
 
 import requests
 from fastapi import Body, Cookie, Depends, FastAPI, Header, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import Text, cast, delete, event, func, or_, select, update
+from sqlalchemy import Text, case, cast, delete, event, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
 # Veritabanı bağlantısı ve tablolar models.py'de (SQLAlchemy)
-from models import (Account, AuthCode, CatalogRun, ChannelCheck, CloudAccount, EnrollCode, Event, Job, JobArchive, JobChannel, JobHealth, Log,
-                    LoginSession, Machine, NotificationRule, BackupKey, WatchState, ExpectedDeletion, DeletedCopy, MachineStatus, Problem, RemovalCode, RestoreRequest, Run, Session, TrustedDevice)
+from models import (Account, AuditEntry, AuthCode, CatalogRun, ChannelCheck, CloudAccount, EnrollCode, Event, Job, JobArchive, JobChannel, JobHealth, Log,
+                    LoginSession, Operator, OperatorSession, Machine, NotificationRule, BackupKey, WatchState, ExpectedDeletion, DeletedCopy, MachineStatus, Problem, RemovalCode, RestoreRequest, Run, Session, TrustedDevice)
 import cloud   # şirketlerin bulut hesaplarının token'ları (şifreli)
 
 LOG_RETENTION_DAYS = 30   # API'de kaç günlük log tutulacak
@@ -171,6 +172,60 @@ async def panel_no_cache(request: Request, call_next):
 CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
        "font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; "
        "frame-ancestors 'none'")
+
+
+# ---------------- "Kim ne yaptı" (denetim kaydı) ----------------
+# Girişler, ayar değişiklikleri ve riskli işlemler audit_log tablosuna yazılır; yönetim panelinde görünür (şirketler
+# görmez). Dosya adları ve içerikleri yazılmaz: sadece ne olduğu, hangi iş ya da makine, kim ve nereden (IP).
+# İsteğin IP'si her istekte REQUEST_IP'ye konur: audit() endpoint'e parametre eklemeden okur.
+# 1 yıldan eski kayıtlar her gün silinir (cleanup_audit).
+AUDIT_RETENTION = timedelta(days=365)
+REQUEST_IP = contextvars.ContextVar("request_ip", default=None)
+
+
+@app.middleware("http")
+async def remember_request_ip(request: Request, call_next):
+    REQUEST_IP.set(request.client.host if request.client else None)
+    return await call_next(request)
+
+
+def audit(action, account_id=None, risky=False, actor=None, operator=None, db=None, **params):
+    # Kayda bir satır. db verilirse o işlemin içinde yazılır (işlem geri alınırsa kayıt da gider); verilmezse kendi
+    # oturumunda. actor boşsa hesabın o anki kullanıcı adı. Kayıt yazılamazsa istek bozulmaz, API loguna yazılır.
+    def write(session):
+        name = actor
+        if name is None and account_id:
+            account = session.get(Account, account_id)
+            name = account.username if account else None
+        session.add(AuditEntry(time=datetime.now().isoformat(timespec="seconds"), account_id=account_id,
+                               operator=operator, actor=name, action=action,
+                               params={k: v for k, v in params.items() if v is not None} or None,
+                               ip=REQUEST_IP.get(), risky=1 if risky else 0))
+    try:
+        if db is not None:
+            write(db)
+        else:
+            with Session() as session, session.begin():
+                write(session)
+    except Exception:
+        log.exception("Could not write the audit entry %s", action)
+
+
+def audit_job(db, job):
+    # Kayıtta işin adı: "makine: kaynak -> hedef" (iş sonradan değişse de kayıt o anki hâlini gösterir)
+    machine = db.get(Machine, job.machine_id)
+    return "%s: %s -> %s" % (machine.name if machine else "?", job.source, job.target)
+
+
+def account_id_for(username):
+    with Session() as db:
+        return db.scalar(select(Account.id).where(Account.username == username))
+
+
+def cleanup_audit():
+    with Session() as db, db.begin():
+        db.execute(delete(AuditEntry).where(
+            AuditEntry.time < (datetime.now() - AUDIT_RETENTION).isoformat(timespec="seconds")))
 
 
 def compute_panel_version():
@@ -650,8 +705,11 @@ def login(request: Request, response: Response, body: dict = Body()):
             # 5. yanlış deneme: engel hemen başlar (panel geri saymaya bu cevapla başlar)
             LOGIN_BLOCKED[key] = now + LOGIN_BLOCK
             LOGIN_FAILS[key] = []
+            audit("login_blocked", account_id_for(username), risky=True, actor=username[:64],
+                  minutes=int(LOGIN_BLOCK.total_seconds() // 60))
             raise blocked(LOGIN_BLOCKED[key], now)
         LOGIN_FAILS[key] = fails
+        audit("login_failed", account_id_for(username), actor=username[:64])
         raise wrong("wrong_credentials", LOGIN_MAX_FAILS - len(fails), 401)
     LOGIN_FAILS.pop(key, None)   # doğru şifre: o IP'nin o hesap için yanlış deneme sayacı sıfırlanır
     with Session() as db, db.begin():
@@ -660,6 +718,7 @@ def login(request: Request, response: Response, body: dict = Body()):
             kind, step = "verify", "verify"
         elif trusted_device(db, request.cookies.get("device"), account.id):
             start_session(db, response, account.id)
+            audit("login", account.id, db=db, method="trusted_device")
             return {"next": "done"}
         elif account.totp_secret:
             # İki adımlı giriş açık: e-posta gitmez, uygulamanın kodu sorulur (bilet aynı; kodu e-postada değil telefonda)
@@ -702,6 +761,7 @@ def signup(request: Request, response: Response, body: dict = Body()):
             db.add(account)
             db.flush()
             code = issue_code(db, request, response, "verify", account.id)
+            audit("signup", account.id, db=db, company=company)
             send_auth_email(email, "verify", code, default_language())   # kayıt ekranı varsayılan dilde
     except IntegrityError:
         raise HTTPException(409, "username_taken")
@@ -729,6 +789,9 @@ def verify_code(request: Request, response: Response, body: dict = Body(), pendi
         elif body.get("remember"):
             remember_device(db, request, response, account_id)
         start_session(db, response, account_id)
+        audit("email_verified" if purpose == "verify" else "login", account_id, db=db,
+              method=None if purpose == "verify" else ("totp" if purpose == "totp" else "email_code"),
+              remember=True if purpose != "verify" and body.get("remember") else None)
     response.delete_cookie("pending", **COOKIE)
     return {"ok": True, "verified": purpose == "verify"}
 
@@ -830,6 +893,7 @@ def reset_password(response: Response, body: dict = Body(), pending: Optional[st
             setattr(account, name, value)
         db.execute(delete(LoginSession).where(LoginSession.account_id == account_id))
         db.execute(delete(TrustedDevice).where(TrustedDevice.account_id == account_id))
+        audit("password_reset", account_id, risky=True, db=db)
     panel_recheck(account_id)   # açık paneller hemen kapanır
     response.delete_cookie("pending", **COOKIE)
     return {"changed": True}
@@ -842,6 +906,8 @@ def logout(response: Response, session: Optional[str] = Cookie(None)):
             row = db.get(LoginSession, token_hash(session))
             account_id = row.account_id if row is not None else None
             db.execute(delete(LoginSession).where(LoginSession.token_hash == token_hash(session)))
+            if account_id is not None:
+                audit("logout", account_id, db=db)
         panel_recheck(account_id)   # bu oturumun açık SSE bağlantıları hemen kapanır
     response.delete_cookie("session", **COOKIE)
     return {"ok": True}
@@ -853,6 +919,7 @@ def logout_all(response: Response, account_id: int = Depends(require_login)):
     with Session() as db, db.begin():
         db.execute(delete(LoginSession).where(LoginSession.account_id == account_id))
         db.execute(delete(TrustedDevice).where(TrustedDevice.account_id == account_id))
+        audit("logout_all", account_id, risky=True, db=db)
     panel_recheck(account_id)
     response.delete_cookie("session", **COOKIE)
     response.delete_cookie("device", **COOKIE)
@@ -988,6 +1055,7 @@ def enroll_machine(request: Request, body: dict = Body()):
         db.add(Machine(id=machine_id, secret_hash=hashlib.sha256(secret.encode("utf-8")).hexdigest(), name=name,
                        created_at=datetime.now().isoformat(timespec="seconds"), account_id=account_id))
         db.delete(enroll)
+        audit("machine_added", account_id, actor="", db=db, machine=name)
         add_event_log(db, machine_id, account_id, "log.machine_added", {"name": name})
         add_event(db, account_id, machine_id, "machine_added")
     return {"id": machine_id, "secret": secret, "name": name}
@@ -1009,6 +1077,7 @@ def create_enroll_code(body: dict = Body(), account_id: int = Depends(require_co
         enroll = EnrollCode(code=code, account_id=account_id, name=name, created_at=now_utc().isoformat(timespec="seconds"),
                             expires_at=(now_utc() + ENROLL_LIFETIME).isoformat(timespec="seconds"))
         db.add(enroll)
+        audit("enroll_code_created", account_id, db=db, machine=name)
     return enroll_dict(enroll)
 
 
@@ -1345,8 +1414,9 @@ def rename_machine(machine_id: str, body: dict = Body(), account_id: int = Depen
     name = machine_name_or_400(body)
     try:
         with Session() as db, db.begin():
-            own_machine(db, machine_id, account_id)
+            old = own_machine(db, machine_id, account_id)
             db.execute(update(Machine).where(Machine.id == machine_id).values(name=name))
+            audit("machine_renamed", account_id, db=db, machine=old, name=name)
     except IntegrityError:
         raise HTTPException(409, "duplicate_machine_name")
     return {"id": machine_id, "name": name}
@@ -1383,6 +1453,7 @@ def create_removal_code(machine_id: str, account_id: int = Depends(require_confi
         removal = RemovalCode(code=code, machine_id=machine_id, created_at=now_utc().isoformat(timespec="seconds"),
                               expires_at=(now_utc() + REMOVAL_CODE_LIFETIME).isoformat(timespec="seconds"))
         db.add(removal)
+        audit("removal_code_created", account_id, risky=True, db=db, machine=db.get(Machine, machine_id).name)
     return {"code": format_code(removal.code), "expires_at": removal.expires_at}
 
 
@@ -1441,6 +1512,7 @@ def remove_machine(machine_id: str, account_id: int = Depends(require_confirmed)
         machine = db.get(Machine, machine_id)
         if machine.removal_requested_at is None:
             machine.removal_requested_at = datetime.now().isoformat(timespec="seconds")
+            audit("machine_removed", account_id, risky=True, db=db, machine=name)
             add_event_log(db, machine_id, account_id, "log.removal_requested", {"name": name})
             add_event(db, account_id, machine_id, "removal_requested")
             # Kaldırılan makinenin açık sorunları kapanır (artık yedek almayacak); "kaldırılamadı" sorunu ayrı açılır
@@ -1457,6 +1529,7 @@ def forget_machine(machine_id: str, account_id: int = Depends(require_login)):
         machine = db.get(Machine, machine_id)
         if machine.removal_warned_at is None:
             raise HTTPException(409, "removal_not_stuck")
+        audit("machine_forgotten", account_id, risky=True, db=db, machine=machine.name)
         finish_removal(db, machine, "forgotten")
     return {"removed": True}
 
@@ -1480,6 +1553,7 @@ def delete_removed_machine(machine_id: str, account_id: int = Depends(require_lo
         machine = db.scalar(select(Machine).where(Machine.id == machine_id, Machine.removed_account_id == account_id))
         if machine is None:
             raise HTTPException(404, "machine_not_found")
+        audit("machine_purged", account_id, risky=True, db=db, machine=machine.name)
         purge_machine(db, machine)
     return {"deleted": True}
 
@@ -1489,6 +1563,7 @@ def delete_all_removed_machines(account_id: int = Depends(require_login)):
     # Panel ("Delete all", onaydan sonra): listedeki bütün makineler tamamen silinir
     with Session() as db, db.begin():
         for machine in db.scalars(select(Machine).where(Machine.removed_account_id == account_id)).all():
+            audit("machine_purged", account_id, risky=True, db=db, machine=machine.name)
             purge_machine(db, machine)
     return {"deleted": True}
 
@@ -1768,6 +1843,8 @@ def show_backup_password(body: dict = Body(), account_id: int = Depends(require_
         if not rows:
             raise HTTPException(404, "backup_key_not_found")
         add_event(db, account_id, owner.machine_id, "backup_password", params={"folder": str(body.get("folder"))})
+        audit("backup_password_shown", account_id, risky=True, db=db, job=audit_job(db, owner),
+              folder=str(body.get("folder"))[:40])
         db.commit()
     return {"passwords": [open_sealed(row.sealed) for row in rows]}
 
@@ -2068,6 +2145,8 @@ def add_job(body: dict = Body(), account_id: int = Depends(require_confirmed)):
         db.add(job)
         db.flush()   # işin numarası (id) veritabanından gelsin
         write_job_channels(db, job.id, body)
+        audit("job_created", account_id, db=db, job=audit_job(db, job), mode=job.mode or "copy",
+              encrypt=True if job.encrypt else None)
     ring(job.machine_id, "jobs")
     return {"id": job.id}
 
@@ -2086,8 +2165,11 @@ def update_job(job_id: int, body: dict = Body(), account_id: int = Depends(requi
             check_confirmed(session)
         check_job_body(db, body, account_id, job_id)
         old_machine, old_source, old_target = job.machine_id, job.source, (job.target_type, job.target)
-        old_dated = job.dated != 0
+        old_dated, old_text, old_encrypt = job.dated != 0, audit_job(db, job), bool(job.encrypt)
         fill_job(job, body)
+        new_text = audit_job(db, job)
+        audit("job_updated", account_id, db=db, job=new_text, was=old_text if old_text != new_text else None,
+              risky=old_encrypt and not job.encrypt, encrypt_off=True if old_encrypt and not job.encrypt else None)
         if job.machine_id != old_machine:
             # İş başka makineye taşındı: eski makinedeki sorunları, sağlık kaydı ve geçmişi silinir
             db.execute(delete(Problem).where(Problem.job_id == job_id))
@@ -2117,6 +2199,8 @@ def delete_job(job_id: int, backups: str = "keep", account_id: int = Depends(req
         check_confirmed(session)
     with Session() as db, db.begin():
         job = own_job(db, job_id, account_id)
+        audit("job_deleted", account_id, risky=backups == "delete", db=db, job=audit_job(db, job),
+              backups_deleted=True if backups == "delete" else None)
         archive = archive_catalog(db, account_id, job_id, job.machine_id, job.source, job.target_type, job.target,
                                   "deleted")
         if archive is not None and backups == "delete":
@@ -2947,6 +3031,7 @@ def delete_archive(archive_id: int, account_id: int = Depends(require_confirmed)
     # Panel (Geri yükle): eski yedekleri hedeften sil. Servis siler (makine kapalıysa açılınca), sonra arşiv kalkar.
     with Session() as db, db.begin():
         archive = own_archive(db, archive_id, account_id)
+        audit("old_backups_deleted", account_id, risky=True, db=db, job=audit_job(db, archive))
         request_id = request_archive_delete(db, archive)
         machine_id = archive.machine_id
     ring(machine_id, "restore")
@@ -2964,6 +3049,7 @@ def restore_file(job: dict = Body(), account_id: int = Depends(require_login)):
     # Body: {"job_id", "path"} ya da {"archive_id", "path"} (eski yedek) -> tek bir dosyayı getirme isteği
     if not restore_path_ok(job.get("path")):
         raise HTTPException(400, "restore_path_invalid")
+    audit("restore_requested", account_id, files=1)
     if job.get("archive_id") is not None:
         with Session() as db, db.begin():
             archive = own_archive(db, job.get("archive_id"), account_id)
@@ -3040,6 +3126,7 @@ def restore_direct(body: dict = Body(), account_id: int = Depends(require_login)
     items = body.get("items")
     if not isinstance(items, list) or not items or len(items) > DIRECT_MAX or not all(isinstance(i, dict) for i in items):
         raise HTTPException(400, "restore_items_invalid")
+    audit("restore_downloaded", account_id, files=len(items))
     with Session() as db:
         files = [direct_item(db, item, account_id) for item in items]
         accounts = {kind: db.scalar(select(CloudAccount).where(CloudAccount.account_id == account_id, CloudAccount.kind == kind))
@@ -3408,6 +3495,7 @@ def restore_bundle(body: dict = Body(), account_id: int = Depends(require_login)
     items = body.get("items")
     if not isinstance(items, list) or not items or len(items) > DIRECT_MAX or not all(isinstance(i, dict) for i in items):
         raise HTTPException(400, "restore_items_invalid")
+    audit("restore_downloaded", account_id, files=len(items))
     with Session() as db:
         lang = account_language(db, account_id)   # hata yazıları (restore-errors.txt) hesabın dilinde
     files, failed = [], []
@@ -3892,6 +3980,8 @@ def machine_update_now(machine_id: str, account_id: int = Depends(require_login)
     if machine_id not in ws_connections:
         raise HTTPException(409, "machine_not_connected")
     ring(machine_id, "update_now")
+    with Session() as db:
+        audit("update_now", account_id, machine=db.get(Machine, machine_id).name)
     version = (current_status_version(machine_id) or {}).get("latest")
     if version:
         recent_updates[machine_id] = (version, time.time())   # panelde "güncelleniyor"
@@ -4651,6 +4741,11 @@ def offline_loop():
             cleanup_restore_files()
         except Exception:
             log.exception("Could not delete old restore files")
+        try:
+            cleanup_audit()
+            cleanup_operator_sessions()
+        except Exception:
+            log.exception("Could not delete old audit entries")
 
 
 # ---------------- Genel bakış ----------------
@@ -4858,6 +4953,7 @@ def totp_enable(request: Request, body: dict = Body(), account_id: int = Depends
         db.execute(delete(TrustedDevice).where(TrustedDevice.account_id == account_id))
         db.execute(delete(LoginSession).where(LoginSession.account_id == account_id,
                                               LoginSession.token_hash != token_hash(session)))
+        audit("totp_enabled", account_id, db=db)
     panel_recheck(account_id)   # diğer oturumların panelleri hemen kapanır
     return {"enabled": True, "recovery_codes": codes}
 
@@ -4874,6 +4970,7 @@ def totp_disable(body: dict = Body(), account_id: int = Depends(require_confirme
         account.totp_secret = account.totp_pending = account.totp_enabled_at = account.recovery_codes = None
         account.totp_last_step = None
         db.execute(delete(TrustedDevice).where(TrustedDevice.account_id == account_id))
+        audit("totp_disabled", account_id, risky=True, db=db)
     return {"enabled": False}
 
 
@@ -4886,6 +4983,7 @@ def totp_new_recovery_codes(body: dict = Body(), account_id: int = Depends(requi
             raise HTTPException(400, "totp_not_enabled")
         if not check_second_factor(account, body.get("code")):
             raise HTTPException(400, "totp_wrong")
+        audit("recovery_codes_new", account_id, db=db)
         return {"recovery_codes": new_recovery_codes(account)}
 
 
@@ -4927,6 +5025,7 @@ def change_password(body: dict = Body(), session: Optional[str] = Cookie(None)):
         # Bu hesabın diğer oturumları kapanır (bu oturum açık kalır)
         db.execute(delete(LoginSession).where(LoginSession.account_id == account_id,
                                               LoginSession.token_hash != token_hash(session)))
+        audit("password_changed", account_id, risky=True, db=db)
     panel_recheck(account_id)   # diğer oturumların panelleri hemen kapanır
     return {"changed": True}
 
@@ -5045,6 +5144,7 @@ def add_notification_channel(body: dict = Body(), account_id: int = Depends(requ
                                                            "type": body.get("type"), "address": body.get("address"),
                                                            "name": body.get("name") or ""})
     channel = {"id": result["id"], "type": body.get("type"), "address": body.get("address"), "name": body.get("name") or ""}
+    audit("channel_added", account_id, type=str(body.get("type"))[:20], name=str(body.get("name") or "")[:60] or None)
     try:
         send_channel_code(account_id, channel)
         result["code_sent"] = True
@@ -5114,6 +5214,7 @@ def verify_channel(channel_id: str, body: dict = Body(), account_id: int = Depen
 def delete_notification_channel(channel_id: str, account_id: int = Depends(require_login)):
     # Panel: kanalı sil; bu hesabın işlerinden ve kurallarından da çıkarılır, onay kaydı silinir
     result = notification_proxy("DELETE", "/channels/" + channel_id, params={"owner": notification_owner(account_id)})
+    audit("channel_deleted", account_id)
     with Session() as db, db.begin():
         db.execute(delete(JobChannel).where(
             JobChannel.channel_id == channel_id,
@@ -5198,3 +5299,347 @@ async def notification_callback(request: Request, x_signature: Optional[str] = H
             machine = db.get(Machine, machine_id)
         notification_failed_log(machine_id, machine.account_id if machine else None, kind, result.get("error") or "unknown")
     return {"received": True}
+
+# ---------------- Yönetim paneli (sistemin sahibi için; sadece izleme) ----------------
+# Adres: /admin/ (sayfa) ve /admin/api/... (veriler). İnternete kapalı: sadece sunucunun içinden açılır.
+# Kullanım (kendi bilgisayarında): ssh -N -L 8480:127.0.0.1:8001 kullanıcı@sunucu, sonra http://localhost:8480/admin/
+# - nginx /admin'i dışarıya 404 döndürür; API de ayrıca bakar (admin_gate): istek nginx'ten geldiyse IP'si gerçek IP
+#   ve X-Forwarded-For başlığı vardır, SSH tünelinden gelen istekte IP 127.0.0.1 ve başlık yoktur.
+# - Hesaplar şirket hesaplarından ayrı (operators), sadece create_admin.py ile açılır; her girişte şifre + doğrulama
+#   uygulamasının kodu. Oturum 30 dakika kullanılmazsa, her durumda 12 saat sonra kapanır.
+# - Hiçbir şey değiştirmez; dosya adları, yedek şifreleri, bulut token'ları gösterilmez. Girişler "kim ne yaptı"ya yazılır.
+import shutil
+import subprocess
+
+from models import DATABASE_URL, DB_PATH
+
+ADMIN_WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "admin_web")
+ADMIN_COOKIE = "bykup_admin"
+ADMIN_IDLE = timedelta(minutes=30)
+ADMIN_MAX_AGE = timedelta(hours=12)
+ADMIN_FAILS = {}     # (IP, kullanıcı adı) -> yanlış denemelerin zamanları
+ADMIN_BLOCKED = {}   # (IP, kullanıcı adı) -> engelin biteceği zaman
+ADMIN_BLOCK = timedelta(minutes=15)
+API_STARTED = time.time()
+
+
+def admin_gate(request: Request):
+    # Sadece SSH tünelinden (sunucunun içinden, nginx'ten geçmeden) gelen istekler. Değilse adres yokmuş gibi 404.
+    if (request.client is None or request.client.host != "127.0.0.1"
+            or "x-forwarded-for" in request.headers or "x-real-ip" in request.headers):
+        raise HTTPException(404, "not_found")
+
+
+def require_operator(request: Request, bykup_admin: Optional[str] = Cookie(None)):
+    admin_gate(request)
+    if not bykup_admin:
+        raise HTTPException(401, "login_required")
+    now = now_utc()
+    with Session() as db, db.begin():
+        row = db.get(OperatorSession, token_hash(bykup_admin))
+        if (row is None or datetime.fromisoformat(row.last_seen) < now - ADMIN_IDLE
+                or datetime.fromisoformat(row.created_at) < now - ADMIN_MAX_AGE):
+            raise HTTPException(401, "login_required")
+        row.last_seen = utc_text(now)
+        operator = db.get(Operator, row.operator_id)
+        return operator.username
+
+
+def cleanup_operator_sessions():
+    with Session() as db, db.begin():
+        db.execute(delete(OperatorSession).where(OperatorSession.last_seen < utc_text(now_utc() - ADMIN_IDLE)))
+
+
+@app.get("/admin", include_in_schema=False)
+def admin_redirect(request: Request):
+    admin_gate(request)
+    return RedirectResponse("/admin/")
+
+
+@app.get("/admin/", include_in_schema=False)
+def admin_page(request: Request):
+    admin_gate(request)
+    return FileResponse(os.path.join(ADMIN_WEB_DIR, "index.html"), headers={"Cache-Control": "no-store"})
+
+
+@app.get("/admin/{name}", include_in_schema=False)
+def admin_file(name: str, request: Request):
+    admin_gate(request)
+    if name not in ("admin.js", "admin.css"):
+        raise HTTPException(404, "not_found")
+    return FileResponse(os.path.join(ADMIN_WEB_DIR, name), headers={"Cache-Control": "no-store"})
+
+
+@app.post("/admin/api/login")
+def admin_login(request: Request, response: Response, body: dict = Body()):
+    # Body {"username", "password", "code"}: üçü de doğru olmalı. Aynı IP'den aynı ada 15 dakikada 5 yanlış -> 15 dakika.
+    admin_gate(request)
+    username = str(body.get("username") or "")[:64]
+    key = (request.client.host, username)
+    now = datetime.now()
+    if ADMIN_BLOCKED.get(key, now) > now:
+        raise blocked(ADMIN_BLOCKED[key], now)
+    password = str(body.get("password") or "")
+    with Session() as db, db.begin():
+        operator = db.scalar(select(Operator).where(Operator.username == username))
+        ok = False
+        if operator is None:
+            hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes(16), PASSWORD_ITERATIONS)
+        elif hmac.compare_digest(password_hash(password, operator.salt, operator.iterations), operator.hash):
+            step = totp_match(cloud.unseal(operator.totp_secret)["secret"], body.get("code"), operator.totp_last_step)
+            if step is not None:
+                operator.totp_last_step, operator.last_login_at, ok = step, datetime.now().isoformat(timespec="seconds"), True
+        if ok:
+            token = secrets.token_urlsafe(32)
+            db.add(OperatorSession(token_hash=token_hash(token), operator_id=operator.id,
+                                   created_at=utc_text(now_utc()), last_seen=utc_text(now_utc())))
+            audit("admin_login", operator=username, actor=username, db=db)
+    if not ok:
+        fails = [t for t in ADMIN_FAILS.get(key, []) if now - t < ADMIN_BLOCK] + [now]
+        audit("admin_login_failed", risky=True, operator=username, actor=username)
+        if len(fails) >= LOGIN_MAX_FAILS:
+            ADMIN_BLOCKED[key], ADMIN_FAILS[key] = now + ADMIN_BLOCK, []
+            raise blocked(ADMIN_BLOCKED[key], now)
+        ADMIN_FAILS[key] = fails
+        raise wrong("wrong_credentials", LOGIN_MAX_FAILS - len(fails), 401)
+    ADMIN_FAILS.pop(key, None)
+    response.set_cookie(ADMIN_COOKIE, token, httponly=True, samesite="strict", path="/admin")
+    return {"ok": True}
+
+
+@app.post("/admin/api/logout")
+def admin_logout(request: Request, response: Response, bykup_admin: Optional[str] = Cookie(None)):
+    admin_gate(request)
+    if bykup_admin:
+        with Session() as db, db.begin():
+            row = db.get(OperatorSession, token_hash(bykup_admin))
+            if row is not None:
+                operator = db.get(Operator, row.operator_id)
+                db.delete(row)
+                audit("admin_logout", operator=operator.username, actor=operator.username, db=db)
+    response.delete_cookie(ADMIN_COOKIE, path="/admin")
+    return {"ok": True}
+
+
+@app.get("/admin/api/me")
+def admin_me(operator: str = Depends(require_operator)):
+    return {"username": operator}
+
+
+def admin_machine_rows(db, account_id=None):
+    # Makinelerin listesi (hesaptaki, kaldırılmamış): ad, şirket, sistem, servis sürümü, bağlı mı, son görülme,
+    # iş sayısı, son çalışma ve sonucu
+    query = select(Machine, Account).join(Account, Account.id == Machine.account_id)
+    if account_id is not None:
+        query = query.where(Machine.account_id == account_id)
+    rows = db.execute(query.order_by(Account.company, Machine.name)).all()
+    ids = [machine.id for machine, _ in rows]
+    jobs = dict(db.execute(select(Job.machine_id, func.count(Job.id)).where(Job.machine_id.in_(ids))
+                           .group_by(Job.machine_id)).all())
+    last_runs = {}
+    for machine_id, finished, failed in db.execute(
+            select(Run.machine_id, Run.finished, Run.failed).where(Run.machine_id.in_(ids)).order_by(Run.finished)):
+        last_runs[machine_id] = (finished, failed)
+    problems = dict(db.execute(select(Problem.machine_id, func.count()).where(Problem.machine_id.in_(ids))
+                               .group_by(Problem.machine_id)).all())
+    stored = {row.machine_id: row for row in db.scalars(select(MachineStatus).where(MachineStatus.machine_id.in_(ids)))}
+    with live_lock:
+        fresh = {machine_id: live_status.get(machine_id) for machine_id in ids}
+    result = []
+    for machine, account in rows:
+        entry = fresh.get(machine.id)
+        status = entry["status"] if entry else (stored[machine.id].status if machine.id in stored else None)
+        seen = entry["updated_at"] if entry else (stored[machine.id].updated_at if machine.id in stored else None)
+        status = status if isinstance(status, dict) else {}
+        run = last_runs.get(machine.id)
+        versions = current_status_version(machine.id) or {}
+        result.append({
+            "id": machine.id, "name": machine.name, "account_id": account.id,
+            "company": account.company or account.username, "system": status.get("system") or status.get("os"),
+            "os": "windows" if "windows" in str(status.get("os", "")).lower() else ("linux" if status else None),
+            "version": status.get("version"), "latest": versions.get("latest"),
+            "manual": bool(status.get("version")) and "update" not in (status.get("features") or []),
+            "online": is_online(machine.id), "seen": seen, "shutdown_at": machine.shutdown_at,
+            "removing": bool(machine.removal_requested_at), "jobs": jobs.get(machine.id, 0),
+            "problems": problems.get(machine.id, 0),
+            "last_run": run[0] if run else None, "last_failed": bool(run and run[1]),
+            **update_progress(machine.id)})
+    return result
+
+
+def admin_company_rows(db):
+    accounts = db.scalars(select(Account).where(Account.email_verified_at.is_not(None))
+                          .order_by(Account.created_at)).all()
+    machines = {}
+    for row in admin_machine_rows(db):
+        machines.setdefault(row["account_id"], []).append(row)
+    jobs = dict(db.execute(select(Machine.account_id, func.count(Job.id)).join(Job, Job.machine_id == Machine.id)
+                           .group_by(Machine.account_id)).all())
+    last_seen = dict(db.execute(select(LoginSession.account_id, func.max(LoginSession.last_seen))
+                                .group_by(LoginSession.account_id)).all())
+    last_login = dict(db.execute(select(AuditEntry.account_id, func.max(AuditEntry.time))
+                                 .where(AuditEntry.action == "login").group_by(AuditEntry.account_id)).all())
+    result = []
+    for account in accounts:
+        own = machines.get(account.id, [])
+        result.append({
+            "id": account.id, "company": account.company or account.username, "username": account.username,
+            "email": account.email, "created_at": account.created_at, "totp": bool(account.totp_secret),
+            "last_login": last_login.get(account.id),
+            "last_active": local_from_utc(last_seen.get(account.id)),
+            "machines": len(own), "online": sum(1 for m in own if m["online"]), "jobs": jobs.get(account.id, 0),
+            "problems": sum(m["problems"] for m in own)})
+    return result
+
+
+def local_from_utc(text_value):
+    # Oturum zamanları UTC; panelde yerel saat
+    if not text_value:
+        return None
+    try:
+        return datetime.fromisoformat(text_value).astimezone().replace(tzinfo=None).isoformat(timespec="seconds")
+    except ValueError:
+        return None
+
+
+def db_backup_state():
+    # Gece veritabanı yedeği (db-backup.service): en son ne zaman bitti, başarılı mı. systemd okunamazsa None.
+    try:
+        output = subprocess.run(["systemctl", "show", "db-backup.service", "-p", "ExecMainExitTimestamp",
+                                 "-p", "ExecMainStatus"], capture_output=True, text=True, timeout=3).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    values = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+    if not values.get("ExecMainExitTimestamp"):
+        return None
+    return {"finished": values["ExecMainExitTimestamp"], "ok": values.get("ExecMainStatus") == "0"}
+
+
+@app.get("/admin/api/overview")
+def admin_overview(operator: str = Depends(require_operator)):
+    with Session() as db:
+        companies = admin_company_rows(db)
+        machines = admin_machine_rows(db)
+        since = (datetime.now() - timedelta(hours=24)).isoformat(timespec="seconds")
+        runs = db.execute(select(func.count(Run.id), func.sum(case((Run.failed > 0, 1), else_=0)))
+                          .where(Run.finished >= since)).one()
+        month = datetime.now().replace(day=1).isoformat(timespec="seconds")
+    offline_long = [m for m in machines if not m["online"] and not m["shutdown_at"] and m["seen"]
+                    and m["seen"] < (datetime.now() - timedelta(days=2)).isoformat(timespec="seconds")]
+    failed = [m for m in machines if m["last_failed"]]
+    no_totp = [c for c in companies if not c["totp"]]
+    manual = [m for m in machines if m["manual"] and m["latest"]]
+    try:
+        usage = shutil.disk_usage(ROOT_DIR)
+        disk = {"used": usage.used, "total": usage.total}
+    except OSError:
+        disk = None
+    db_size = os.path.getsize(DB_PATH) if DATABASE_URL.startswith("sqlite") and os.path.exists(DB_PATH) else None
+    return {
+        "companies": len(companies), "companies_month": sum(1 for c in companies if (c["created_at"] or "") >= month),
+        "machines": len(machines), "online": sum(1 for m in machines if m["online"]),
+        "runs_24h": runs[0] or 0, "failed_24h": runs[1] or 0,
+        "problems": sum(c["problems"] for c in companies),
+        "problem_companies": sum(1 for c in companies if c["problems"]),
+        "alerts": {
+            "failed": [{"machine": m["name"], "company": m["company"]} for m in failed][:20],
+            "offline": [{"machine": m["name"], "company": m["company"], "seen": m["seen"]} for m in offline_long][:20],
+            "no_totp": [c["company"] for c in no_totp][:20],
+            "manual": [{"machine": m["name"], "company": m["company"], "version": m["version"]} for m in manual][:20]},
+        "server": {"uptime": int(time.time() - API_STARTED), "websockets": len(ws_connections),
+                   "panels": sum(len(v) for v in panel_listeners.values()), "disk": disk, "db_size": db_size,
+                   "db_backup": db_backup_state()}}
+
+
+@app.get("/admin/api/companies")
+def admin_companies(operator: str = Depends(require_operator)):
+    with Session() as db:
+        return admin_company_rows(db)
+
+
+@app.get("/admin/api/companies/{account_id}")
+def admin_company(account_id: int, operator: str = Depends(require_operator)):
+    # Bir şirketin makineleri ve işleri (dosya adları yok: işin kaynağı ve hedef klasörü görünür)
+    with Session() as db:
+        company = next((c for c in admin_company_rows(db) if c["id"] == account_id), None)
+        if company is None:
+            raise HTTPException(404, "not_found")
+        machines = admin_machine_rows(db, account_id)
+        names = {m["id"]: m["name"] for m in machines}
+        health = {row.job_id: row for row in db.scalars(select(JobHealth).where(JobHealth.machine_id.in_(names)))}
+        jobs = [{"id": job.id, "machine": names.get(job.machine_id), "source": job.source, "target_type": job.target_type,
+                 "target": job.target, "mode": job.mode or "copy", "compression": job.compression,
+                 "encrypt": bool(job.encrypt), "schedule": job.schedule,
+                 "last_success": health[job.id].last_success if job.id in health else None,
+                 "last_finished": health[job.id].last_finished if job.id in health else None}
+                for job in db.scalars(select(Job).where(Job.machine_id.in_(names)).order_by(Job.id))]
+    return {**company, "machine_list": machines, "job_list": jobs}
+
+
+@app.get("/admin/api/machines")
+def admin_machines(operator: str = Depends(require_operator)):
+    with Session() as db:
+        return admin_machine_rows(db)
+
+
+@app.get("/admin/api/updates")
+def admin_updates(operator: str = Depends(require_operator)):
+    # Sunucudaki sürümler (durdurulduysa halted), makinelerin sürüm dağılımı, süren dağıtım
+    with Session() as db:
+        machines = admin_machine_rows(db)
+    result = {}
+    for os_name, info in all_releases().items():
+        own = [m for m in machines if m["os"] == os_name]
+        version = info["version"] if info else None
+        rollout = rollouts.get((os_name, version), {})
+        result[os_name] = {
+            "version": version, "halted": bool(info) and halted(os_name, info),
+            "machines": len(own),
+            "current": sum(1 for m in own if version and m["version"] == version),
+            "updating": sum(1 for m in own if m.get("updating")),
+            "manual": sum(1 for m in own if m["manual"] and version and version_older(m["version"], version)),
+            "waiting": sum(1 for m in own if not m["manual"] and version and version_older(m["version"], version)
+                           and not m.get("updating")),
+            "tried": len(rollout.get("tried", ())), "failed": len(rollout.get("failed", {}))}
+    versions = {}
+    for m in machines:
+        if m["version"]:
+            row = versions.setdefault((m["os"], m["version"]), {"os": m["os"], "version": m["version"], "count": 0,
+                                                              "manual": m["manual"]})
+            row["count"] += 1
+    return {"releases": result, "slots": UPDATE_SLOTS, "minimum": MIN_SERVICE_VERSION or None,
+            "versions": sorted(versions.values(), key=lambda r: (r["os"] or "", version_tuple(r["version"]) or ()),
+                               reverse=True)}
+
+
+AUDIT_GROUPS = {
+    "login": ("login", "login_failed", "login_blocked", "logout", "logout_all", "signup", "email_verified",
+              "admin_login", "admin_login_failed", "admin_logout"),
+    "change": ("job_created", "job_updated", "enroll_code_created", "machine_added", "machine_renamed",
+               "channel_added", "channel_deleted", "update_now", "totp_enabled", "recovery_codes_new",
+               "restore_requested", "restore_downloaded"),
+}
+
+
+@app.get("/admin/api/audit")
+def admin_audit(account_id: Optional[str] = None, kind: Optional[str] = None, days: int = 7,
+                before_id: Optional[int] = None, operator: str = Depends(require_operator)):
+    # Kayıtlar, yeniden eskiye, 200'er. account_id: şirket ("admin": yönetim paneli), kind: login / change / risky
+    since = (datetime.now() - timedelta(days=max(1, min(days, 366)))).isoformat(timespec="seconds")
+    query = select(AuditEntry).where(AuditEntry.time >= since)
+    if account_id == "admin":
+        query = query.where(AuditEntry.operator.is_not(None))
+    elif account_id:
+        query = query.where(AuditEntry.account_id == int(account_id))
+    if kind == "risky":
+        query = query.where(AuditEntry.risky == 1)
+    elif kind in AUDIT_GROUPS:
+        query = query.where(AuditEntry.action.in_(AUDIT_GROUPS[kind]))
+    if before_id:
+        query = query.where(AuditEntry.id < before_id)
+    with Session() as db:
+        rows = db.scalars(query.order_by(AuditEntry.id.desc()).limit(200)).all()
+        names = dict(db.execute(select(Account.id, func.coalesce(Account.company, Account.username))).all())
+    return [{"id": r.id, "time": r.time, "company": names.get(r.account_id) if r.account_id else None,
+             "actor": r.actor, "operator": r.operator, "action": r.action, "params": r.params or {},
+             "ip": r.ip, "risky": bool(r.risky)} for r in rows]

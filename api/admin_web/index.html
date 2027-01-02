@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>BYKUP Yönetim</title>
+<link rel="stylesheet" href="/admin/admin.css">
+<script src="/admin/admin.js" defer></script>
+</head>
+<body>
+<div class="login" id="login" hidden>
+  <form id="login-form">
+    <div class="brand"><span class="logo" aria-hidden="true">B<i>.</i></span><span><b>BYKUP</b><small>Yönetim paneli</small></span></div>
+    <h1>Yönetici girişi</h1>
+    <label class="field">Kullanıcı adı <input name="username" autocomplete="username" required></label>
+    <label class="field">Şifre <input name="password" type="password" autocomplete="current-password" required></label>
+    <label class="field">Doğrulama uygulamasındaki kod <input name="code" inputmode="numeric" autocomplete="one-time-code" placeholder="6 haneli kod" required></label>
+    <p class="error" id="login-error" role="alert" hidden></p>
+    <button class="primary" type="submit">Giriş yap</button>
+  </form>
+  <p class="note">Bu sayfa sadece sunucuya SSH tüneliyle bağlıyken açılır. Şirket hesapları burada giriş yapamaz; yönetici hesabı sunucuda create_admin.py ile açılır.</p>
+</div>
+
+<div class="app" id="app" hidden>
+  <nav aria-label="Yönetim menüsü">
+    <div class="brand"><span class="logo" aria-hidden="true">B<i>.</i></span><span><b>BYKUP</b><small>Yönetim</small></span></div>
+    <a href="#overview" data-view="overview">Genel bakış</a>
+    <a href="#companies" data-view="companies">Şirketler</a>
+    <a href="#machines" data-view="machines">Makineler</a>
+    <a href="#updates" data-view="updates">Güncellemeler</a>
+    <a href="#audit" data-view="audit">Kim ne yaptı</a>
+    <div class="foot">Bu panel internete kapalı: sadece sunucuya SSH tüneliyle bağlanınca açılır. Burada hiçbir şey değiştirilemez, sadece izlenir.
+      <br><button type="button" id="logout">Çıkış yap (<span id="me"></span>)</button>
+    </div>
+  </nav>
+  <main id="view" aria-live="polite"></main>
+</div>
+</body>
+</html>

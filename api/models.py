@@ -434,3 +434,49 @@ class DeletedCopy(Base):
     target: Mapped[str] = mapped_column(Text)
     path: Mapped[str] = mapped_column(Text)
     deleted_at: Mapped[str] = mapped_column(Text)
+
+
+class Operator(Base):
+    # Yönetim paneli hesapları (sistemin sahibi): hiçbir şirkete bağlı değil, panelden açılmaz; sunucuda
+    # create_admin.py ile açılır. Şifre PBKDF2 hash'i, iki adımlı giriş (TOTP) her zaman açık (anahtar cloud.key ile
+    # şifreli). Yönetim paneli sadece sunucunun içinden (SSH tüneli) açılır: admin_gate'e bak.
+    __tablename__ = "operators"
+    __table_args__ = {"sqlite_autoincrement": True}
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    username: Mapped[str] = mapped_column(Text, unique=True)
+    salt: Mapped[str] = mapped_column(Text)
+    iterations: Mapped[int] = mapped_column(Integer)
+    hash: Mapped[str] = mapped_column(Text)
+    totp_secret: Mapped[str] = mapped_column(Text)
+    totp_last_step: Mapped[int | None] = mapped_column(Integer)
+    created_at: Mapped[str] = mapped_column(Text)
+    last_login_at: Mapped[str | None] = mapped_column(Text)
+
+
+class OperatorSession(Base):
+    # Yönetim paneli oturumları: çerezde anahtarın kendisi, burada hash'i. 30 dakika kullanılmayan oturum kapanır.
+    __tablename__ = "operator_sessions"
+    token_hash: Mapped[str] = mapped_column(Text, primary_key=True)
+    operator_id: Mapped[int] = mapped_column(Integer, ForeignKey("operators.id", ondelete="CASCADE"))
+    created_at: Mapped[str] = mapped_column(Text)
+    last_seen: Mapped[str] = mapped_column(Text)
+
+
+class AuditEntry(Base):
+    # "Kim ne yaptı": girişler, ayar değişiklikleri ve riskli işlemler. 1 yıldan eskiler silinir.
+    # account_id: hangi şirketin hesabı (yönetim panelindeki işlemlerde boş, operator dolu).
+    # actor: o anki kullanıcı adı (hesap sonradan silinse ya da adı değişse de kayıt o anki hâlini gösterir).
+    # action: ne olduğu (dil dosyasında audit.<action>), params: ayrıntılar (iş, makine adı ...), ip: nereden.
+    # risky: geri alınamayan ya da güvenliği etkileyen işlem (yönetim panelinde kırmızı).
+    __tablename__ = "audit_log"
+    __table_args__ = (Index("ix_audit_time", "time"), Index("ix_audit_account_time", "account_id", "time"),
+                      {"sqlite_autoincrement": True})
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    time: Mapped[str] = mapped_column(Text)
+    account_id: Mapped[int | None] = mapped_column(Integer)
+    operator: Mapped[str | None] = mapped_column(Text)
+    actor: Mapped[str | None] = mapped_column(Text)
+    action: Mapped[str] = mapped_column(Text)
+    params: Mapped[dict | None] = mapped_column(Json)
+    ip: Mapped[str | None] = mapped_column(Text)
+    risky: Mapped[int] = mapped_column(Integer, default=0)
